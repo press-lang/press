@@ -1,5 +1,5 @@
 key = "python-binary"
 name = "Python (binary wheel)"
 manager = "pip"
-install = "pip3 install --target {sandbox}/python --only-binary :all: {lib}"
+install = "pip3 install --target {sandbox} --only-binary :all: {lib}"
 tool = "python3 -m pip --version"

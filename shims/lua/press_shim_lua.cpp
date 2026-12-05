@@ -111,12 +111,46 @@ void push_value(lua_State *L, press_val v) {
   }
 }
 
+void configure_lua_paths() {
+  std::string home;
+  if (const char *configured = getenv("PRESS_RHO_HOME")) {
+    if (*configured) home = configured;
+  }
+#ifdef PRESS_RHO_HOME_DEFAULT
+  if (home.empty()) home = PRESS_RHO_HOME_DEFAULT;
+#endif
+  if (home.empty()) {
+    if (const char *user_home = getenv("HOME")) {
+      if (*user_home) home = std::string(user_home) + "/.rho";
+    }
+  }
+  if (home.empty()) home = ".rho";
+
+  const std::string tree = home + "/lua";
+  std::string lua_path;
+  std::string lua_cpath;
+  for (const char *version : {"5.1", "5.2", "5.3", "5.4"}) {
+    if (!lua_path.empty()) lua_path += ";";
+    if (!lua_cpath.empty()) lua_cpath += ";";
+    lua_path += tree + "/share/lua/" + version + "/?.lua;" + tree +
+               "/share/lua/" + version + "/?/init.lua";
+    lua_cpath += tree + "/lib/lua/" + version + "/?.so;" + tree +
+                 "/lib/lua/" + version + "/loadall.so";
+  }
+  // A trailing double semicolon keeps Lua's built-in system search paths.
+  lua_path += ";;";
+  lua_cpath += ";;";
+  setenv("LUA_PATH", lua_path.c_str(), 1);
+  setenv("LUA_CPATH", lua_cpath.c_str(), 1);
+}
+
 press_status ensure_runtime(press_val *out) {
   Runtime &rt = runtime();
   if (rt.ready) return PRESS_STATUS_OK;
   if (rt.attempted) return fail(out, "Lua runtime initialization failed earlier", PRESS_STATUS_ERR);
   rt.attempted = true;
 
+  configure_lua_paths();
   lua_State *L = luaL_newstate();
   if (L == nullptr) return fail(out, "luaL_newstate failed", PRESS_STATUS_ERR);
   luaL_openlibs(L);

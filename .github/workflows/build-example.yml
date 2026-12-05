@@ -88,7 +88,7 @@ jobs:
           target/release/rho help
 
       # The example declares `steal( pygame @ python )`, so `rho build` installs
-      # pygame into `example/pressCACHE/python` with `pip install --target`.
+      # pygame into the global `~/.rho/python` with `pip install --target`.
       # 3.12 is pinned because pygame ships wheels for it; the runners' default
       # Python (3.14 on Ubuntu 26.04) is not covered by a pygame wheel.
       - uses: actions/setup-python@v5
@@ -141,5 +141,5 @@ jobs:
         shell: bash
         working-directory: example
         run: |
-          ls -la press.ll press.s press rho.list pressCACHE || true
+          ls -la press.ll press.s press rho.list ~/.rho || true
           ls -la pressui/press.ll pressui/press pressui/rho.list 2>/dev/null || true

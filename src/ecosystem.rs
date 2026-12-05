@@ -282,6 +282,17 @@ pub fn resolve_language_in(languages: &[LanguageDef], key: &str) -> Result<Langu
     if key.contains('"') {
         return Err("language name must not contain double quotes".to_string());
     }
+    if key == "." || key == ".." || key.contains('/') || key.contains('\\') {
+        return Err("language name must not contain path separators".to_string());
+    }
+    // `shims` is the shared compiled-shim directory in the store, and dot-names
+    // are hidden from the store listing, so neither can be a language environment.
+    if key == "shims" || key.starts_with('.') {
+        return Err(format!(
+            "language name '{}' is reserved for the press store; choose another name",
+            key
+        ));
+    }
     Ok(LanguageDef {
         key: key.to_string(),
         name: key.to_string(),
@@ -343,14 +354,5 @@ impl RhoList {
                 library,
                 command,
             });
-    }
-
-    pub fn sandbox_dir(project_root: &Path) -> std::path::PathBuf {
-        project_root.join("pressCACHE")
-    }
-
-    /// Per-language sandbox directory for this project.
-    pub fn language_sandbox(project_root: &Path, language: &str) -> std::path::PathBuf {
-        Self::sandbox_dir(project_root).join(language)
     }
 }

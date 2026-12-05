@@ -342,6 +342,29 @@ press_val read_tagged(Reader &r) {
 
 // ---- interpreter discovery and process lifecycle --------------------------
 
+std::string rho_home() {
+  if (const char *configured = getenv("PRESS_RHO_HOME")) {
+    if (*configured) return configured;
+  }
+#ifdef PRESS_RHO_HOME_DEFAULT
+  if (*PRESS_RHO_HOME_DEFAULT) return PRESS_RHO_HOME_DEFAULT;
+#endif
+  if (const char *home = getenv("HOME")) {
+    if (*home) return std::string(home) + "/.rho";
+  }
+  return ".rho";
+}
+
+void configure_python_path() {
+  const std::string home = rho_home();
+  std::string paths = home + "/python:" + home + "/python-binary:" +
+                      home + "/python-wheel";
+  if (const char *existing = getenv("PYTHONPATH")) {
+    if (*existing) paths += ":" + std::string(existing);
+  }
+  setenv("PYTHONPATH", paths.c_str(), 1);
+}
+
 std::string find_python() {
   if (const char *env = getenv("PRESS_PYTHON")) {
     if (*env) return env;
@@ -372,6 +395,7 @@ press_status ensure_runtime(press_val *out) {
   }
   rt.attempted = true;
 
+  configure_python_path();
   std::string python = find_python();
   if (python.empty()) {
     return fail(out, "no python3 interpreter found (set PRESS_PYTHON)", PRESS_STATUS_ERR);

@@ -105,10 +105,34 @@ press_status report_exception(press_val *out, v8::Isolate *isolate,
   return fail(out, message.c_str(), PRESS_STATUS_THROW);
 }
 
+std::string rho_home() {
+  if (const char *configured = getenv("PRESS_RHO_HOME")) {
+    if (*configured) return configured;
+  }
+#ifdef PRESS_RHO_HOME_DEFAULT
+  if (*PRESS_RHO_HOME_DEFAULT) return PRESS_RHO_HOME_DEFAULT;
+#endif
+  if (const char *home = getenv("HOME")) {
+    if (*home) return std::string(home) + "/.rho";
+  }
+  return ".rho";
+}
+
+void configure_node_path() {
+  const std::string home = rho_home();
+  std::string path = home + "/javascript/node_modules:" +
+                      home + "/typescript/node_modules";
+  if (const char *existing = getenv("NODE_PATH")) {
+    if (*existing) path += ":" + std::string(existing);
+  }
+  setenv("NODE_PATH", path.c_str(), 1);
+}
+
 press_status ensure_runtime(press_val *out) {
   Runtime &rt = runtime();
   if (rt.ready) return PRESS_STATUS_OK;
 
+  configure_node_path();
   std::vector<std::string> args = {"press"};
   rt.init = node::InitializeOncePerProcess(args);
   if (rt.init->early_return() != 0) {

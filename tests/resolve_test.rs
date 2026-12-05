@@ -233,8 +233,31 @@ fn builtin_registry_matches_toml_sources() {
 }
 
 #[test]
+fn language_names_cannot_escape_the_global_sandbox() {
+    for invalid in ["../python", "nested/python", "..", "nested\\python"] {
+        assert!(
+            press::ecosystem::resolve_language(invalid).is_err(),
+            "accepted unsafe language name: {invalid}"
+        );
+    }
+}
+
+#[test]
 fn duplicate_alias_is_rejected() {
     let exprs = vec![parse("steal( a @ python as x )"), parse("steal( b @ js as x )")];
     let err = build_scope(&exprs, None).unwrap_err();
     assert!(err.contains("duplicate alias"), "{}", err);
+}
+
+#[test]
+fn reserved_language_names_are_rejected() {
+    let registry = press::ecosystem::environment_languages();
+    for name in ["shims", ".hidden"] {
+        assert!(
+            press::ecosystem::resolve_language_in(&registry, name).is_err(),
+            "{} should be reserved",
+            name
+        );
+    }
+    assert!(press::ecosystem::resolve_language_in(&registry, "qx").is_ok());
 }

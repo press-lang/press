@@ -1,5 +1,5 @@
 key = "go"
 name = "Go"
 manager = "go"
-install = "go get {lib}"
+install = "cd {sandbox} && { test -f go.mod || go mod init press-env; } && GOMODCACHE={sandbox}/pkg/mod go get {lib}"
 tool = "go version"

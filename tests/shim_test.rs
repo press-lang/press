@@ -117,6 +117,15 @@ fn python_available() -> bool {
         && locate("gcc").is_some()
         && locate("g++").is_some()
         && locate("python3").is_some()
+        // `rho` checks the same command before installing into the global
+        // Python environment, so a Python without pip cannot build these tests.
+        && Command::new("python3")
+            .args(["-m", "pip", "--version"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
 }
 
 /// A shim's development files can live outside the system directories (a local
@@ -185,7 +194,12 @@ fn build_project_with_env(source: &str, vars: &[(&str, &str)]) -> Project {
         }
     }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rho"));
-    cmd.arg("build").current_dir(&dir).env("PATH", path);
+    cmd.arg("build")
+        .current_dir(&dir)
+        .env("PATH", path)
+        // Keep concurrent end-to-end tests from sharing global manifests or
+        // compiled shim objects.
+        .env("PRESS_RHO_HOME", dir.join(".rho"));
     for (key, value) in vars {
         cmd.env(key, value);
     }

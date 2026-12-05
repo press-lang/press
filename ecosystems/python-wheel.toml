@@ -1,5 +1,5 @@
 key = "python-wheel"
 name = "Python (wheel)"
 manager = "pip"
-install = "pip3 install --target {sandbox}/python --only-binary pygame {lib}"
+install = "pip3 install --target {sandbox} --only-binary pygame {lib}"
 tool = "python3 -m pip --version"

@@ -1,13 +1,17 @@
 use press::ecosystem::{LanguageDef, RhoEntry, RhoList};
+use press::environment::EnvironmentStore;
 use press::rho_scan::{collect_steals_from_text, source_uses_press_ui};
 use rayon::prelude::*;
 mod rho_ui;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -35,6 +39,7 @@ fn dispatch(args: &[String]) {
         "build" => cmd_build(),
         "index" => cmd_index(),
         "sandbox" => cmd_sandbox(&args[1..]),
+        "env" => cmd_env(&args[1..]),
         other => {
             eprintln!("Unknown command: {}", other);
             print_usage();
@@ -48,11 +53,13 @@ fn print_usage() {
     println!();
     println!("Usage:");
     println!("  rho help            Show this help");
-    println!(
-        "  rho build           Generate rho.list, install deps into pressCACHE sandbox, LLVM-build"
-    );
+    println!("  rho build           Generate rho.list, use/install global language envs, LLVM-build");
     println!("  rho index           Write pressINDEX/<lang>/<lib>.json member lists");
-    println!("  rho sandbox <lang>  Print the sandbox path for a language");
+    println!("  rho sandbox <lang>  Print the global sandbox path for a language");
+    println!("  rho env             Manage global language environments");
+    println!("  rho env list        List global language environments");
+    println!("  rho env clear <lang>  Remove one language environment");
+    println!("  rho env clear --all    Remove every language environment");
 }
 
 fn cmd_help() {
@@ -267,8 +274,9 @@ fn cmd_build() {
 
 fn run_build(progress: &rho_ui::Progress) -> Result<PathBuf, String> {
     let root = project_root();
-    let sandbox = RhoList::sandbox_dir(&root);
-    fs::create_dir_all(&sandbox).map_err(|e| format!("failed to create pressCACHE/: {}", e))?;
+    let store = EnvironmentStore::from_env();
+    fs::create_dir_all(store.root())
+        .map_err(|e| format!("failed to create {}: {}", store.root().display(), e))?;
 
     let list = progress.step("Scan .pressl files", || {
         let entries = scan_pressl_files(&root)?;
@@ -278,13 +286,15 @@ fn run_build(progress: &rho_ui::Progress) -> Result<PathBuf, String> {
     if list.languages.is_empty() {
         progress.log("No dependencies recorded. Building press sources directly with LLVM.");
     } else {
+        let environments = canonical_environments(&list);
         progress.log(format!(
-            "Installing {} language ecosystem(s) into pressCACHE/ sandbox...",
-            list.languages.len()
+            "Preparing {} language ecosystem(s) in {}...",
+            environments.len(),
+            store.root().display()
         ));
-        list.languages.par_iter().try_for_each(|(lang, vec)| {
-            progress.step(format!("Install {} sandbox", lang), || {
-                install_language_sandbox(progress, &root, lang, vec)
+        environments.par_iter().try_for_each(|(lang, vec)| {
+            progress.step(format!("Prepare {} environment", lang), || {
+                install_language_sandbox(progress, &store, lang, vec)
             })
         })?;
     }
@@ -293,58 +303,97 @@ fn run_build(progress: &rho_ui::Progress) -> Result<PathBuf, String> {
     build_with_llvm(progress, &root, &shims)
 }
 
-/// Create the pressCACHE layout and per-language sandbox dirs for all
-/// available and customizable language flags up front.
+/// Merge aliases into canonical environment names. For example, `python`,
+/// `py` and `py3` all share the single global `python` environment.
+fn canonical_environments(list: &RhoList) -> BTreeMap<String, Vec<RhoEntry>> {
+    let mut environments: BTreeMap<String, Vec<RhoEntry>> = BTreeMap::new();
+    for (language, entries) in &list.languages {
+        let canonical = press::ecosystem::resolve_language(language)
+            .map(|definition| definition.key)
+            .unwrap_or_else(|_| language.clone());
+        environments
+            .entry(canonical)
+            .or_default()
+            .extend(entries.clone());
+    }
+    environments
+}
 
+/// Prepare a canonical language environment in the global store. A library is
+/// installed only when its successful installation is not already recorded in
+/// that environment.
 fn install_language_sandbox(
     progress: &rho_ui::Progress,
-    root: &Path,
-    lang: &str,
+    store: &EnvironmentStore,
+    environment: &str,
     entries: &[RhoEntry],
 ) -> Result<(), String> {
-    let def = match press::ecosystem::resolve_language(lang) {
+    let def = match press::ecosystem::resolve_language(environment) {
         Ok(d) => d,
         Err(e) => {
-            progress.log(format!("Warning: skipping unknown language '{}': {}", lang, e));
+            progress.log(format!(
+                "Warning: skipping unknown language '{}': {}",
+                environment, e
+            ));
             return Ok(());
         }
     };
-    let lang_sandbox = RhoList::language_sandbox(root, lang);
+    let lang_sandbox = store.language_dir(environment);
     fs::create_dir_all(&lang_sandbox)
-        .map_err(|e| format!("failed to create sandbox for {}: {}", lang, e))?;
+        .map_err(|e| format!("failed to create sandbox for {}: {}", environment, e))?;
+    // Hold the lock across the check, install and record steps so two builds
+    // never install the same package into one environment at once.
+    let _install_lock = store.lock_installs(environment)?;
 
     // Check tool presence when the language declares one.
     if let Some(check_cmd) = &def.tool_check {
         let status = progress
             .run(Command::new("sh").arg("-c").arg(check_cmd))
-            .map_err(|e| format!("failed to run tool check for {}: {}", lang, e))?;
+            .map_err(|e| format!("failed to run tool check for {}: {}", environment, e))?;
         if !status.success() {
             return Err(format!(
                 "language '{}' requires the host toolchain to be present; run `{}` to verify",
-                lang, check_cmd
+                environment, check_cmd
             ));
         }
     }
 
     for e in entries {
-        install_entry(progress, &lang_sandbox, &def, e)?;
+        install_entry(progress, store, environment, &lang_sandbox, &def, e)?;
     }
     Ok(())
 }
 
 fn install_entry(
     progress: &rho_ui::Progress,
+    store: &EnvironmentStore,
+    environment: &str,
     sandbox: &Path,
     def: &LanguageDef,
     entry: &RhoEntry,
 ) -> Result<(), String> {
     let lib = &entry.library;
     let lang = &entry.language;
+    let automatic_install = def.install_command(lib, sandbox);
+
+    // The recorded command is the installation signature. If the registry's
+    // install template changes, the old package is not reused blindly.
+    let install_signature = entry
+        .command
+        .as_deref()
+        .or_else(|| automatic_install.as_deref());
+    if store.is_installed(environment, lib, install_signature) {
+        progress.log(format!("using installed {}@{} from global environment", lib, lang));
+        return Ok(());
+    }
 
     // Custom command takes precedence over the language's auto install template.
     if let Some(cmd) = &entry.command {
+        let command = cmd
+            .replace("{lib}", lib)
+            .replace("{sandbox}", &sandbox.display().to_string());
         let status = progress
-            .run(Command::new("sh").arg("-c").arg(cmd))
+            .run(Command::new("sh").arg("-c").arg(&command).current_dir(sandbox))
             .map_err(|io_err| {
                 format!(
                     "failed to run custom command for {}@{}: {}",
@@ -357,13 +406,14 @@ fn install_entry(
                 lib, lang, cmd
             ));
         }
-        progress.log(format!("custom install for {}@{}: {}", lib, lang, cmd));
+        store.mark_installed(environment, lib, Some(cmd))?;
+        progress.log(format!("installed {}@{} into global environment", lib, lang));
         return Ok(());
     }
 
-    if let Some(install_cmd) = def.install_command(lib, sandbox) {
+    if let Some(install_cmd) = automatic_install {
         let status = progress
-            .run(Command::new("sh").arg("-c").arg(&install_cmd))
+            .run(Command::new("sh").arg("-c").arg(&install_cmd).current_dir(sandbox))
             .map_err(|io_err| format!("failed to run install for {}@{}: {}", lib, lang, io_err))?;
         if !status.success() {
             return Err(format!(
@@ -371,14 +421,17 @@ fn install_entry(
                 lib, lang, install_cmd
             ));
         }
-        progress.log(format!("installed {}@{} into sandbox", lib, lang));
+        store.mark_installed(environment, lib, Some(&install_cmd))?;
+        progress.log(format!("installed {}@{} into global environment", lib, lang));
         return Ok(());
     }
 
     // No auto install path available. Record-only for manual ecosystems.
     progress.log(format!(
-        "recorded {}@{} (no auto install path; install manually into the sandbox)",
-        lib, lang
+        "recorded {}@{} (no auto install path; install manually into {})",
+        lib,
+        lang,
+        sandbox.display()
     ));
     Ok(())
 }
@@ -679,6 +732,12 @@ fn expand_env_vars(text: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Escape a path for use inside a C++ string literal passed on the compiler
+/// command line.
+fn cpp_string_literal(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 fn lookup_shim_var(name: &str) -> Result<String, String> {
     if let Ok(value) = std::env::var(name) {
         return Ok(value);
@@ -745,36 +804,63 @@ fn build_shim(
             root.display()
         )
     })?;
-    let out_dir = RhoList::sandbox_dir(root).join("shims");
+    let store = EnvironmentStore::from_env();
+    let out_dir = store.shims_dir();
     fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create {}: {}", out_dir.display(), e))?;
     let object = out_dir.join(format!("{}.o", getter));
+    // Concurrent projects may need the same shim. Compile into a unique file
+    // and publish it atomically so one build can never observe a half-written
+    // object from another build.
+    let counter = BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = out_dir.join(format!(
+        ".{}.{}.{}.o",
+        getter,
+        std::process::id(),
+        counter
+    ));
 
     let cxx = def
         .shim_cxxflags
         .as_deref()
         .unwrap_or("-std=c++17 -O2 -fPIC -fvisibility=hidden");
     let cxx = expand_env_vars(cxx)?;
+    // Bake the active store into the shim so a binary still finds its packages
+    // when it runs without PRESS_RHO_HOME set. An explicit environment value
+    // at runtime still wins.
+    let baked_root = fs::canonicalize(store.root())
+        .unwrap_or_else(|_| store.root().to_path_buf());
+    let default_home = format!(
+        "-DPRESS_RHO_HOME_DEFAULT=\"{}\"",
+        cpp_string_literal(&baked_root.display().to_string())
+    );
     let status = progress
         .run(
             Command::new("g++")
                 .args(cxx.split_whitespace())
+                .arg(default_home)
                 .arg("-c")
                 .arg(&source)
                 .arg("-o")
-                .arg(&object),
+                .arg(&temporary),
         )
         .map_err(|e| format!("g++ invocation failed for {}: {}", getter, e))?;
     if !status.success() {
+        let _ = fs::remove_file(&temporary);
         return Err(format!("shim {} failed to compile", getter));
     }
 
     // Localize hidden symbols when the binutils tool is present; the getter
     // keeps default visibility so the weak reference in the IR resolves.
-    if let Ok(status) = progress.run(Command::new("objcopy").arg("--localize-hidden").arg(&object)) {
+    if let Ok(status) = progress.run(Command::new("objcopy").arg("--localize-hidden").arg(&temporary)) {
         if !status.success() {
+            let _ = fs::remove_file(&temporary);
             return Err(format!("objcopy --localize-hidden failed for {}", getter));
         }
     }
+    fs::rename(&temporary, &object).map_err(|e| {
+        let _ = fs::remove_file(&temporary);
+        format!("failed to publish shim {}: {}", getter, e)
+    })?;
     progress.log(format!("built shim {} -> {}", getter, object.display()));
     Ok(object)
 }
@@ -1004,8 +1090,152 @@ fn cmd_sandbox(args: &[String]) {
         eprintln!("Usage: rho sandbox <language>");
         std::process::exit(1);
     }
-    let root = project_root();
     let lang = &args[0];
-    let path = RhoList::language_sandbox(&root, lang);
-    println!("{}", path.display());
+    let def = match press::ecosystem::resolve_language(lang) {
+        Ok(definition) => definition,
+        Err(error) => {
+            eprintln!("Error: {}", error);
+            std::process::exit(1);
+        }
+    };
+    let store = EnvironmentStore::from_env();
+    println!("{}", store.language_dir(&def.key).display());
+}
+
+fn cmd_env(args: &[String]) {
+    let result = match args.first().map(String::as_str) {
+        None => {
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                rho_ui::run_environment_manager().map_err(|e| format!("terminal error: {}", e))
+            } else {
+                list_environments()
+            }
+        }
+        Some("list") if args.len() == 1 => list_environments(),
+        Some("clear") => clear_environment(&args[1..]),
+        Some(other) => Err(format!(
+            "unknown env command '{}'; expected list or clear",
+            other
+        )),
+    };
+    if let Err(e) = result {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
+}
+
+fn list_environments() -> Result<(), String> {
+    let store = EnvironmentStore::from_env();
+    let environments = store.environments();
+    println!("Global language environments: {}", store.root().display());
+    if environments.is_empty() {
+        println!("  (none installed)");
+        return Ok(());
+    }
+    for environment in environments {
+        println!(
+            "  {:<18} {:>10}  {}",
+            environment.name,
+            format_size(environment.size),
+            if environment.libraries.is_empty() {
+                "(no recorded libraries)".to_string()
+            } else {
+                environment.libraries.join(", ")
+            }
+        );
+    }
+    Ok(())
+}
+
+fn clear_environment(args: &[String]) -> Result<(), String> {
+    let store = EnvironmentStore::from_env();
+    match args {
+        [flag] if flag == "--all" => {
+            store.clear_all()?;
+            println!("Removed all language environments");
+            Ok(())
+        }
+        [language] => {
+            let def = press::ecosystem::resolve_language(language)?;
+            store.clear_language(&def.key)?;
+            println!("Removed language environment: {}", def.key);
+            Ok(())
+        }
+        _ => Err("usage: rho env clear <language> | rho env clear --all".to_string()),
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = KIB * 1024;
+    const GIB: u64 = MIB * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use press::environment::EnvironmentStore;
+
+    #[test]
+    fn language_aliases_share_one_global_environment() {
+        let mut list = RhoList::new();
+        list.add("python".to_string(), "requests".to_string(), None);
+        list.add("py".to_string(), "pygame".to_string(), None);
+        let environments = canonical_environments(&list);
+        assert_eq!(environments.len(), 1);
+        assert_eq!(environments.get("python").map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn installed_library_is_reused_in_the_global_environment() {
+        let root = std::env::temp_dir().join(format!(
+            "press_rho_environment_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = EnvironmentStore::new(&root);
+        let sandbox = store.language_dir("demo");
+        fs::create_dir_all(&sandbox).expect("create sandbox");
+        let def = press::ecosystem::resolve_language("demo").expect("resolve demo");
+        let entry = RhoEntry {
+            language: "demo".to_string(),
+            library: "example".to_string(),
+            command: Some("printf install >> {sandbox}/installs.log".to_string()),
+        };
+        let (progress, updates) = rho_ui::Progress::new();
+
+        install_entry(&progress, &store, "demo", &sandbox, &def, &entry)
+            .expect("first installation");
+        install_entry(&progress, &store, "demo", &sandbox, &def, &entry)
+            .expect("reuse installation");
+
+        let installs = fs::read_to_string(sandbox.join("installs.log")).expect("read install log");
+        assert_eq!(installs.lines().count(), 1, "{installs}");
+        drop(progress);
+        let logs: Vec<String> = updates
+            .into_iter()
+            .filter_map(|update| match update {
+                rho_ui::Update::Log(line) => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert!(logs.iter().any(|line| line.contains("installed example@demo")));
+        assert!(logs
+            .iter()
+            .any(|line| line.contains("using installed example@demo")));
+
+        fs::remove_dir_all(root).expect("remove test store");
+    }
 }

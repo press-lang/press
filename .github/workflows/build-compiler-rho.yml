@@ -99,7 +99,7 @@ jobs:
           printf '%s\n' "$GITHUB_SHA" > target/release/press-binaries.commit
 
       # End-to-end smoke test of `rho build`: scan pressSRC/*.pressl, emit
-      # rho.list, install the stolen deps into pressCACHE/, compile through
+      # rho.list, install the stolen deps into the global ~/.rho sandbox, compile through
       # LLVM, and link a native executable.
       - name: rho build smoke test
         run: |
@@ -132,7 +132,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          ls -la smoke/press.ll smoke/press.s smoke/press smoke/rho.list smoke/pressCACHE 2>/dev/null || true
+          ls -la smoke/press.ll smoke/press.s smoke/press smoke/rho.list ~/.rho 2>/dev/null || true
           ls -la smoke-ui/press.ll smoke-ui/press smoke-ui/rho.list 2>/dev/null || true
 
       - name: Upload binaries

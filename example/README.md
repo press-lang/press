@@ -29,7 +29,7 @@ particular - the score bars at the top just keep counting.
 ## What `rho build` does
 
 1. scans `pressSRC/*.pressl` for `steal( lib @ language )` and records them in `rho.list`
-2. installs each library into the `pressCACHE/<language>/` sandbox (`pip install --target pressCACHE/python pygame`)
+2. installs each library into the global `~/.rho/<language>/` sandbox (`pip install --target ~/.rho/python pygame`), reusing it when it is already present
 3. compiles the press sources to LLVM IR, runs `llc`, and links the required shims (including `shims/python`) into `press`
 
 Foreign `...@python` calls run through the Python shim: one persistent `python3` child process per `press` invocation,

@@ -1,6 +1,7 @@
 pub mod abi;
 pub mod codegen;
 pub mod ecosystem;
+pub mod environment;
 pub mod eval;
 pub mod expr;
 pub mod parser;

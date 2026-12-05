@@ -122,11 +122,37 @@ press_status report_exception(press_val *out) {
   return fail(out, text.c_str(), PRESS_STATUS_THROW);
 }
 
+void configure_gem_paths() {
+  std::string home;
+  if (const char *configured = getenv("PRESS_RHO_HOME")) {
+    if (*configured) home = configured;
+  }
+#ifdef PRESS_RHO_HOME_DEFAULT
+  if (home.empty()) home = PRESS_RHO_HOME_DEFAULT;
+#endif
+  if (home.empty()) {
+    if (const char *user_home = getenv("HOME")) {
+      if (*user_home) home = std::string(user_home) + "/.rho";
+    }
+  }
+  if (home.empty()) home = ".rho";
+
+  const std::string gems = home + "/ruby";
+  setenv("GEM_HOME", gems.c_str(), 1);
+  std::string gem_path = gems;
+  if (const char *existing = getenv("GEM_PATH")) {
+    if (*existing) gem_path += ":" + std::string(existing);
+  }
+  setenv("GEM_PATH", gem_path.c_str(), 1);
+}
+
 press_status ensure_runtime(press_val *out) {
   Runtime &rt = runtime();
   if (rt.ready) return PRESS_STATUS_OK;
   if (rt.attempted) return fail(out, "Ruby runtime initialization failed earlier", PRESS_STATUS_ERR);
   rt.attempted = true;
+
+  configure_gem_paths();
 
   // ruby_init() is the documented embedding entry point; it returns with the
   // interpreter ready and no script loaded. ruby_init_loadpath() makes the

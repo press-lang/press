@@ -1,5 +1,5 @@
 key = "typescript"
 name = "TypeScript"
 manager = "npm"
-install = "npm install --prefix {sandbox}/typescript --save-dev {lib}"
+install = "npm install --prefix {sandbox} --save-dev {lib}"
 tool = "npm --version"

@@ -1,6 +1,6 @@
 # press
 
-press is a small LLVM-compiled language with a package tool (`rho`) for recording and installing dependencies from other language ecosystems into a per-project sandbox. A REPL (`presslang`) is also available for ad-hoc evaluation of the expression subset.
+press is a small LLVM-compiled language with a package tool (`rho`) for recording and installing dependencies from other language ecosystems into global language sandboxes. A REPL (`presslang`) is also available for ad-hoc evaluation of the expression subset.
 
 ## Binaries
 
@@ -45,9 +45,11 @@ EOF
 ./target/release/rho build
 ```
 
-`rho build` scans every `.pressl` file in the project, generates `rho.list` from the `steal()` forms it finds, installs each language and library into a sandbox under `pressCACHE/`, and then builds the project through LLVM. On success it prints the executable path; on failure it prints the error and exits non-zero.
+`rho build` scans every `.pressl` file in the project, generates `rho.list` from the `steal()` forms it finds, and installs missing language libraries into the global sandbox under `$HOME/.rho`. Libraries already installed there are reused, so projects can share multiple language environments without leaving package directories in the project tree. The project is then built through LLVM. On success `rho build` prints the executable path; on failure it prints the error and exits non-zero.
 
-Running `rho` with no arguments in a terminal opens a menu listing `build`, `index`, `sandbox` and `help`. Commands that need an argument (such as `sandbox <language>`) prompt for it. Press `/` in the menu to search your home directory for projects (directories containing `.pressl` files or a `rho.list`), filter the list as you type, and press Enter to run the chosen command inside that project. Outside a terminal, `rho` prints its usage and exits.
+Set `PRESS_RHO_HOME` to use a different global store (useful for isolated installations and tests). The store used at build time is baked into the compiled shims, so a produced binary still finds its libraries when it is run without `PRESS_RHO_HOME` exported; setting it at run time overrides the baked path.
+
+Running `rho` with no arguments in a terminal opens a menu listing `build`, `index`, `sandbox`, `env` and `help`. Commands that need an argument (such as `sandbox <language>`) prompt for it. Press `/` in the menu to search your home directory for projects (directories containing `.pressl` files or a `rho.list`), filter the list as you type, and press Enter to run the chosen command inside that project. Outside a terminal, `rho` prints its usage and exits.
 
 In a terminal, `rho build` shows a progress view: each stage has a spinner, then a ✔ or ✘ with its duration, and the output of the running install or compile command streams into a log pane. Non-terminal runs (such as CI) print the same stages as plain text.
 
@@ -196,6 +198,15 @@ steal( lib2 @ c "sudo apt install -y libfoo-dev" )
 
 When a custom command is present it is used instead of the language's built-in install template for that entry.
 
+**Working directory change:** a custom command runs with the language environment directory (`$HOME/.rho/<language>/`, or `PRESS_RHO_HOME`) as its working directory, not the project root. Earlier versions ran it from the project root, so a custom command that uses a relative path (for example `./vendor/lib`) must be updated to use an absolute path or the `{sandbox}` placeholder.
+
+Custom commands run through `sh -c` with these placeholders substituted first:
+
+- `{lib}` — the library name from `steal()`
+- `{sandbox}` — the absolute path of the language environment directory
+
+For example: `steal( lib @ c "git clone https://example.com/lib.git {sandbox}/{lib}" )`.
+
 A steal can be aliased, and `use()` pulls a library's members into scope
 without binding the library itself:
 
@@ -220,15 +231,17 @@ inc(41)@python   // explicit override
 - Press code names libraries from other ecosystems with `steal()` and possibly `use()`.
 - Foreign names are resolved once per module by `src/resolve.rs`, shared by codegen and the interpreter, so a call is bound at compile time instead of carrying an `@language` annotation to every site.
 - `rho index` writes `pressINDEX/<language>/<library>.json` member lists from each registry entry's index command; the resolver uses them for `use()` members and "did you mean" errors.
-- `rho build` generates `rho.list` from `.pressl` files, installs each language and its libraries into a per-project sandbox under `pressCACHE/<language>/`, compiles the required shims, and builds the project through LLVM. It returns the executable path on success, or an error on failure.
-- `rho sandbox <language>` prints the sandbox path for a language.
+- `rho build` generates `rho.list` from `.pressl` files, installs missing libraries into the global sandbox under `$HOME/.rho/<language>/`, reuses libraries already installed there, compiles the required shims, and builds the project through LLVM. It returns the executable path on success, or an error on failure.
+- `rho sandbox <language>` prints the global sandbox path for a language.
+- `rho env` opens the Ratatui environment manager. It can inspect installed languages, clear one language, or clear every language environment. Move with `↑`/`↓`, press `d` to clear the selected language, `a` to clear all, `r` to refresh, and `q` to quit; clearing asks for confirmation. Non-interactive equivalents are `rho env list` and `rho env clear <language>|--all`.
 
 ## Project layout
 
 - `main.pressl` — entry point when `pressSRC/main.pressl` does not exist.
 - `pressSRC/` — directory that holds `.pressl` source files.
 - `rho.list` — project dependency record, committed to version control like `go.mod` or `Cargo.toml`. `rho build` regenerates it from the `steal()` forms. Each entry is `{"language": "...", "library": "...", "command": null or "..."}`, grouped by language.
-- `pressCACHE/` — per-project sandbox, gitignored. Each language gets its own subdirectory under it.
+
+Language packages are not project files. They live in the global `$HOME/.rho/<language>/` sandbox (or `PRESS_RHO_HOME`), with a per-language manifest recording successful installations.
 
 ## Supported ecosystems
 
@@ -245,8 +258,8 @@ keeps the two in sync and imports every language through the real compile path.
 | `python-binary` / `python-wheel` | pip | Wheel-only variants |
 | `javascript`, `js`, `node`, `nodejs` | npm | Auto (`npm install --prefix ...`) |
 | `typescript` | npm | Auto (`npm install --save-dev ...`) |
-| `rust` | cargo | Auto (`cargo add`) |
-| `go` | go | Auto (`go get`) |
+| `rust` | cargo | Auto (sandboxed `cargo add`) |
+| `go` | go | Auto (sandboxed `go get`) |
 | `ruby`, `rb`, `ruby3`, `mri` | gem | Auto (`gem install --install-dir ...`) |
 | `lua`, `lua5`, `lua54` | luarocks | Auto (`luarocks --tree ... install`) |
 | `java`, `jvm`, `scala`, `kotlin` | JVM | Shared JVM shim; custom install |
@@ -255,10 +268,10 @@ keeps the two in sync and imports every language through the real compile path.
 | `c`, `cpp`, `csharp`, `f`, `fsharp`, `php`, `swift` | host tool | Custom commands / host toolchain |
 | `custom` | - | Declares a library with no automatic install |
 
-Every language is treated equally: each has a sandbox directory under
-`pressCACHE/`, and `rho build` installs its dependencies there through the
-language's package manager or a custom command. Languages without a built-in
-install template rely on custom commands in `steal()`.
+Every language is treated equally: each has a sandbox directory under the
+global `$HOME/.rho/` store, and `rho build` installs missing dependencies there
+through the language's package manager or a custom command. Languages without
+a built-in install template rely on custom commands in `steal()`.
 
 ### Foreign backends
 
@@ -284,14 +297,15 @@ never reaches the host as a crash.
 ## Source layout
 
 - `src/main.rs` — presslang REPL (expression subset)
-- `src/rho.rs` — `rho` binary (`build`, `index`, `sandbox`, and the no-argument menu)
-- `src/rho_ui.rs` — ratatui views for `rho`: the build progress log and the menu with project search
+- `src/rho.rs` — `rho` binary (`build`, `index`, `sandbox`, `env`, and the no-argument menu)
+- `src/rho_ui.rs` — ratatui views for `rho`: the build progress log, project menu, and global environment manager
 - `src/codegen.rs` — LLVM codegen: NaN-boxed values, unboxed locals, native arrays, foreign calls
 - `src/value.rs` — `press_val` NaN-boxing constants and encode/decode helpers
 - `src/abi.rs` — Rust mirror of the C shim ABI plus the compile-time getter table
 - `src/resolve.rs` — shared `steal()`/`use()` name resolver for codegen and the interpreter
 - `src/rho_scan.rs` — AST-based `steal()` scanner used by `rho`
-- `src/ecosystem.rs` — TOML registry loader, `rho.list` types, sandbox paths
+- `src/ecosystem.rs` — TOML registry loader and `rho.list` types
+- `src/environment.rs` — global language sandbox, installation manifests, and environment management
 - `src/parser.rs` — expression parser including `steal()`, `use()` and `as` aliases
 - `src/eval.rs` — interpreter for the REPL
 - `src/expr.rs` — expression/value types
