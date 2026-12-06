@@ -1,6 +1,6 @@
 [workspace]
-members = ["."]
-default-members = ["."]
+members = [".", "pressui"]
+default-members = [".", "pressui"]
 
 [package]
 name = "press"
