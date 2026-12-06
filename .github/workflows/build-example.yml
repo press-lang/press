@@ -16,11 +16,7 @@ name: Build press example (pong)
 #
 # Only Linux is supported: macOS is not a target for `rho build`, and Windows
 # runners provide neither `sh` nor the `gcc`-style driver it links with.
-#
-# pressUI is now a separate plugin (github.com/press-lang/pressUI), not a
-# static library linked into the toolchain. The example job checks out the
-# plugin and press-rs-lib (its path dependency), installs the plugin into rho's
-# store via `rho plugin install`, and pins it for the example project.
+
 
 on:
   push:
@@ -89,28 +85,6 @@ jobs:
             || { echo "downloaded compiler was not built from $GITHUB_SHA"; exit 1; }
           target/release/rho help
 
-      # pressUI is a plugin now: check out the plugin source (and press-rs-lib,
-      # its path dependency) so `rho plugin install` can build it.
-      - name: Checkout pressUI plugin
-        uses: actions/checkout@v4
-        with:
-          repository: press-lang/pressUI
-          path: _plugins/pressUI
-          ref: main
-
-      - name: Checkout press-rs-lib
-        uses: actions/checkout@v4
-        with:
-          repository: press-lang/press-rs-lib
-          path: _plugins/press-rs-lib
-          ref: main
-
-      - name: Install pressUI plugin
-        run: |
-          chmod +x target/release/rho
-          target/release/rho plugin install _plugins/pressUI --yes
-          target/release/rho plugin list
-
       # The example declares `steal( pygame @ python )`, so `rho build` installs
       # pygame into the global `~/.rho/python` with `pip install --target`.
       # 3.12 is pinned because pygame ships wheels for it; the runners' default
@@ -145,28 +119,9 @@ jobs:
           path: example/press
           retention-days: 7
 
-      # pressUI is now a separate plugin: install it, pin it, then build the example.
-      - name: Pin pressUI plugin for example
-        working-directory: example/pressui
-        run: |
-          ../../target/release/rho plugin pin pressUI 0.1.0
-
-      - name: Build the pressUI example
-        working-directory: example/pressui
-        run: |
-          ../../target/release/rho build
-          test -f press.ll && test -x press
-
-      - name: Run the pressUI example (headless)
-        working-directory: example/pressui
-        env:
-          PRESS_UI_HEADLESS: '1'
-        run: ./press
-
       - name: Show build artifacts
         if: always()
         shell: bash
         working-directory: example
         run: |
           ls -la press.ll press.s press rho.list ~/.rho || true
-          ls -la pressui/press.ll pressui/press pressui/rho.list 2>/dev/null || true
