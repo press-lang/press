@@ -40,7 +40,6 @@ jobs:
       - name: Verify binaries
         run: |
           ls -la target/release/presslang target/release/rho
-          ls -la target/release/libpressui.a
           target/release/presslang --help 2>&1 || true
           echo "---"
           printf 'def f(x)(x)\nf(2)\n' | target/release/presslang 2>&1
@@ -52,7 +51,6 @@ jobs:
           path: |
             target/release/presslang
             target/release/rho
-            target/release/libpressui.a
           retention-days: 7
 
   package-deb:
@@ -81,10 +79,6 @@ jobs:
 
           cp binaries/presslang debian/usr/bin/presslang
           cp binaries/rho debian/usr/bin/rho
-          # pressUI ships with the toolchain: `rho build` links this archive
-          # into applications that call `@pressUI`.
-          cp binaries/libpressui.a debian/usr/lib/presslang/libpressui.a
-
           cat > debian/DEBIAN/control << 'EOF'
           Package: presslang
           Version: ${{ github.ref_name }}
@@ -95,7 +89,6 @@ jobs:
           Description: presslang interpreter and rho package tool
            presslang is a small interpreted language REPL.
            rho is a package tool for recording dependencies from other language ecosystems.
-           The built-in pressUI runtime (egui-wgpu) is installed in /usr/lib/presslang.
           EOF
 
           cat > debian/DEBIAN/postinst << 'EOF'

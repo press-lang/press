@@ -31,7 +31,6 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'src/**'
-      - 'pressui/**'
       - 'tests/pressui_test.rs'
       - 'vendor/**'
       - 'build.rs'
@@ -42,7 +41,6 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'src/**'
-      - 'pressui/**'
       - 'tests/pressui_test.rs'
       - 'vendor/**'
       - 'build.rs'
@@ -92,7 +90,6 @@ jobs:
       - name: Verify binaries
         run: |
           ls -la target/release/presslang target/release/rho
-          ls -la target/release/libpressui.a
           ./target/release/rho help
           # Stamp the binaries with the commit they were built from, so a
           # downstream job can refuse anything but this run's fresh compiler.
@@ -113,21 +110,6 @@ jobs:
           test -x smoke/press
           ( cd smoke && ./press )
 
-      # pressUI is built in: `rho build` links the bundled egui-wgpu runtime
-      # into applications that call `@pressUI`. CI has no display, so the
-      # app runs its view function once in headless mode.
-      - name: pressUI build smoke test
-        run: |
-          mkdir -p smoke-ui/pressSRC
-          cat > smoke-ui/pressSRC/main.pressl <<'EOF'
-          def view()((background(10, 16, 30, 0.96)@pressUI, button("go", "Go", 20, 20, 120, 40, 40, 90, 150, 0.7)@pressUI))
-          window("pressUI", 320, 240)@pressUI
-          run("view")@pressUI
-          EOF
-          ( cd smoke-ui && ../target/release/rho build )
-          test -x smoke-ui/press
-          ( cd smoke-ui && PRESS_UI_HEADLESS=1 ./press )
-
       - name: Show smoke-test artifacts
         if: always()
         shell: bash
@@ -142,7 +124,6 @@ jobs:
           path: |
             target/release/presslang
             target/release/rho
-            target/release/libpressui.a
             target/release/press-binaries.commit
           if-no-files-found: error
           retention-days: 7

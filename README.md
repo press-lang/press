@@ -55,11 +55,10 @@ In a terminal, `rho build` shows a progress view: each stage has a spinner, then
 
 ## pressUI
 
-pressUI is the built-in declarative desktop UI backend. It uses `egui` for
-input and layout and `egui-wgpu` for the crystal surface shader. The runtime is
-built and packaged with the compiler and `rho`: projects that use `@pressUI`
-are detected from the parsed source, and `rho build` links `libpressui.a`
-automatically.
+pressUI is a declarative desktop UI plugin. It uses `egui` for input and
+layout and `egui-wgpu` for the crystal surface shader. pressUI is distributed
+as a separate plugin (`rho plugin install` + `rho plugin pin`); see
+[`example/pressui/`](example/pressui/) for the build flow.
 
 A UI is a zero-argument view function. The function is declarative: it
 describes the current frame, while the runtime preserves control state between

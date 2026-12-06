@@ -16,6 +16,11 @@ name: Build press example (pong)
 #
 # Only Linux is supported: macOS is not a target for `rho build`, and Windows
 # runners provide neither `sh` nor the `gcc`-style driver it links with.
+#
+# pressUI is now a separate plugin (github.com/press-lang/pressUI), not a
+# static library linked into the toolchain. The example job checks out the
+# plugin and press-rs-lib (its path dependency), installs the plugin into rho's
+# store via `rho plugin install`, and pins it for the example project.
 
 on:
   push:
@@ -67,16 +72,6 @@ jobs:
           sudo apt-get install -y llvm-21-dev libpolly-21-dev zlib1g-dev libffi-dev libxml2-dev
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
 
-      # Build and install pressUI plugin
-      - name: Build pressUI plugin
-        working-directory: ../../pressUI
-        run: cargo build --release
-
-      - name: Install pressUI plugin
-        run: |
-          chmod +x target/release/presslang target/release/rho
-          ./target/release/rho plugin install ../../pressUI --yes
-
       # `compiler-rho` has already finished, so this artifact is the compiler
       # built from this commit in this run - never a cached or older build.
       - name: Download compiler + rho
@@ -93,6 +88,28 @@ jobs:
           test "$(cat target/release/press-binaries.commit)" = "$GITHUB_SHA" \
             || { echo "downloaded compiler was not built from $GITHUB_SHA"; exit 1; }
           target/release/rho help
+
+      # pressUI is a plugin now: check out the plugin source (and press-rs-lib,
+      # its path dependency) so `rho plugin install` can build it.
+      - name: Checkout pressUI plugin
+        uses: actions/checkout@v4
+        with:
+          repository: press-lang/pressUI
+          path: _plugins/pressUI
+          ref: main
+
+      - name: Checkout press-rs-lib
+        uses: actions/checkout@v4
+        with:
+          repository: press-lang/press-rs-lib
+          path: _plugins/press-rs-lib
+          ref: main
+
+      - name: Install pressUI plugin
+        run: |
+          chmod +x target/release/rho
+          target/release/rho plugin install _plugins/pressUI --yes
+          target/release/rho plugin list
 
       # The example declares `steal( pygame @ python )`, so `rho build` installs
       # pygame into the global `~/.rho/python` with `pip install --target`.
@@ -132,7 +149,7 @@ jobs:
       - name: Pin pressUI plugin for example
         working-directory: example/pressui
         run: |
-          ../../../target/release/rho plugin pin pressUI 0.1.0
+          ../../target/release/rho plugin pin pressUI 0.1.0
 
       - name: Build the pressUI example
         working-directory: example/pressui
