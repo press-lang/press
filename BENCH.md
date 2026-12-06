@@ -132,8 +132,7 @@ compiled to a localized object and linked into the generated binary):
 ### JVM shim (second real backend)
 
 Measured 2026-11-30 with the same runner shape (median of 5). The shim creates
-one JNI VM on first resolve and caches the JNI class/method IDs; `java`, `jvm`,
-`scala`, and `kotlin` all resolve to the same `press_shim_java` getter.
+one JNI VM on first resolve and caches the JNI class/method IDs;   `java`, `jvm`, and `kotlin` all resolve to the same `press_shim_java` getter.
 
 | program | wall time (median of 5) | note |
 |---|---:|---|

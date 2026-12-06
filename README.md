@@ -262,10 +262,10 @@ keeps the two in sync and imports every language through the real compile path.
 | `go` | go | Auto (sandboxed `go get`) |
 | `ruby`, `rb`, `ruby3`, `mri` | gem | Auto (`gem install --install-dir ...`) |
 | `lua`, `lua5`, `lua54` | luarocks | Auto (`luarocks --tree ... install`) |
-| `java`, `jvm`, `scala`, `kotlin` | JVM | Shared JVM shim; custom install |
+| `java`, `jvm`, `kotlin` | JVM | Shared JVM shim; custom install |
 | `wasm`, `wat`, `wasm32` | - | Registry entry for the Wasm shim |
 | `worker`, `any`, `fallback` | - | Persistent-worker shim for runtimes that cannot be embedded |
-| `c`, `cpp`, `csharp`, `f`, `fsharp`, `php`, `swift` | host tool | Custom commands / host toolchain |
+| `c`, `cpp`, `csharp`, `php`, `swift` | host tool | Custom commands / host toolchain |
 | `custom` | - | Declares a library with no automatic install |
 
 Every language is treated equally: each has a sandbox directory under the
@@ -285,7 +285,7 @@ than failing to link.
 |------|---------------|
 | `shims/python` | One persistent `python3` child; no CPython headers required |
 | `shims/node` | One embedded Node/V8 environment |
-| `shims/jvm` | One shared `JNI_CreateJavaVM` for Java/Scala/Kotlin |
+| `shims/jvm` | One shared `JNI_CreateJavaVM` for Java/Kotlin |
 | `shims/ruby` | Embedded `libruby`, `rb_protect` around every call |
 | `shims/lua` | Embedded Lua, `lua_pcall` around every call |
 | `shims/wasm` | Wasmtime engine and guest module |

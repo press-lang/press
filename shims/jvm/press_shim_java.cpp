@@ -1,5 +1,5 @@
-// JVM Part 9 backend. One embedded Java VM per process, shared by the Java,
-// Scala, and Kotlin registry entries. Built with -fvisibility=hidden; only
+// JVM Part 9 backend. One embedded Java VM per process, shared by the Java
+// and Kotlin registry entries. Built with -fvisibility=hidden; only
 // press_shim_java() is exported.
 //
 // The shim speaks the ABI in runtime/press_shim.h / src/abi.rs. Every JNI

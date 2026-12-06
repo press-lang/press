@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn jvm_aliases_share_one_getter() {
         let specs = shim_specs();
-        for language in ["java", "jvm", "scala", "kotlin"] {
+        for language in ["java", "jvm", "kotlin"] {
             assert!(
                 specs
                     .iter()
