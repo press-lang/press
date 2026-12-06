@@ -26,7 +26,6 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'src/**'
-      - 'pressui/**'
       - 'vendor/**'
       - 'build.rs'
   pull_request:
@@ -37,7 +36,6 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'src/**'
-      - 'pressui/**'
       - 'vendor/**'
       - 'build.rs'
   workflow_dispatch:
@@ -69,6 +67,16 @@ jobs:
           sudo apt-get install -y llvm-21-dev libpolly-21-dev zlib1g-dev libffi-dev libxml2-dev
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
 
+      # Build and install pressUI plugin
+      - name: Build pressUI plugin
+        working-directory: ../../pressUI
+        run: cargo build --release
+
+      - name: Install pressUI plugin
+        run: |
+          chmod +x target/release/presslang target/release/rho
+          ./target/release/rho plugin install ../../pressUI --yes
+
       # `compiler-rho` has already finished, so this artifact is the compiler
       # built from this commit in this run - never a cached or older build.
       - name: Download compiler + rho
@@ -82,7 +90,6 @@ jobs:
         run: |
           chmod +x target/release/presslang target/release/rho
           ls -la target/release/presslang target/release/rho
-          ls -la target/release/libpressui.a
           test "$(cat target/release/press-binaries.commit)" = "$GITHUB_SHA" \
             || { echo "downloaded compiler was not built from $GITHUB_SHA"; exit 1; }
           target/release/rho help
@@ -121,9 +128,12 @@ jobs:
           path: example/press
           retention-days: 7
 
-      # pressUI is built into the toolchain: `rho build` links the bundled
-      # egui-wgpu runtime into applications that call `@pressUI`. The runner
-      # has no display, so the app runs its view once in headless mode.
+      # pressUI is now a separate plugin: install it, pin it, then build the example.
+      - name: Pin pressUI plugin for example
+        working-directory: example/pressui
+        run: |
+          ../../../target/release/rho plugin pin pressUI 0.1.0
+
       - name: Build the pressUI example
         working-directory: example/pressui
         run: |

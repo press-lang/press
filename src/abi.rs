@@ -106,28 +106,11 @@ pub fn shim_symbol_for(shim_file: &str) -> Option<String> {
     }
 }
 
-/// Built-in UI backend. Unlike foreign package ecosystems it needs no
-/// `steal()` declaration; `rho` links `libpressui.a` only when the AST uses it.
-pub const PRESS_UI_LANGUAGE: &str = "pressUI";
-
-pub fn is_press_ui(language: &str) -> bool {
-    language.eq_ignore_ascii_case(PRESS_UI_LANGUAGE)
-}
-
 /// All language keys/aliases that declare a shim in the registry. Codegen
 /// uses this to build the weak getter table; `rho build` uses the same fields
 /// to decide which shim objects to compile and link.
 pub fn shim_specs() -> Vec<ShimSpec> {
-    let mut specs = vec![
-        ShimSpec {
-            language: PRESS_UI_LANGUAGE.to_string(),
-            getter: "press_shim_pressui".to_string(),
-        },
-        ShimSpec {
-            language: "pressui".to_string(),
-            getter: "press_shim_pressui".to_string(),
-        },
-    ];
+    let mut specs = Vec::new();
     for def in ecosystem::environment_languages() {
         let Some(file) = def.shim.as_deref() else {
             continue;
@@ -167,15 +150,6 @@ mod tests {
             Some("press_shim_my_lang".to_string())
         );
         assert_eq!(shim_symbol_for("libnode.so"), None);
-    }
-
-    #[test]
-    fn press_ui_is_a_builtin_shim() {
-        let specs = shim_specs();
-        assert!(specs.iter().any(|s| s.language == "pressUI"
-            && s.getter == "press_shim_pressui"));
-        assert!(specs.iter().any(|s| s.language == "pressui"
-            && s.getter == "press_shim_pressui"));
     }
 
     #[test]

@@ -19,12 +19,6 @@ pub fn collect_steals_from_text(text: &str) -> Result<Vec<RhoEntry>, String> {
     Ok(out)
 }
 
-/// Whether a real foreign-call AST node targets the built-in UI backend.
-/// This deliberately uses the parser rather than searching source text.
-pub fn source_uses_press_ui(text: &str) -> Result<bool, String> {
-    Ok(parse_statements(text)?.iter().any(expr_uses_press_ui))
-}
-
 fn parse_statements(text: &str) -> Result<Vec<Expr>, String> {
     let mut expressions = Vec::new();
     for source in crate::parser::logical_lines(text) {
@@ -41,44 +35,6 @@ fn parse_statements(text: &str) -> Result<Vec<Expr>, String> {
         expressions.push(expr);
     }
     Ok(expressions)
-}
-
-fn expr_uses_press_ui(expr: &Expr) -> bool {
-    match expr {
-        Expr::ForeignCall { language, args, .. } => {
-            crate::abi::is_press_ui(language) || args.iter().any(expr_uses_press_ui)
-        }
-        Expr::FunctionDef(_, _, body) => expr_uses_press_ui(body),
-        Expr::Let { bindings, body } => {
-            bindings.iter().any(|binding| {
-                binding.default.as_ref().is_some_and(expr_uses_press_ui)
-            }) || expr_uses_press_ui(body)
-        }
-        Expr::IfCond(condition, then_branch, else_branch) => {
-            expr_uses_press_ui(condition)
-                || expr_uses_press_ui(then_branch)
-                || else_branch.as_deref().is_some_and(expr_uses_press_ui)
-        }
-        Expr::Loop { condition, body } => {
-            expr_uses_press_ui(condition) || expr_uses_press_ui(body)
-        }
-        Expr::Try { body, handler } => expr_uses_press_ui(body) || expr_uses_press_ui(handler),
-        Expr::Block(items) => items.iter().any(expr_uses_press_ui),
-        Expr::FunctionCall(_, args) => args.iter().any(expr_uses_press_ui),
-        Expr::Neg(inner) | Expr::Return(inner) => expr_uses_press_ui(inner),
-        Expr::BinaryOp { left, right, .. } => {
-            expr_uses_press_ui(left) || expr_uses_press_ui(right)
-        }
-        Expr::Update { value, .. } => expr_uses_press_ui(value),
-        Expr::Import { functions, .. } => functions.values().any(|f| expr_uses_press_ui(&f.body)),
-        Expr::Steal { .. }
-        | Expr::Use { .. }
-        | Expr::Number(_)
-        | Expr::String(_)
-        | Expr::Boolean(_)
-        | Expr::Null
-        | Expr::Variable(_) => false,
-    }
 }
 
 /// Walk the parsed AST and collect every `Steal` node, including ones nested
@@ -146,5 +102,110 @@ fn collect_steals(expr: &Expr, out: &mut Vec<RhoEntry>) {
             }
         }
         Expr::Number(_) | Expr::String(_) | Expr::Boolean(_) | Expr::Null | Expr::Variable(_) => {}
+    }
+}
+
+/// One explicit `func(args)@tag` call target found in a source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignTarget {
+    pub tag: String,
+    pub function: String,
+}
+
+/// Collect every explicit foreign-call target in a program so `rho` can match
+/// `@tag` uses against installed plugins before codegen runs. Like the `steal`
+/// scan this is parser-based: it sees targets nested in `def` bodies, blocks and
+/// branches, and it does not match comment text.
+pub fn collect_foreign_targets_from_text(text: &str) -> Result<Vec<ForeignTarget>, String> {
+    let mut out = Vec::new();
+    for expr in parse_statements(text)? {
+        collect_foreign_targets(&expr, &mut out);
+    }
+    Ok(out)
+}
+
+/// Same, for a whole project: targets from every file, deduplicated while
+/// keeping first-seen order so diagnostics are stable.
+pub fn collect_foreign_targets_from_files(
+    texts: impl IntoIterator<Item = String>,
+) -> Result<Vec<ForeignTarget>, String> {
+    let mut out = Vec::new();
+    for text in texts {
+        for target in collect_foreign_targets_from_text(&text)? {
+            if !out.contains(&target) {
+                out.push(target);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn collect_foreign_targets(expr: &Expr, out: &mut Vec<ForeignTarget>) {
+    match expr {
+        Expr::ForeignCall {
+            function,
+            language,
+            args,
+        } => {
+            out.push(ForeignTarget {
+                tag: language.clone(),
+                function: function.clone(),
+            });
+            for a in args {
+                collect_foreign_targets(a, out);
+            }
+        }
+        Expr::FunctionDef(_, _, body) => collect_foreign_targets(body, out),
+        Expr::Let { bindings, body } => {
+            for b in bindings {
+                if let Some(v) = &b.default {
+                    collect_foreign_targets(v, out);
+                }
+            }
+            collect_foreign_targets(body, out);
+        }
+        Expr::IfCond(c, t, e) => {
+            collect_foreign_targets(c, out);
+            collect_foreign_targets(t, out);
+            if let Some(e) = e {
+                collect_foreign_targets(e, out);
+            }
+        }
+        Expr::Loop { condition, body } => {
+            collect_foreign_targets(condition, out);
+            collect_foreign_targets(body, out);
+        }
+        Expr::Try { body, handler } => {
+            collect_foreign_targets(body, out);
+            collect_foreign_targets(handler, out);
+        }
+        Expr::Block(items) => {
+            for it in items {
+                collect_foreign_targets(it, out);
+            }
+        }
+        Expr::FunctionCall(_, args) => {
+            for a in args {
+                collect_foreign_targets(a, out);
+            }
+        }
+        Expr::Neg(e) | Expr::Return(e) => collect_foreign_targets(e, out),
+        Expr::BinaryOp { left, right, .. } => {
+            collect_foreign_targets(left, out);
+            collect_foreign_targets(right, out);
+        }
+        Expr::Update { value, .. } => collect_foreign_targets(value, out),
+        Expr::Import { functions, .. } => {
+            for f in functions.values() {
+                collect_foreign_targets(&f.body, out);
+            }
+        }
+        Expr::Steal { .. }
+        | Expr::Use { .. }
+        | Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Boolean(_)
+        | Expr::Null
+        | Expr::Variable(_) => {}
     }
 }

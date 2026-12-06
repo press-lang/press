@@ -1,7 +1,8 @@
 use press::ecosystem::{LanguageDef, RhoEntry, RhoList};
 use press::environment::EnvironmentStore;
-use press::rho_scan::{collect_steals_from_text, source_uses_press_ui};
+use press::rho_scan::{collect_foreign_targets_from_files, collect_steals_from_text};
 use rayon::prelude::*;
+mod rho_plugin;
 mod rho_ui;
 
 use std::collections::{BTreeMap, HashSet};
@@ -38,6 +39,7 @@ fn dispatch(args: &[String]) {
         "help" => cmd_help(),
         "build" => cmd_build(),
         "index" => cmd_index(),
+        "plugin" => rho_plugin::dispatch(&args[1..], &project_root()),
         "sandbox" => cmd_sandbox(&args[1..]),
         "env" => cmd_env(&args[1..]),
         other => {
@@ -55,6 +57,8 @@ fn print_usage() {
     println!("  rho help            Show this help");
     println!("  rho build           Generate rho.list, use/install global language envs, LLVM-build");
     println!("  rho index           Write pressINDEX/<lang>/<lib>.json member lists");
+    println!("  rho plugin <cmd>    Install/inspect/remove plugins, pin them for a build");
+    println!("                      (rho plugin help)");
     println!("  rho sandbox <lang>  Print the global sandbox path for a language");
     println!("  rho env             Manage global language environments");
     println!("  rho env list        List global language environments");
@@ -300,7 +304,8 @@ fn run_build(progress: &rho_ui::Progress) -> Result<PathBuf, String> {
     }
 
     let shims = collect_shims(progress, &list)?;
-    build_with_llvm(progress, &root, &shims)
+    let plugins = resolve_plugins(progress, &root)?;
+    build_with_llvm(progress, &root, &shims, &plugins)
 }
 
 /// Merge aliases into canonical environment names. For example, `python`,
@@ -434,6 +439,75 @@ fn install_entry(
         sandbox.display()
     ));
     Ok(())
+}
+
+/// Plugin tags this project uses, validated against the store and the project
+/// lockfile. Returns the bindings that codegen and the plugin host config are
+/// built from. `rho build` installs nothing: an installed plugin the sources use
+/// without a pin is an error, and a pin that no longer matches the store is an
+/// error, so a build cannot be moved onto a different binary by accident.
+fn resolve_plugins(
+    progress: &rho_ui::Progress,
+    root: &Path,
+) -> Result<Vec<press::plugins::PluginBinding>, String> {
+    let store = EnvironmentStore::from_env();
+    let lock = press::plugins::PluginLock::load(root)?;
+    let tags = project_foreign_tags(root)?;
+    if tags.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (installed, _broken) = press::plugins::list(&store);
+    let installed_tags: std::collections::BTreeMap<String, String> = installed
+        .iter()
+        .map(|plugin| {
+            (
+                plugin.tag().to_ascii_lowercase(),
+                plugin.version().to_string(),
+            )
+        })
+        .collect();
+    for tag in &tags {
+        let lowered = tag.to_ascii_lowercase();
+        if installed_tags.contains_key(&lowered) && lock.pinned(&lowered).is_none() {
+            return Err(format!(
+                "plugin `{tag}` (version {}) is installed but not pinned in {}; run `rho plugin \
+                 pin {} {}`",
+                installed_tags[&lowered],
+                press::plugins::LOCK_FILE,
+                tag,
+                installed_tags[&lowered]
+            ));
+        }
+    }
+    let bindings = press::plugins::bindings_for(&store, &lock, &tags)?;
+    for binding in &bindings {
+        progress.log(format!(
+            "using plugin {} {} ({} functions)",
+            binding.tag,
+            binding.version,
+            binding.functions.len()
+        ));
+    }
+    Ok(bindings)
+}
+
+/// Every `@tag` used by an explicit foreign call in this project. Parser-based,
+/// so comments and string literals cannot create a dependency.
+fn project_foreign_tags(root: &Path) -> Result<Vec<String>, String> {
+    let mut texts = Vec::new();
+    for path in find_pressl_files(root)? {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+        texts.push(text);
+    }
+    let mut tags: Vec<String> = Vec::new();
+    for target in collect_foreign_targets_from_files(texts)? {
+        let lowered = target.tag.to_ascii_lowercase();
+        if !tags.contains(&lowered) {
+            tags.push(lowered);
+        }
+    }
+    Ok(tags)
 }
 
 /// Shims needed by the languages present in `rho.list`, deduplicated by
@@ -788,6 +862,163 @@ fn lookup_shim_var(name: &str) -> Result<String, String> {
 
 /// Compile one shim to a localized object file. Only its getter stays global;
 /// everything else is hidden and localized so two shims cannot collide.
+/// Compile the plugin host runtime plus a generated table of the plugins this
+/// build pinned. Two objects come back because the generated half is per
+/// project while the runtime half only changes when press changes.
+///
+/// The generated file is the sole place plugin identity crosses into the
+/// produced binary: tag, pinned version, absolute executable path, exported
+/// functions and their idle deadlines. Nothing is searched for at run time.
+fn build_plugin_host(
+    progress: &rho_ui::Progress,
+    root: &Path,
+    plugins: &[press::plugins::PluginBinding],
+) -> Result<Vec<PathBuf>, String> {
+    let runtime_source = locate_plugin_runtime_source(root).ok_or_else(|| {
+        "plugin host runtime source (runtime/press_plugin_host.c) not found near the press          checkout"
+            .to_string()
+    })?;
+    let store = EnvironmentStore::from_env();
+    let out_dir = store.plugins_dir().join(".host");
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("cannot create {}: {}", out_dir.display(), e))?;
+
+    let generated = generate_plugin_table(root, plugins)?;
+
+    let include_dir = runtime_source
+        .parent()
+        .ok_or_else(|| "plugin runtime source has no parent directory".to_string())?
+        .to_path_buf();
+    let mut objects = Vec::new();
+    objects.push(compile_plugin_object(
+        progress,
+        &out_dir,
+        "press_plugin_host",
+        &runtime_source,
+        &include_dir,
+    )?);
+    objects.push(compile_plugin_object(
+        progress,
+        &out_dir,
+        "press_plugins_table",
+        &generated,
+        &include_dir,
+    )?);
+    Ok(objects)
+}
+
+/// Compile one C source into the plugin object cache, keyed by content so a
+/// rebuild with different pinned plugins cannot reuse the wrong object.
+fn compile_plugin_object(
+    progress: &rho_ui::Progress,
+    out_dir: &Path,
+    stem: &str,
+    source: &Path,
+    include_dir: &Path,
+) -> Result<PathBuf, String> {
+    let digest = press::plugins::sha256_file(source)?;
+    let short: String = digest.chars().take(16).collect();
+    let object = out_dir.join(format!("{}.{}.o", stem, short));
+    if object.is_file() {
+        return Ok(object);
+    }
+    let counter = BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = out_dir.join(format!(
+        ".{}.{}.{}.o",
+        stem,
+        std::process::id(),
+        counter
+    ));
+    let status = progress
+        .run(
+            Command::new("gcc")
+                .args(["-O2", "-std=gnu11", "-Wall", "-c"])
+                .arg("-I")
+                .arg(include_dir)
+                .arg(source)
+                .arg("-o")
+                .arg(&temporary),
+        )
+        .map_err(|e| format!("gcc invocation failed for {}: {}", stem, e))?;
+    if !status.success() {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("plugin host object {} failed to compile", stem));
+    }
+    fs::rename(&temporary, &object)
+        .map_err(|e| format!("failed to publish {}: {}", object.display(), e))?;
+    Ok(object)
+}
+
+/// Write `press_plugins_gen.c` next to the other generated build files.
+fn generate_plugin_table(
+    root: &Path,
+    plugins: &[press::plugins::PluginBinding],
+) -> Result<PathBuf, String> {
+    let path = root.join("press_plugins_gen.c");
+    let mut text = String::new();
+    text.push_str("/* Generated by `rho build`. Do not edit. */\n");
+    text.push_str("#include \"press_plugin_host.h\"\n\n");
+    for (index, binding) in plugins.iter().enumerate() {
+        text.push_str(&format!(
+            "static const struct press_plugin_fn press_plugin_fns_{}[] = {{\n",
+            index
+        ));
+        for (name, idle_ms) in &binding.functions {
+            text.push_str(&format!(
+                "    {{ {}, {}ULL }},\n",
+                c_string_literal(name),
+                idle_ms
+            ));
+        }
+        text.push_str("    { 0, 0 }\n};\n\n");
+    }
+    text.push_str("const struct press_plugin_desc press_plugins[] = {\n");
+    for (index, binding) in plugins.iter().enumerate() {
+        text.push_str(&format!(
+            "    {{ {}, {}, {}, press_plugin_fns_{}, {}u }},\n",
+            c_string_literal(&binding.tag),
+            c_string_literal(&binding.version),
+            c_string_literal(&binding.exe.display().to_string()),
+            index,
+            binding.functions.len()
+        ));
+    }
+    text.push_str("};\n");
+    text.push_str(&format!(
+        "const uint32_t press_plugin_count = {}u;\n",
+        plugins.len()
+    ));
+    fs::write(&path, &text)
+        .map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
+    Ok(path)
+}
+
+/// C string literal with the usual escapes. Paths come from the store, which a
+/// user controls, so quotes and backslashes must not break out of the literal.
+fn c_string_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+/// Find `runtime/press_plugin_host.c`, using the same search as shim sources.
+fn locate_plugin_runtime_source(root: &Path) -> Option<PathBuf> {
+    let relative = Path::new("runtime").join("press_plugin_host.c");
+    locate_shim_source(root, &relative.to_string_lossy().replace('\\', "/"))
+        .or_else(|| locate_shim_source(root, "runtime/press_plugin_host.c"))
+}
+
 fn build_shim(
     progress: &rho_ui::Progress,
     root: &Path,
@@ -865,68 +1096,11 @@ fn build_shim(
     Ok(object)
 }
 
-/// Locate the Rust static runtime built beside the toolchain. An override is
-/// useful for packaged installations whose lib/ directory is separate from
-/// the rho executable.
-fn locate_pressui_staticlib() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("PRESS_UI_STATICLIB").map(PathBuf::from) {
-        return path.is_file().then_some(path);
-    }
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(directory) = exe.parent() {
-            candidates.push(directory.join("libpressui.a"));
-            candidates.push(directory.join("deps/libpressui.a"));
-        }
-    }
-    // Packaged installations keep the runtime outside the binary directory.
-    candidates.push(PathBuf::from("/usr/lib/presslang/libpressui.a"));
-    candidates.push(PathBuf::from("/usr/local/lib/presslang/libpressui.a"));
-    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(checkout.join("target/debug/libpressui.a"));
-    candidates.push(checkout.join("target/release/libpressui.a"));
-    if let Some(path) = candidates.into_iter().find(|path| path.is_file()) {
-        return Some(path);
-    }
-
-    // Some Cargo build-dir layouts retain hashed outputs instead of hard-
-    // linking the final staticlib into target/<profile>/. Search only this
-    // crate's artifact directory and prefer the most recently built archive.
-    let mut roots = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(directory) = exe.parent() {
-            roots.push(directory.join("build/pressui"));
-        }
-    }
-    roots.push(checkout.join("target/debug/build/pressui"));
-    roots.push(checkout.join("target/release/build/pressui"));
-    let mut archives = Vec::new();
-    for root in roots {
-        let Ok(hashes) = fs::read_dir(root) else { continue };
-        for hash in hashes.flatten() {
-            let directory = hash.path().join("out");
-            let Ok(files) = fs::read_dir(directory) else { continue };
-            for file in files.flatten() {
-                let path = file.path();
-                let is_archive = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("libpressui") && name.ends_with(".a"));
-                if is_archive {
-                    let modified = file.metadata().and_then(|m| m.modified()).ok();
-                    archives.push((modified, path));
-                }
-            }
-        }
-    }
-    archives.sort_by(|a, b| b.0.cmp(&a.0));
-    archives.into_iter().next().map(|(_, path)| path)
-}
-
 fn build_with_llvm(
     progress: &rho_ui::Progress,
     root: &Path,
     shims: &[(String, LanguageDef)],
+    plugins: &[press::plugins::PluginBinding],
 ) -> Result<PathBuf, String> {
     // Find a single entry point: pressSRC/main.pressl, otherwise main.pressl.
     let candidates = [root.join("pressSRC/main.pressl"), root.join("main.pressl")];
@@ -937,22 +1111,29 @@ fn build_with_llvm(
     let source = std::fs::read_to_string(entry)
         .map_err(|e| format!("failed to read {}: {}", entry.display(), e))?;
 
-    let uses_press_ui = source_uses_press_ui(&source)
-        .map_err(|e| format!("failed to inspect pressUI calls: {}", e))?;
-    let pressui_staticlib = if uses_press_ui {
-        Some(locate_pressui_staticlib().ok_or_else(|| {
-            "pressUI is built in, but libpressui.a is missing; run `cargo build -p pressui` \
-             or set PRESS_UI_STATICLIB to its installed path".to_string()
-        })?)
-    } else {
-        None
-    };
-
     let ll = root.join("press.ll");
     progress.step("Generate LLVM IR", || {
         // Compile the press source to LLVM IR using the press codegen backend.
         let ctx = inkwell::context::Context::create();
         let mut cg = press::codegen::Codegen::new(&ctx);
+        if !plugins.is_empty() {
+            // Calls with a pinned plugin tag dispatch through the plugin host
+            // runtime instead of the weak-shim table, and undeclared exports are
+            // rejected at build time.
+            cg.set_plugins(
+                plugins
+                    .iter()
+                    .map(|binding| press::codegen::PluginTarget {
+                        tag: binding.tag.clone(),
+                        functions: binding
+                            .functions
+                            .iter()
+                            .map(|(name, _)| name.clone())
+                            .collect(),
+                    })
+                    .collect(),
+            );
+        }
         cg.compile_entry(&source)
             .map_err(|e| format!("codegen error: {}", e))?;
         cg.module()
@@ -1000,27 +1181,20 @@ fn build_with_llvm(
         }
     }
 
-    if let Some(staticlib) = pressui_staticlib {
-        progress.log(format!("linking built-in pressUI runtime: {}", staticlib.display()));
-        objects.push(staticlib);
+    // Plugin host runtime: one object for the runtime and one generated from
+    // the pinned installs, so the produced binary carries the exact plugin
+    // versions the project agreed to.
+    if !plugins.is_empty() {
+        let objects_new =
+            progress.step(format!("Build plugin host ({} plugin(s))", plugins.len()), || {
+                build_plugin_host(progress, root, plugins)
+            })?;
+        objects.extend(objects_new);
     }
 
     // Some distros build gcc with PIE enabled by default; `-no-pie` keeps the
     // link working on both PIE-default and non-PIE-default toolchains.
-    let mut link_args = vec!["-O2", "-pthread", "-no-pie"];
-    if uses_press_ui {
-        // run("view") resolves the compiled zero-argument press function by
-        // symbol name on each app startup. Static Rust runtimes also need the
-        // platform libraries normally supplied by rustc's final link step.
-        link_args.extend([
-            "-Wl,--export-dynamic",
-            "-Wl,--undefined=press_shim_pressui",
-            "-ldl",
-            "-lm",
-            "-lrt",
-            "-lutil",
-        ]);
-    }
+    let link_args = vec!["-O2", "-pthread", "-no-pie"];
     progress.step("Link executable (gcc)", || {
         let gcc = progress
             .run(

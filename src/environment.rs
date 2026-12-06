@@ -19,6 +19,9 @@ const MANIFEST_FILE: &str = ".rho-environment.json";
 const LOCK_DIR: &str = ".lock";
 const INSTALL_LOCK_FILE: &str = ".install.lock";
 const SHIMS_DIR: &str = "shims";
+/// Directory holding installed plugins. Like `shims` it is not a language
+/// environment, so it must stay out of every store listing.
+pub const PLUGINS_DIR: &str = "plugins";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The global language-environment store.
@@ -65,6 +68,11 @@ impl EnvironmentStore {
     /// Directory containing compiled language shims.
     pub fn shims_dir(&self) -> PathBuf {
         self.root.join(SHIMS_DIR)
+    }
+
+    /// Root of the installed-plugin tree: `plugins/<tag>/<version>/`.
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.root.join(PLUGINS_DIR)
     }
 
     fn manifest_path(&self, language: &str) -> PathBuf {
@@ -263,9 +271,10 @@ pub struct InstallLock {
 }
 
 /// Whether a directory name under the store root is a language environment.
-/// Dot-directories and the shared `shims` directory are not.
+/// Dot-directories, the shared `shims` directory, and the `plugins` tree are
+/// not.
 fn is_environment_name(name: &str) -> bool {
-    !name.starts_with('.') && name != SHIMS_DIR
+    !name.starts_with('.') && name != SHIMS_DIR && name != PLUGINS_DIR
 }
 
 /// Make a path absolute against the current directory, resolving symlinks

@@ -5,6 +5,7 @@ pub mod environment;
 pub mod eval;
 pub mod expr;
 pub mod parser;
+pub mod plugins;
 pub mod resolve;
 pub mod rho_scan;
 pub mod value;

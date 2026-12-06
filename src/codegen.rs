@@ -17,6 +17,15 @@ use std::collections::{BTreeSet, HashMap};
 /// A press value is one `i64`: an inline f64 when the quiet-NaN bits are clear,
 /// otherwise a tag in bits 48..51 plus a 48-bit payload. See `src/value.rs`.
 /// No heap object is allocated for numbers, booleans or null.
+/// One plugin installed for this build, as codegen needs it: the tag it owns
+/// and the functions it declares. The executable path and timeouts are baked
+/// separately into the generated plugin-host config by `rho build`.
+#[derive(Debug, Clone)]
+pub struct PluginTarget {
+    pub tag: String,
+    pub functions: Vec<String>,
+}
+
 pub struct Codegen<'ctx> {
     ctx: &'ctx Context,
     module: Module<'ctx>,
@@ -36,6 +45,20 @@ pub struct Codegen<'ctx> {
     press_steal: FunctionValue<'ctx>,
     press_foreign: FunctionValue<'ctx>,
     press_foreign_count: FunctionValue<'ctx>,
+    /// Plugin dispatch (protocol v1, see `press-rs-lib/PROTOCOL.md`). Calls
+    /// whose tag is an installed plugin go through the plugin host runtime
+    /// rather than the weak-shim table.
+    press_plugin_call: FunctionValue<'ctx>,
+    press_plugin_register: FunctionValue<'ctx>,
+    /// Installed plugin tags for the project being compiled, keyed by
+    /// lowercased tag because dispatch folds case.
+    plugins: HashMap<String, PluginTarget>,
+    /// Set once a call lowers to the plugin runtime, so the link step knows the
+    /// plugin host object is required.
+    uses_plugins: bool,
+    /// Known function names in declaration order: candidates for plugin
+    /// callbacks, which v1 restricts to zero-argument functions.
+    declared_functions: Vec<String>,
     /// Compile-time table of `{language, getter}` shim bindings. Getter
     /// declarations are `extern_weak`, so binaries with no shim linked simply
     /// see null entries.
@@ -183,6 +206,17 @@ impl<'ctx> Codegen<'ctx> {
             false,
         );
         let press_foreign = module.add_function("press_foreign", foreign_ty, None);
+        // Plugin host runtime: `press_plugin_call(tag, fn, args, argc)` and
+        // `press_plugin_register_callback(name, fn)`. Declared unconditionally;
+        // unreferenced, they cost nothing and never need the plugin object.
+        let plugin_call_ty = i64.fn_type(
+            &[i8_ptr.into(), i8_ptr.into(), i8_ptr.into(), i32.into()],
+            false,
+        );
+        let press_plugin_call = module.add_function("press_plugin_call", plugin_call_ty, None);
+        let plugin_register_ty = void.fn_type(&[i8_ptr.into(), i8_ptr.into()], false);
+        let press_plugin_register =
+            module.add_function("press_plugin_register_callback", plugin_register_ty, None);
         // Bridge-call counter (Part 4 acceptance): tallies press_foreign calls.
         let calls_global = module.add_global(i64, None, "press_foreign_calls");
         calls_global.set_initializer(&i64.const_int(0, false));
@@ -277,6 +311,11 @@ impl<'ctx> Codegen<'ctx> {
             press_steal,
             press_foreign,
             press_foreign_count,
+            press_plugin_call,
+            press_plugin_register,
+            uses_plugins: false,
+            declared_functions: Vec::new(),
+            plugins: HashMap::new(),
             shim_table,
             shim_resolve,
             foreign_calls: calls_global,
@@ -795,6 +834,11 @@ impl<'ctx> Codegen<'ctx> {
         let main_entry = self.ctx.append_basic_block(main.clone(), "entry");
         self.builder.position_at_end(main_entry);
         self.entry_block = Some(main_entry);
+        // Callback names must be in the host table before any call can ask the
+        // plugin to invoke one, so this runs ahead of the program body.
+        if !self.plugins.is_empty() {
+            self.register_plugin_callbacks();
+        }
         // Function bodies are emitted serially: inkwell's Context/Module are
         // not Sync, so per-function codegen cannot share them across threads.
         for (name, params, body) in &fn_defs {
@@ -845,6 +889,9 @@ impl<'ctx> Codegen<'ctx> {
                     == ReprKind::Num
             });
         self.numeric_functions.insert(name.to_string(), numeric);
+        if !self.declared_functions.iter().any(|n| n == name) {
+            self.declared_functions.push(name.to_string());
+        }
         let ft = if numeric {
             let pt_meta: Vec<BasicMetadataTypeEnum<'ctx>> =
                 params.iter().map(|_| self.f64.into()).collect();
@@ -1344,6 +1391,24 @@ impl<'ctx> Codegen<'ctx> {
                     };
                     (bytes, self.i64.const_int(vals.len() as u64, false))
                 };
+                if let Some(target) = self.plugins.get(&language.to_ascii_lowercase()).cloned() {
+                    // Installed plugin: dispatch through the plugin host runtime
+                    // instead of the weak-shim table. The manifest is the
+                    // contract, so calling an undeclared function is a build
+                    // error rather than a runtime surprise.
+                    if !target.functions.iter().any(|f| f == function) {
+                        return Err(format!(
+                            "plugin `{}` does not export `{}`; it declares {}",
+                            language,
+                            function,
+                            target.functions.join(", ")
+                        ));
+                    }
+                    self.uses_plugins = true;
+                    return Ok(Repr::Boxed(self.call_press_plugin(
+                        lang_ptr, func_ptr, args_ptr, argc,
+                    )));
+                }
                 let cache_key = format!("{}#{}", language, function);
                 Ok(Repr::Boxed(self.call_press_foreign(
                     func_ptr,
@@ -1885,6 +1950,89 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
             _ => unreachable!(),
+        }
+    }
+
+    /// Declare which plugin tags this project may call. Must be set before
+    /// `compile_entry` so bare `name(args)@tag` calls lower through the plugin
+    /// runtime.
+    pub fn set_plugins(&mut self, targets: Vec<PluginTarget>) {
+        for target in targets {
+            self.plugins.insert(target.tag.to_ascii_lowercase(), target);
+        }
+    }
+
+    /// Whether any call in this program goes to a plugin rather than a shim.
+    pub fn uses_plugins(&self) -> bool {
+        self.uses_plugins
+    }
+
+    fn call_press_plugin(
+        &mut self,
+        tag: PointerValue<'ctx>,
+        func: PointerValue<'ctx>,
+        args: PointerValue<'ctx>,
+        argc: IntValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        // Plugin tags fully bypass the shim cache: there is no function pointer
+        // to cache, the work is a round trip to another process.
+        let argc32 = self
+            .builder
+            .build_int_truncate(argc, self.i32, "plugin_argc")
+            .unwrap();
+        let call = self
+            .builder
+            .build_call(
+                self.press_plugin_call,
+                &[tag.into(), func.into(), args.into(), argc32.into()],
+                "plugin_call",
+            )
+            .unwrap();
+        match call.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::IntValue(v)) => v,
+            _ => unreachable!("press_plugin_call did not return a press_val"),
+        }
+    }
+
+    /// Every zero-argument function with the uniform `press_val` ABI becomes a
+    /// plugin callback target. A separate process cannot `dlsym` a Press
+    /// function, so the host needs its own name table; functions with the
+    /// unboxed numeric ABI cannot be called and are skipped.
+    fn register_plugin_callbacks(&mut self) {
+        for name in self.declared_functions.clone() {
+            let numeric = self
+                .numeric_functions
+                .get(&name)
+                .copied()
+                .unwrap_or(false);
+            let has_params = self
+                .function_arity
+                .get(&name)
+                .copied()
+                .unwrap_or(usize::MAX)
+                != 0;
+            if numeric || has_params {
+                continue;
+            }
+            let Some(fv) = self.functions.get(&name).cloned() else {
+                continue;
+            };
+            let name_ptr = self.string_ptr(&name);
+            let fn_ptr = self
+                .builder
+                .build_pointer_cast(
+                    fv.as_global_value().as_pointer_value(),
+                    self.i8_ptr,
+                    "plugin_cb",
+                )
+                .unwrap();
+            self.builder
+                .build_call(
+                    self.press_plugin_register,
+                    &[name_ptr.into(), fn_ptr.into()],
+                    "",
+                )
+                .ok();
         }
     }
 
@@ -3037,7 +3185,7 @@ fn validate_press_ui_runs(
         language,
     } = expr
     {
-        if crate::abi::is_press_ui(language) && function == "run" {
+        if language.eq_ignore_ascii_case("pressUI") && function == "run" {
             if args.len() > 1 {
                 return Err("pressUI run() accepts zero arguments or one view name".to_string());
             }
