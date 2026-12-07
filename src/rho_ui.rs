@@ -12,12 +12,14 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
+use crate::rho_plugin::pin_hint;
 use press::environment::{EnvironmentStore, LanguageEnvironment};
+use press::plugins::{self, InstallPlan};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 const LOG_CAPACITY: usize = 2000;
@@ -356,7 +358,7 @@ struct MenuCommand {
     description: &'static str,
 }
 
-const COMMANDS: [MenuCommand; 5] = [
+const COMMANDS: [MenuCommand; 6] = [
     MenuCommand {
         name: "build",
         arg: None,
@@ -376,6 +378,11 @@ const COMMANDS: [MenuCommand; 5] = [
         name: "env",
         arg: None,
         description: "Manage global language environments",
+    },
+    MenuCommand {
+        name: "plugin",
+        arg: None,
+        description: "Find, review and install plugins",
     },
     MenuCommand {
         name: "help",
@@ -475,8 +482,9 @@ fn menu_loop(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec<String>>> 
             KeyCode::Char('/') => {
                 terminal.draw(|frame| draw_status(frame, "Searching for projects..."))?;
                 menu.search = Some(ProjectSearch::new(
-                    find_projects(&menu.home),
+                    find_with_marker(&menu.home, is_project_marker),
                     menu.home.clone(),
+                    PROJECTS,
                 ));
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -510,9 +518,9 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Every directory under `root` that directly holds a `.pressl` file or a `rho.list`.
+/// Every directory under `root` that directly holds a file `marker` accepts.
 /// Hidden directories, symlinks and build/cache directories are not followed.
-fn find_projects(root: &Path) -> Vec<PathBuf> {
+fn find_with_marker(root: &Path, marker: fn(&OsStr) -> bool) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
@@ -529,7 +537,7 @@ fn find_projects(root: &Path) -> Vec<PathBuf> {
                 if depth < SEARCH_MAX_DEPTH && !skip_search_dir(&name) {
                     stack.push((entry.path(), depth + 1));
                 }
-            } else if kind.is_file() && is_project_marker(&name) {
+            } else if kind.is_file() && marker(&name) {
                 is_project = true;
             }
         }
@@ -544,6 +552,10 @@ fn find_projects(root: &Path) -> Vec<PathBuf> {
 fn is_project_marker(name: &OsStr) -> bool {
     name.to_str()
         .is_some_and(|n| n.ends_with(".pressl") || n == "rho.list")
+}
+
+fn is_plugin_marker(name: &OsStr) -> bool {
+    name.to_str() == Some("plugin.json")
 }
 
 fn skip_search_dir(name: &OsStr) -> bool {
@@ -582,15 +594,35 @@ enum SearchStep {
     Pick(PathBuf),
 }
 
+/// Wording for a search: what is being found, and what marks it on disk.
+struct SearchLabels {
+    noun: &'static str,
+    heading: &'static str,
+    marker: &'static str,
+}
+
+const PROJECTS: SearchLabels = SearchLabels {
+    noun: "project",
+    heading: " projects ",
+    marker: ".pressl files or rho.list",
+};
+
+const PLUGINS: SearchLabels = SearchLabels {
+    noun: "plugin",
+    heading: " plugins ",
+    marker: "plugin.json",
+};
+
 struct ProjectSearch {
     found: Vec<PathBuf>,
     query: String,
     state: ListState,
     home: PathBuf,
+    labels: SearchLabels,
 }
 
 impl ProjectSearch {
-    fn new(found: Vec<PathBuf>, home: PathBuf) -> Self {
+    fn new(found: Vec<PathBuf>, home: PathBuf, labels: SearchLabels) -> Self {
         let mut state = ListState::default();
         state.select(Some(0));
         ProjectSearch {
@@ -598,6 +630,7 @@ impl ProjectSearch {
             query: String::new(),
             state,
             home,
+            labels,
         }
     }
 
@@ -950,7 +983,7 @@ fn draw_search(frame: &mut Frame, search: &mut ProjectSearch) {
     .areas(frame.area());
 
     let matches = filter_projects(&search.found, &search.query);
-    let title = format!(" find project · {} found ", matches.len());
+    let title = format!(" find {} · {} found ", search.labels.noun, matches.len());
     let query_line = Line::from(vec![
         Span::styled("Search: ", Style::new().add_modifier(Modifier::BOLD)),
         Span::raw(search.query.clone()),
@@ -963,7 +996,7 @@ fn draw_search(frame: &mut Frame, search: &mut ProjectSearch) {
 
     let items: Vec<ListItem> = if matches.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
-            "no projects match (.pressl files or rho.list)",
+            format!("no {}s match ({})", search.labels.noun, search.labels.marker),
             Style::new().add_modifier(Modifier::DIM),
         )))]
     } else {
@@ -973,7 +1006,7 @@ fn draw_search(frame: &mut Frame, search: &mut ProjectSearch) {
             .collect()
     };
     let list = List::new(items)
-        .block(Block::bordered().title(" projects "))
+        .block(Block::bordered().title(search.labels.heading))
         .highlight_style(
             Style::new()
                 .fg(Color::Yellow)
@@ -985,6 +1018,206 @@ fn draw_search(frame: &mut Frame, search: &mut ProjectSearch) {
     frame.render_widget(
         Paragraph::new("type to filter   ↑/↓ move   Enter choose   Esc back")
             .block(Block::bordered()),
+        footer,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Plugin manager
+// ---------------------------------------------------------------------------
+
+/// Find a plugin on disk, review exactly what installing it runs, and install
+/// it only after the user confirms. This is the only place plugins are
+/// installed: the command line refuses to install.
+pub fn run_plugin_manager() -> io::Result<()> {
+    let mut terminal = ratatui::init();
+    let result = plugin_loop(&mut terminal);
+    ratatui::restore();
+    result
+}
+
+enum PluginScreen {
+    Search,
+    /// A plugin chosen from the search, waiting for the user's decision.
+    Review {
+        source: PathBuf,
+        plan: InstallPlan,
+        scroll: u16,
+    },
+    /// The result of an install, or why a source cannot be reviewed.
+    Outcome(String),
+}
+
+struct PluginManager {
+    store: EnvironmentStore,
+    home: PathBuf,
+    project: PathBuf,
+    search: ProjectSearch,
+    screen: PluginScreen,
+}
+
+impl PluginManager {
+    /// Review a plugin source. Only the manifest is read here; no plugin code runs.
+    fn review(&self, source: &Path) -> PluginScreen {
+        match plugins::plan_install(&self.store, source) {
+            Ok(plan) => PluginScreen::Review {
+                source: source.to_path_buf(),
+                plan,
+                scroll: 0,
+            },
+            Err(e) => PluginScreen::Outcome(format!(
+                "Cannot install {}:\n{}",
+                display_path(source, &self.home),
+                e
+            )),
+        }
+    }
+
+    /// Build and install a reviewed plugin, returning the text to show.
+    fn install(&self, source: &Path, plan: &InstallPlan) -> String {
+        // `plan.replaces` was shown in the review, so confirming it replaces the old version.
+        match plugins::install(&self.store, source, true, plan.replaces) {
+            Ok(plugin) => {
+                let mut text = format!(
+                    "Installed {} {} into {}",
+                    plugin.manifest.tag,
+                    plugin.manifest.version,
+                    display_path(&plugin.dir, &self.home)
+                );
+                if let Some(hint) = pin_hint(&plugin, &self.project) {
+                    text.push('\n');
+                    text.push_str(&hint);
+                }
+                text
+            }
+            Err(e) => format!("Install failed:\n{}", e),
+        }
+    }
+}
+
+fn plugin_loop(terminal: &mut DefaultTerminal) -> io::Result<()> {
+    terminal.draw(|frame| draw_status(frame, "Searching for plugins..."))?;
+    let home = home_dir();
+    let mut manager = PluginManager {
+        store: EnvironmentStore::from_env(),
+        search: ProjectSearch::new(
+            find_with_marker(&home, is_plugin_marker),
+            home.clone(),
+            PLUGINS,
+        ),
+        home,
+        project: std::env::current_dir()?,
+        screen: PluginScreen::Search,
+    };
+
+    loop {
+        terminal.draw(|frame| draw_plugins(frame, &mut manager))?;
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+
+        let next = match std::mem::replace(&mut manager.screen, PluginScreen::Search) {
+            PluginScreen::Search => match manager.search.key(key.code) {
+                SearchStep::Continue => PluginScreen::Search,
+                SearchStep::Cancel => return Ok(()),
+                SearchStep::Pick(path) => manager.review(&path),
+            },
+            PluginScreen::Review {
+                source,
+                plan,
+                scroll,
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => PluginScreen::Search,
+                KeyCode::Up | KeyCode::Char('k') => PluginScreen::Review {
+                    source,
+                    plan,
+                    scroll: scroll.saturating_sub(1),
+                },
+                KeyCode::Down | KeyCode::Char('j') => PluginScreen::Review {
+                    source,
+                    plan,
+                    scroll: scroll.saturating_add(1),
+                },
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    terminal.draw(|frame| {
+                        draw_status(
+                            frame,
+                            &format!("Building and installing {}...", plan.manifest.tag),
+                        )
+                    })?;
+                    PluginScreen::Outcome(manager.install(&source, &plan))
+                }
+                _ => PluginScreen::Review {
+                    source,
+                    plan,
+                    scroll,
+                },
+            },
+            // Any key dismisses the outcome and returns to the search.
+            PluginScreen::Outcome(_) => PluginScreen::Search,
+        };
+        manager.screen = next;
+    }
+}
+
+fn draw_plugins(frame: &mut Frame, manager: &mut PluginManager) {
+    match &manager.screen {
+        PluginScreen::Search => draw_search(frame, &mut manager.search),
+        PluginScreen::Review { plan, scroll, .. } => draw_review(frame, plan, *scroll),
+        PluginScreen::Outcome(text) => draw_outcome(frame, text),
+    }
+}
+
+fn draw_review(frame: &mut Frame, plan: &InstallPlan, scroll: u16) {
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(3),
+        Constraint::Length(3),
+    ])
+    .areas(frame.area());
+
+    let header_line = Line::from(vec![
+        Span::raw("Plugin: "),
+        Span::styled(
+            format!("{} {}", plan.manifest.tag, plan.manifest.version),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(header_line).block(Block::bordered().title(" review plugin ")),
+        header,
+    );
+
+    frame.render_widget(
+        Paragraph::new(plugins::describe_install(plan))
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0))
+            .block(Block::bordered().title(" what installing runs ")),
+        body,
+    );
+
+    let action = if plan.replaces { "y replace" } else { "y install" };
+    frame.render_widget(
+        Paragraph::new(format!("{}   ↑/↓ scroll   n/Esc back", action))
+            .block(Block::bordered()),
+        footer,
+    );
+}
+
+fn draw_outcome(frame: &mut Frame, text: &str) {
+    let [body, footer] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(frame.area());
+    frame.render_widget(
+        Paragraph::new(text)
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title(" plugin ")),
+        body,
+    );
+    frame.render_widget(
+        Paragraph::new("press any key to continue").block(Block::bordered()),
         footer,
     );
 }

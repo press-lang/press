@@ -9,6 +9,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use press::environment::EnvironmentStore;
+use press::plugins;
+
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/plugin_fixture.py");
 
 /// Every function name the fixtures can answer, with its manifest timeout.
@@ -215,12 +218,24 @@ fn project(name: &str, source: &str) -> PathBuf {
     dir
 }
 
+/// Installation is only offered by the interactive manager, which reviews the
+/// plan and then calls the same library function with trust. Tests stand in for
+/// that step by calling the library directly; the CLI itself must refuse `--yes`.
+fn lib_install(store: &Path, source: &Path, force: bool) -> Result<plugins::InstalledPlugin, String> {
+    plugins::install(&EnvironmentStore::new(store), source, true, force)
+}
+
 fn install(store: &Path, source: &Path) -> String {
-    ok(
-        store,
-        source,
-        &["plugin", "install", &source.display().to_string(), "--yes"],
-    )
+    let plugin = lib_install(store, source, false)
+        .unwrap_or_else(|e| panic!("install failed:\n{e}"));
+    format!("installed plugin {} {}", plugin.tag(), plugin.version())
+}
+
+/// The text of an install outcome, whether it succeeded or was refused.
+fn outcome(result: &Result<String, String>) -> String {
+    match result {
+        Ok(text) | Err(text) => text.clone(),
+    }
 }
 
 /// Install `tag` once per store. Tests that build several programs against the
@@ -295,10 +310,27 @@ fn install_reports_without_running_anything_until_yes() {
         text.contains("sha256") && text.matches(char::is_alphanumeric).count() > 0,
         "missing digest:\n{text}"
     );
-    assert!(text.contains("--yes"), "no instruction to confirm:\n{text}");
+    assert!(text.contains("rho plugin"), "no pointer to the manager:\n{text}");
     assert!(
         !store.join("plugins").join("calc").exists(),
         "a dry run must not install"
+    );
+
+    // The CLI cannot install, even when asked to.
+    let refused = rho(
+        &store,
+        &source,
+        &["plugin", "install", &source.display().to_string(), "--yes"],
+    );
+    assert!(!refused.status.success(), "the CLI must refuse --yes");
+    assert!(
+        combined(&refused).contains("cannot be installed from the command line"),
+        "{}",
+        combined(&refused)
+    );
+    assert!(
+        !store.join("plugins").join("calc").exists(),
+        "a refused install must not install"
     );
 }
 
@@ -342,24 +374,16 @@ fn install_then_list_inspect_and_remove_round_trip() {
     assert!(inspected.contains("sha256     :"), "{inspected}");
     assert!(inspected.contains("project pin: none"), "{inspected}");
 
-    // Installing the same version again needs --force.
-    let again = rho(
-        &store,
-        &source,
-        &["plugin", "install", &source.display().to_string(), "--yes"],
-    );
-    assert!(!again.status.success());
+    // Installing the same version again must be an explicit replacement.
+    let again = lib_install(&store, &source, false);
+    let text = again.as_ref().err().cloned().unwrap_or_default();
+    assert!(again.is_err(), "duplicate install must be refused");
     assert!(
-        combined(&again).contains("--force"),
-        "duplicate install must say how to override:\n{}",
-        combined(&again)
+        text.contains("rho plugin"),
+        "duplicate install must say how to replace it:\n{text}"
     );
-    let forced = ok(
-        &store,
-        &source,
-        &["plugin", "install", &source.display().to_string(), "--yes", "--force"],
-    );
-    assert!(forced.contains("installed plugin calc 1.0.0"), "{forced}");
+    let forced = lib_install(&store, &source, true).expect("replacement install");
+    assert_eq!(forced.version(), "1.0.0");
 
     let removed = ok(&store, &source, &["plugin", "remove", "calc"]);
     assert!(removed.contains("removed"), "{removed}");
@@ -428,8 +452,9 @@ fn a_plugin_is_not_a_language_environment() {
 // Manifest validation and tag collisions
 // ---------------------------------------------------------------------------
 
-fn install_raw(store: &Path, source: &Path) -> Output {
-    rho(store, source, &["plugin", "install", &source.display().to_string(), "--yes"])
+/// Install and return the refusal or success text, for tests that expect failure.
+fn install_raw(store: &Path, source: &Path) -> Result<String, String> {
+    lib_install(store, source, false).map(|p| format!("installed plugin {} {}", p.tag(), p.version()))
 }
 
 #[test]
@@ -513,11 +538,11 @@ fn malformed_manifests_are_rejected_before_anything_runs() {
         );
         fs::write(source.join("plugin.json"), text).unwrap();
         let out = install_raw(&store, &source);
-        assert!(!out.status.success(), "{name} should not install");
+        assert!(out.is_err(), "{name} should not install");
         assert!(
-            combined(&out).contains(expect),
+            outcome(&out).contains(expect),
             "{name}: expected {expect:?} in {}",
-            combined(&out)
+            outcome(&out)
         );
         assert!(
             !store.join("plugins").join("calc").exists(),
@@ -534,11 +559,11 @@ fn conflicting_tags_are_rejected() {
         let source = scratch(&format!("conflicts-{tag}"));
         plugin_source(&source, tag, "1.0.0", &[("plus", "default")], &[]);
         let out = install_raw(&store, &source);
-        assert!(!out.status.success(), "{tag} must not be a plugin tag");
+        assert!(out.is_err(), "{tag} must not be a plugin tag");
         assert!(
-            combined(&out).contains("collides with"),
+            outcome(&out).contains("collides with"),
             "{tag}: {}",
-            combined(&out)
+            outcome(&out)
         );
     }
     // Language keywords, builtins and store directory names.
@@ -546,11 +571,11 @@ fn conflicting_tags_are_rejected() {
         let source = scratch(&format!("conflicts-reserved-{tag}"));
         plugin_source(&source, tag, "1.0.0", &[("plus", "default")], &[]);
         let out = install_raw(&store, &source);
-        assert!(!out.status.success(), "{tag} is reserved");
+        assert!(out.is_err(), "{tag} is reserved");
         assert!(
-            combined(&out).contains("reserved"),
+            outcome(&out).contains("reserved"),
             "{tag}: {}",
-            combined(&out)
+            outcome(&out)
         );
     }
     // Case-insensitive collision against a plugin already installed.
@@ -560,11 +585,11 @@ fn conflicting_tags_are_rejected() {
     let other = scratch("conflicts-calc-upper");
     plugin_source(&other, "CALC", "1.0.0", &[("plus", "default")], &[]);
     let out = install_raw(&store, &other);
-    assert!(!out.status.success());
+    assert!(out.is_err());
     assert!(
-        combined(&out).contains("capitalization"),
+        outcome(&out).contains("capitalization"),
         "capitalization collision: {}",
-        combined(&out)
+        outcome(&out)
     );
 }
 
@@ -599,11 +624,11 @@ fn the_install_handshake_rejects_binaries_that_disagree_with_the_manifest() {
                 .collect::<Vec<_>>(),
         );
         let out = install_raw(&store, &source);
-        assert!(!out.status.success(), "{name} must not install");
+        assert!(out.is_err(), "{name} must not install");
         assert!(
-            combined(&out).contains(expect),
+            outcome(&out).contains(expect),
             "{name}: expected {expect:?} in {}",
-            combined(&out)
+            outcome(&out)
         );
         assert!(
             !store.join("plugins").join("calc").exists(),
@@ -672,7 +697,7 @@ fn install_can_build_the_payload_from_the_manifest() {
         ),
     )
     .unwrap();
-    // No payload yet: a plan without --yes reports that it still has to build.
+    // No payload yet: the review report says it still has to build.
     let report = rho(&store, &source, &["plugin", "install", &source.display().to_string()]);
     assert!(
         report.status.success(),

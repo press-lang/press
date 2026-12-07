@@ -1,12 +1,14 @@
 //! Plugin management commands: install, list, inspect, remove, pin, unpin.
 //!
-//! `rho plugin install` is the only place third-party plugin code is accepted,
-//! and it needs an explicit `--yes`. Without it rho reports exactly what would
-//! run (tag, version, executable path, digest, exports) and writes nothing.
+//! Third-party plugin code is installed only from the interactive manager
+//! (`rho plugin` in a terminal, or the menu). The scriptable `rho plugin install`
+//! reports exactly what would run and writes nothing; it refuses `--yes`, so
+//! installation cannot be automated.
 //!
 //! Everything stateful here is in `press::plugins`; this module only turns
 //! arguments into store calls and store results into terminal output.
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use press::environment::EnvironmentStore;
@@ -16,9 +18,11 @@ pub fn usage() -> String {
     "usage: rho plugin <command> [args]
 
 Commands:
-  rho plugin install <dir|plugin.json> [--yes] [--force]
-      Install a locally built plugin, or build it first via its manifest
-      build_command. Without --yes nothing is written and no plugin code runs.
+  rho plugin                 (in a terminal)
+      Open the plugin manager: find, review and install plugins, or remove them.
+  rho plugin install <dir|plugin.json>
+      Show what installing a local plugin would run. Nothing is written and no
+      plugin code runs. Installation itself happens only in the manager.
   rho plugin list
       List installed plugins with their versions and exports.
   rho plugin inspect <tag> [version]
@@ -37,7 +41,7 @@ Commands:
 pub fn dispatch(args: &[String], project_root: &std::path::Path) {
     let store = EnvironmentStore::from_env();
     let result = match args.first().map(String::as_str) {
-        Some("install") => install(&store, project_root, &args[1..]),
+        Some("install") => install(&store, &args[1..]),
         Some("list") | Some("ls") => list(&store),
         Some("inspect") => inspect(&store, project_root, &args[1..]),
         Some("remove") | Some("uninstall") => remove(&store, &args[1..]),
@@ -48,6 +52,9 @@ pub fn dispatch(args: &[String], project_root: &std::path::Path) {
             Ok(())
         }
         Some(other) => Err(format!("unknown plugin command '{other}'\n\n{}", usage())),
+        None if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => {
+            crate::rho_ui::run_plugin_manager().map_err(|e| format!("terminal error: {}", e))
+        }
         None => Err(usage()),
     };
     if let Err(e) = result {
@@ -79,28 +86,29 @@ fn parse(args: &[String]) -> Parsed {
     out
 }
 
-fn install(store: &EnvironmentStore, project_root: &std::path::Path, args: &[String]) -> Result<(), String> {
+fn install(store: &EnvironmentStore, args: &[String]) -> Result<(), String> {
     let parsed = parse(args);
+    if parsed.yes || parsed.force {
+        return Err(
+            "plugins cannot be installed from the command line; run `rho plugin` in a terminal, \
+             find the plugin there and confirm the install"
+                .to_string(),
+        );
+    }
     let source = parsed
         .positional
         .first()
         .map(PathBuf::from)
         .ok_or("rho plugin install needs a directory or plugin.json path")?;
     let plan = plugins::plan_install(store, &source)?;
-    if !parsed.yes {
-        // The trust decision, spelled out before any plugin code runs.
-        print!("{}", plugins::describe_install(&plan));
-        return Ok(());
-    }
-    let plugin = plugins::install(store, &source, true, parsed.force)?;
-    println!(
-        "installed plugin {} {} ({} exports) -> {}",
-        plugin.tag(),
-        plugin.version(),
-        plugin.manifest.function_names().len(),
-        plugin.exe.display()
-    );
-    println!("digest: {}", plugin.sha256);
+    // The trust decision, spelled out before any plugin code runs.
+    print!("{}", plugins::describe_install(&plan));
+    Ok(())
+}
+
+/// The pin command to suggest after an install, when this project has a lock or
+/// sources that a pin would affect.
+pub fn pin_hint(plugin: &plugins::InstalledPlugin, project_root: &std::path::Path) -> Option<String> {
     let has_lock = project_root.join(plugins::LOCK_FILE).is_file();
     let has_sources = std::fs::read_dir(project_root)
         .map(|entries| {
@@ -113,14 +121,13 @@ fn install(store: &EnvironmentStore, project_root: &std::path::Path, args: &[Str
             })
         })
         .unwrap_or(false);
-    if has_lock || has_sources {
-        println!(
+    (has_lock || has_sources).then(|| {
+        format!(
             "pin it for this project with: rho plugin pin {} {}",
             plugin.tag(),
             plugin.version()
-        );
-    }
-    Ok(())
+        )
+    })
 }
 
 fn list(store: &EnvironmentStore) -> Result<(), String> {
