@@ -375,11 +375,6 @@ const COMMANDS: [MenuCommand; 6] = [
         description: "Print the global sandbox path for a language",
     },
     MenuCommand {
-        name: "plugin",
-        arg: None,
-        description: "Find a plugin on disk and install it",
-    },
-    MenuCommand {
         name: "env",
         arg: None,
         description: "Manage global language environments",
