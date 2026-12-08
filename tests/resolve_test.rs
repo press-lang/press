@@ -204,8 +204,8 @@ fn registry_toml_alias_resolves_without_rust_changes() {
     )
     .unwrap();
     let registry = press::ecosystem::load_registry_from_dir(&dir).unwrap();
-    // Fixture extends the 20 built-ins.
-    assert!(registry.len() >= 21);
+    // Fixture extends the 19 built-ins.
+    assert!(registry.len() >= 20);
     let def = press::ecosystem::resolve_language_in(&registry, "qx").unwrap();
     assert_eq!(def.key, "quux");
     assert_eq!(def.name, "Quux");
@@ -218,10 +218,10 @@ fn registry_toml_alias_resolves_without_rust_changes() {
 
 #[test]
 fn builtin_registry_matches_toml_sources() {
-    // The compiled default registry is exactly the 22 embedded TOML files:
+    // The compiled default registry is exactly the 19 embedded TOML files:
     // no per-language Rust constructors remain.
     let registry = press::ecosystem::environment_languages();
-    assert_eq!(registry.len(), 22);
+    assert_eq!(registry.len(), 19);
     let py = press::ecosystem::resolve_language_in(&registry, "py").unwrap();
     assert_eq!(py.key, "python");
     assert!(py.aliases.contains(&"py3".to_string()));
@@ -229,6 +229,22 @@ fn builtin_registry_matches_toml_sources() {
         let def = press::ecosystem::resolve_language_in(&registry, alias).unwrap();
         assert_eq!(def.key, key);
         assert!(def.shim_src.is_some(), "{} has no shim source", key);
+    }
+}
+
+#[test]
+fn every_toolchain_has_a_system_package_mapping() {
+    // `rho build` can only auto-install a missing toolchain when the registry
+    // names the package for the host's package manager. A tool check without
+    // any `pkg_*` entry makes that path dead.
+    for def in press::ecosystem::environment_languages() {
+        if def.tool_check.is_some() {
+            assert!(
+                !def.toolchain_packages.is_empty(),
+                "{} declares a tool check but no pkg_* package mapping",
+                def.key
+            );
+        }
     }
 }
 

@@ -1,3 +1,7 @@
 key = "cpp"
 name = "C++"
 tool = "which g++ || which clang++"
+pkg_apt = "g++"
+pkg_dnf = "gcc-c++"
+pkg_zypper = "gcc-c++"
+pkg_pacman = "gcc"

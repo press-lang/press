@@ -48,18 +48,19 @@ fn ui_detection_uses_the_ast_and_recurses_into_views() {
 }
 
 #[test]
-fn press_ui_lowers_to_the_builtin_weak_getter() {
+fn press_ui_lowers_to_a_foreign_call() {
+    // pressUI is an external plugin now, not a built-in shim: the call must
+    // carry its tag and go through the generic foreign-call path, and codegen
+    // must not assume a statically linked `press_shim_pressui` getter.
     let ctx = Context::create();
     let mut codegen = Codegen::new(&ctx);
     codegen
         .compile_entry("background(1, 2, 3, 0.5)@pressUI\n")
         .unwrap();
     let ir = codegen.module().print_to_string().to_string();
-    assert!(
-        ir.contains("extern_weak") && ir.contains("@press_shim_pressui"),
-        "{ir}"
-    );
     assert!(ir.contains("call i64 @press_foreign"), "{ir}");
+    assert!(ir.contains("fcache_pressUI_background"), "{ir}");
+    assert!(!ir.contains("@press_shim_pressui"), "{ir}");
 }
 
 fn complete_app(view: &str) -> String {

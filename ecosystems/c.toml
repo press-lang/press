@@ -1,3 +1,7 @@
 key = "c"
 name = "C"
 tool = "which cc || which clang"
+pkg_apt = "build-essential"
+pkg_dnf = "gcc"
+pkg_zypper = "gcc"
+pkg_pacman = "gcc"
