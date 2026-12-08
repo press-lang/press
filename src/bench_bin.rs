@@ -2,7 +2,7 @@ use press::codegen::Codegen;
 use inkwell::context::Context;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn repo_root() -> PathBuf {
     // Walk up from the binary location to find the project root

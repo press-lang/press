@@ -7,7 +7,7 @@ press is a small LLVM-compiled language with a package tool (`rho`) for recordin
 | Binary | Purpose |
 |--------|---------|
 | `presslang` | REPL for ad-hoc evaluation of the press expression subset (interpreter) |
-| `rho` | Package tool: `rho build`, `rho index`, `rho sandbox`; run with no arguments for an interactive menu |
+| `rho` | Package tool: `rho build`, `rho index`, `rho sandbox`, `rho plugin`, `rho env`; run with no arguments for an interactive menu |
 | `press_bench` | Benchmark harness used by `bench/run.sh` |
 
 All three binaries are built from this workspace.
@@ -49,7 +49,7 @@ EOF
 
 Set `PRESS_RHO_HOME` to use a different global store (useful for isolated installations and tests). The store used at build time is baked into the compiled shims, so a produced binary still finds its libraries when it is run without `PRESS_RHO_HOME` exported; setting it at run time overrides the baked path.
 
-Running `rho` with no arguments in a terminal opens a menu listing `build`, `index`, `sandbox`, `env` and `help`. Commands that need an argument (such as `sandbox <language>`) prompt for it. Press `/` in the menu to search your home directory for projects (directories containing `.pressl` files or a `rho.list`), filter the list as you type, and press Enter to run the chosen command inside that project. Outside a terminal, `rho` prints its usage and exits.
+Running `rho` with no arguments in a terminal opens a menu listing `build`, `index`, `sandbox`, `plugin`, `env` and `help`. Commands that need an argument (such as `sandbox <language>`) prompt for it. Press `/` in the menu to search your home directory for projects (directories containing `.pressl` files or a `rho.list`), filter the list as you type, and press Enter to run the chosen command inside that project. Choosing `plugin` searches the same way for plugin directories (ones containing `plugin.json`); Enter shows the install plan and `y` installs it after the same confirmation the command line prints. Outside a terminal, `rho` prints its usage and exits.
 
 In a terminal, `rho build` shows a progress view: each stage has a spinner, then a ✔ or ✘ with its duration, and the output of the running install or compile command streams into a log pane. Non-terminal runs (such as CI) print the same stages as plain text.
 

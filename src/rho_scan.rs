@@ -105,6 +105,58 @@ fn collect_steals(expr: &Expr, out: &mut Vec<RhoEntry>) {
     }
 }
 
+/// Whether a source program calls `@pressUI` anywhere, including inside
+/// function definitions, blocks and branches. Like the steal and foreign-target
+/// scans this is parser-based, so comments and string literals cannot make a
+/// program look like a UI application.
+pub fn source_uses_press_ui(text: &str) -> Result<bool, String> {
+    for expr in parse_statements(text)? {
+        if contains_press_ui(&expr) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn contains_press_ui(expr: &Expr) -> bool {
+    match expr {
+        Expr::ForeignCall {
+            language, args, ..
+        } => {
+            language.eq_ignore_ascii_case("pressUI")
+                || args.iter().any(contains_press_ui)
+        }
+        Expr::FunctionDef(_, _, body) | Expr::Return(body) | Expr::Neg(body) => {
+            contains_press_ui(body)
+        }
+        Expr::Let { bindings, body } => {
+            bindings
+                .iter()
+                .any(|b| b.default.as_ref().is_some_and(contains_press_ui))
+                || contains_press_ui(body)
+        }
+        Expr::IfCond(condition, then_branch, else_branch) => {
+            contains_press_ui(condition)
+                || contains_press_ui(then_branch)
+                || else_branch.as_ref().is_some_and(|e| contains_press_ui(e))
+        }
+        Expr::Loop { condition, body } => contains_press_ui(condition) || contains_press_ui(body),
+        Expr::Try { body, handler } => contains_press_ui(body) || contains_press_ui(handler),
+        Expr::Block(items) => items.iter().any(contains_press_ui),
+        Expr::FunctionCall(_, args) => args.iter().any(contains_press_ui),
+        Expr::BinaryOp { left, right, .. } => contains_press_ui(left) || contains_press_ui(right),
+        Expr::Update { value, .. } => contains_press_ui(value),
+        Expr::Import { functions, .. } => functions.values().any(|f| contains_press_ui(&f.body)),
+        Expr::Steal { .. }
+        | Expr::Use { .. }
+        | Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Boolean(_)
+        | Expr::Null
+        | Expr::Variable(_) => false,
+    }
+}
+
 /// One explicit `func(args)@tag` call target found in a source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignTarget {

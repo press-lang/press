@@ -13,6 +13,7 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use press::environment::{EnvironmentStore, LanguageEnvironment};
+use press::plugins;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -356,7 +357,7 @@ struct MenuCommand {
     description: &'static str,
 }
 
-const COMMANDS: [MenuCommand; 5] = [
+const COMMANDS: [MenuCommand; 6] = [
     MenuCommand {
         name: "build",
         arg: None,
@@ -371,6 +372,11 @@ const COMMANDS: [MenuCommand; 5] = [
         name: "sandbox",
         arg: Some("<language>"),
         description: "Print the global sandbox path for a language",
+    },
+    MenuCommand {
+        name: "plugin",
+        arg: None,
+        description: "Find a plugin on disk and install it",
     },
     MenuCommand {
         name: "env",
@@ -407,6 +413,8 @@ struct Menu {
     input: Option<String>,
     /// Open project search, if any.
     search: Option<ProjectSearch>,
+    /// Open plugin installer, if any.
+    plugin: Option<PluginBrowser>,
 }
 
 fn menu_loop(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec<String>>> {
@@ -418,6 +426,7 @@ fn menu_loop(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec<String>>> 
         home: home_dir(),
         input: None,
         search: None,
+        plugin: None,
     };
 
     loop {
@@ -438,6 +447,13 @@ fn menu_loop(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec<String>>> 
                     menu.project = path;
                     menu.search = None;
                 }
+            }
+            continue;
+        }
+
+        if let Some(browser) = menu.plugin.as_mut() {
+            if let PluginStep::Exit = browser.key(key.code) {
+                menu.plugin = None;
             }
             continue;
         }
@@ -488,6 +504,13 @@ fn menu_loop(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec<String>>> 
             }
             KeyCode::Enter => {
                 let command = &COMMANDS[selected];
+                if command.name == "plugin" {
+                    menu.plugin = Some(PluginBrowser::new(
+                        menu.home.clone(),
+                        menu.project.clone(),
+                    ));
+                    continue;
+                }
                 if command.arg.is_none() {
                     return start(&menu, vec![command.name.to_string()]);
                 }
@@ -627,6 +650,212 @@ impl ProjectSearch {
         }
         SearchStep::Continue
     }
+}
+
+// ---------------------------------------------------------------------------
+// Plugin installer
+// ---------------------------------------------------------------------------
+
+enum PluginStep {
+    Continue,
+    Exit,
+}
+
+/// A filesystem search over directories that hold a plugin manifest. Picking
+/// one shows the same install plan the CLI prints, and only then runs the
+/// install (the executable handshake is third-party code, so it stays behind
+/// an explicit confirmation).
+struct PluginBrowser {
+    store: EnvironmentStore,
+    found: Vec<PathBuf>,
+    query: String,
+    state: ListState,
+    home: PathBuf,
+    plan: Option<plugins::InstallPlan>,
+    message: Option<String>,
+}
+
+impl PluginBrowser {
+    fn new(home: PathBuf, project: PathBuf) -> Self {
+        let mut found = find_plugin_dirs(&home);
+        if project != home {
+            found.extend(find_plugin_dirs(&project));
+        }
+        found.sort();
+        found.dedup();
+        let mut state = ListState::default();
+        if !found.is_empty() {
+            state.select(Some(0));
+        }
+        Self {
+            store: EnvironmentStore::from_env(),
+            found,
+            query: String::new(),
+            state,
+            home,
+            plan: None,
+            message: None,
+        }
+    }
+
+    fn key(&mut self, code: KeyCode) -> PluginStep {
+        // Confirmation step: only y runs anything. Any other key returns to
+        // the browser without side effects.
+        if let Some(plan) = self.plan.take() {
+            match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    let tag = plan.manifest.tag.clone();
+                    let version = plan.manifest.version.clone();
+                    match plugins::install(&self.store, &plan.source.directory, true, false) {
+                        Ok(plugin) => {
+                            self.message = Some(format!(
+                                "installed plugin {} {} -> {}\npin it for a project with: rho plugin pin {} {}",
+                                plugin.tag(),
+                                plugin.version(),
+                                plugin.exe.display(),
+                                tag,
+                                version
+                            ));
+                        }
+                        Err(error) => self.message = Some(format!("Error: {}", error)),
+                    }
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.message = Some("Install cancelled".to_string());
+                }
+                _ => self.plan = Some(plan),
+            }
+            return PluginStep::Continue;
+        }
+
+        let matches = filter_projects(&self.found, &self.query);
+        let selected = self.state.selected().unwrap_or(0);
+        match code {
+            KeyCode::Esc => return PluginStep::Exit,
+            KeyCode::Up => {
+                self.state.select(Some(selected.saturating_sub(1)));
+            }
+            KeyCode::Down => {
+                self.state
+                    .select(Some((selected + 1).min(matches.len().saturating_sub(1))));
+            }
+            KeyCode::Backspace => {
+                self.query.pop();
+                self.state.select(Some(0));
+            }
+            KeyCode::Char(c) => {
+                self.query.push(c);
+                self.state.select(Some(0));
+            }
+            KeyCode::Enter => {
+                let path = matches.get(selected).map(|path| (*path).clone());
+                if let Some(path) = path {
+                    self.message = None;
+                    match plugins::plan_install(&self.store, &path) {
+                        Ok(plan) => self.plan = Some(plan),
+                        Err(error) => self.message = Some(format!("Error: {}", error)),
+                    }
+                }
+            }
+            _ => {}
+        }
+        PluginStep::Continue
+    }
+}
+
+/// Every directory under `root` that directly holds `plugin.json`.
+fn find_plugin_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut is_plugin = false;
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            if kind.is_dir() {
+                if depth < SEARCH_MAX_DEPTH && !skip_search_dir(&name) {
+                    stack.push((entry.path(), depth + 1));
+                }
+            } else if kind.is_file()
+                && name
+                    .to_str()
+                    .is_some_and(|name| name == plugins::MANIFEST_FILE)
+            {
+                is_plugin = true;
+            }
+        }
+        if is_plugin {
+            found.push(dir);
+        }
+    }
+    found.sort();
+    found
+}
+
+fn draw_plugin(frame: &mut Frame, browser: &mut PluginBrowser) {
+    let [header, body_area, footer] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(3),
+        Constraint::Length(4),
+    ])
+    .areas(frame.area());
+
+    let matches = filter_projects(&browser.found, &browser.query);
+    let title = format!(" install plugin · {} found ", matches.len());
+    let query_line = Line::from(vec![
+        Span::styled("Search: ", Style::new().add_modifier(Modifier::BOLD)),
+        Span::raw(browser.query.clone()),
+        Span::styled("█", Style::new().fg(Color::Cyan)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(query_line).block(Block::bordered().title(title)),
+        header,
+    );
+
+    if let Some(plan) = &browser.plan {
+        frame.render_widget(
+            Paragraph::new(plugins::describe_install(plan))
+                .block(Block::bordered().title(" install plan ")),
+            body_area,
+        );
+        frame.render_widget(
+            Paragraph::new("y install   n / Esc back").block(Block::bordered()),
+            footer,
+        );
+        return;
+    }
+
+    let items: Vec<ListItem> = if matches.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "no plugin directories found (a plugin.json marks one)",
+            Style::new().add_modifier(Modifier::DIM),
+        )))]
+    } else {
+        matches
+            .iter()
+            .map(|p| ListItem::new(Line::from(display_path(p, &browser.home))))
+            .collect()
+    };
+    let list = List::new(items)
+        .block(Block::bordered().title(" plugins "))
+        .highlight_style(
+            Style::new()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::REVERSED),
+        )
+        .highlight_symbol("> ");
+    frame.render_stateful_widget(list, body_area, &mut browser.state);
+
+    let footer_text = browser
+        .message
+        .clone()
+        .unwrap_or_else(|| "type to filter   ↑/↓ move   Enter review   Esc back".to_string());
+    frame.render_widget(Paragraph::new(footer_text).block(Block::bordered()), footer);
 }
 
 // ---------------------------------------------------------------------------
@@ -828,6 +1057,34 @@ fn draw_environments(frame: &mut Frame, manager: &mut EnvironmentManager) {
     frame.render_widget(Paragraph::new(footer_text).block(Block::bordered()), footer);
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_search_finds_only_manifest_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "press_ui_plugin_search_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a").join(plugins::MANIFEST_FILE), "{}").unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::write(root.join("b/main.pressl"), "1\n").unwrap();
+        fs::create_dir_all(root.join("c/nested")).unwrap();
+        fs::write(root.join("c/nested").join(plugins::MANIFEST_FILE), "{}").unwrap();
+
+        let found = find_plugin_dirs(&root);
+        assert_eq!(found, vec![root.join("a"), root.join("c/nested")]);
+
+        fs::remove_dir_all(root).expect("remove test root");
+    }
+}
+
 fn format_environment_size(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = KIB * 1024;
@@ -846,6 +1103,8 @@ fn format_environment_size(bytes: u64) -> String {
 fn draw(frame: &mut Frame, menu: &mut Menu) {
     if let Some(search) = menu.search.as_mut() {
         draw_search(frame, search);
+    } else if let Some(plugin) = menu.plugin.as_mut() {
+        draw_plugin(frame, plugin);
     } else {
         draw_menu(
             frame,
