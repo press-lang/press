@@ -42,6 +42,7 @@ fn dispatch(args: &[String]) {
         "plugin" => rho_plugin::dispatch(&args[1..], &project_root()),
         "sandbox" => cmd_sandbox(&args[1..]),
         "env" => cmd_env(&args[1..]),
+        "test" => cmd_test(),
         other => {
             eprintln!("Unknown command: {}", other);
             print_usage();
@@ -64,6 +65,55 @@ fn print_usage() {
     println!("  rho env list        List global language environments");
     println!("  rho env clear <lang>  Remove one language environment");
     println!("  rho env clear --all    Remove every language environment");
+    println!("  rho test            Fetch the last successful press build and build the pong examples");
+}
+
+/// Fetch the newest successful `press` compiler + rho build, then build every
+/// pong example with it. Uses the sibling `press-test` checkout, or the one
+/// named by `PRESS_TEST_DIR`.
+fn cmd_test() {
+    let dir = match press_test_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    };
+    for script in ["fetch-press-binaries.sh", "build-all.sh"] {
+        let status = Command::new("bash")
+            .arg(dir.join("scripts").join(script))
+            .current_dir(&dir)
+            .status();
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(_) => {
+                eprintln!("Error: scripts/{} failed", script);
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("Error: failed to run scripts/{}: {}", script, e);
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+fn press_test_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os("PRESS_TEST_DIR") {
+        let dir = PathBuf::from(dir);
+        if dir.join("scripts/build-all.sh").is_file() {
+            return Ok(dir);
+        }
+        return Err(format!("PRESS_TEST_DIR={} has no scripts/build-all.sh", dir.display()));
+    }
+    let start = project_root();
+    for ancestor in start.ancestors() {
+        let candidate = ancestor.join("press-test");
+        if candidate.join("scripts/build-all.sh").is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err("press-test checkout not found; set PRESS_TEST_DIR to its path".to_string())
 }
 
 fn cmd_help() {
@@ -350,19 +400,8 @@ fn install_language_sandbox(
     // never install the same package into one environment at once.
     let _install_lock = store.lock_installs(environment)?;
 
-    // Check tool presence when the language declares one.
-    if let Some(check_cmd) = &def.tool_check {
-        let status = progress
-            .run(Command::new("sh").arg("-c").arg(check_cmd))
-            .map_err(|e| format!("failed to run tool check for {}: {}", environment, e))?;
-        if !status.success() {
-            return Err(format!(
-                "language '{}' requires the host toolchain to be present; run `{}` to verify",
-                environment, check_cmd
-            ));
-        }
-    }
-
+    // Toolchains were already detected and installed by `ensure_toolchains`
+    // before the build UI started, so only the libraries are handled here.
     for e in entries {
         install_entry(progress, store, environment, &lang_sandbox, &def, e)?;
     }

@@ -468,7 +468,7 @@ pub fn locate_manifest(path: &Path) -> Result<InstallSource, String> {
 }
 
 /// Read and validate a manifest and its payload. Nothing is written and nothing
-/// is run; this is also what `rho plugin install` reports without `--yes`.
+/// is run; this is also what `rho plugin install` reports.
 pub fn plan_install(store: &EnvironmentStore, path: &Path) -> Result<InstallPlan, String> {
     let source = locate_manifest(path)?;
     let text = fs::read_to_string(&source.manifest_path)
@@ -547,7 +547,7 @@ pub fn describe_install(plan: &InstallPlan) -> String {
     out.push_str(&format!(
         "\nInstalling means rho will run this executable to check it, and every Press\n\
          program that calls @{tag} will run it as a child process. It is not sandboxed.\n\
-         Re-run with --yes to install.\n",
+         Install it from the `rho plugin` manager, which asks before running anything.\n",
         tag = plan.manifest.tag
     ));
     out
@@ -571,7 +571,7 @@ pub fn install(
     }
     if plan.replaces && !force {
         return Err(format!(
-            "plugin {} {} is already installed at {}; pass --force to replace it",
+            "plugin {} {} is already installed at {}; replace it from `rho plugin`",
             plan.manifest.tag,
             plan.manifest.version,
             display(&plan.target_dir)
@@ -666,16 +666,24 @@ fn install_staged(plan: &InstallPlan, staging: &Path) -> Result<InstalledPlugin,
 }
 
 fn run_build_command(dir: &Path, command: &str, tag: &str) -> Result<(), String> {
-    eprintln!("plugin {tag}: running the manifest build step in {}", display(dir));
-    let status = Command::new("sh")
+    // Output is captured rather than inherited: installs run inside the
+    // plugin manager's full-screen terminal, where stray output would corrupt
+    // the display. The tail is reported only if the build fails.
+    let output = Command::new("sh")
         .arg("-c")
         .arg(command)
         .current_dir(dir)
-        .status()
+        .stdin(Stdio::null())
+        .output()
         .map_err(|e| format!("plugin {tag}: failed to run the build step: {e}"))?;
-    if !status.success() {
+    if !output.status.success() {
+        let log = String::from_utf8_lossy(&output.stdout);
+        let err = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<&str> = log.lines().chain(err.lines()).collect();
+        let tail = lines[lines.len().saturating_sub(20)..].join("\n");
         return Err(format!(
-            "plugin {tag}: the build step failed ({status}): {command}"
+            "plugin {tag}: the build step failed ({}): {command}\n{tail}",
+            output.status
         ));
     }
     Ok(())
@@ -818,8 +826,7 @@ pub fn find(
             }
         }
         found.ok_or_else(|| format!(
-            "plugin `{tag}` is not installed in {}; install it with `rho plugin install <dir> \
-             --yes`",
+            "plugin `{tag}` is not installed in {}; install it with `rho plugin`",
             display(&store.plugins_dir())
         ))?
     };
@@ -832,8 +839,7 @@ pub fn find(
     };
     if versions.is_empty() {
         return Err(format!(
-            "plugin `{tag}` is not installed in {}; install it with `rho plugin install <dir> \
-             --yes`",
+            "plugin `{tag}` is not installed in {}; install it with `rho plugin`",
             display(&store.plugins_dir())
         ));
     }
@@ -842,7 +848,7 @@ pub fn find(
         let dir = plugin_dir(store, &actual_tag, v);
         if !dir.is_dir() {
             return Err(format!(
-                "plugin `{tag}` version {v} is not installed in {} (rho plugin install <dir>                  --yes)",
+                "plugin `{tag}` version {v} is not installed in {} (install it with `rho plugin`)",
                 display(&dir)
             ));
         }
@@ -1110,13 +1116,30 @@ impl PluginLock {
 
 /// Spawn a plugin process. stdin/stdout carry frames; stderr is inherited so
 /// plugin logs reach the terminal (or whatever the build redirected).
+///
+/// A file that was just written can briefly be "busy" (ETXTBSY) while another
+/// thread forks a child that still holds its write descriptor, so that one
+/// error is retried for a short, bounded time.
 fn spawn_plugin(exe: &Path, tag: &str) -> Result<Child, String> {
-    Command::new(exe)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("plugin {tag}: failed to start {}: {e}", display(exe)))
+    let mut attempts = 0;
+    loop {
+        let result = Command::new(exe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn();
+        match result {
+            Err(e) if e.raw_os_error() == Some(26) && attempts < 50 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => {
+                return other.map_err(|e| {
+                    format!("plugin {tag}: failed to start {}: {e}", display(exe))
+                })
+            }
+        }
+    }
 }
 
 /// Introduce ourselves to a staged plugin and require that its answer agrees
