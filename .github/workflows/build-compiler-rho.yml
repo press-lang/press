@@ -19,6 +19,10 @@
 # It is also callable (`workflow_call`) so downstream workflows, such as
 # build-example.yml, can build the compiler + rho once and then consume the
 # uploaded `press-binaries-<os>` artifacts instead of rebuilding them.
+#
+# The `package-deb` job turns those same binaries into a `presslang` .deb, so
+# every CI build produces a package that installs with `dpkg -i` or
+# `apt install ./presslang.deb`, not just loose binaries in an artifact.
 
 name: Build compiler + rho
 
@@ -125,5 +129,47 @@ jobs:
             target/release/presslang
             target/release/rho
             target/release/press-binaries.commit
+          if-no-files-found: error
+          retention-days: 7
+
+  # Package the binaries this run just built. The version is the Cargo version
+  # plus the short commit, so two builds from the same tree with different
+  # commits never collide in a package cache.
+  package-deb:
+    name: Build .deb package
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: press-binaries-ubuntu-latest
+          path: binaries
+
+      # Uploaded artifacts do not keep the executable bit.
+      - name: Make binaries executable
+        run: chmod +x binaries/presslang binaries/rho
+
+      - name: Build .deb package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          ./.github/scripts/build-deb.sh binaries "${version}+git$(git rev-parse --short HEAD)" presslang.deb
+
+      - name: Verify .deb package
+        run: |
+          dpkg-deb --info presslang.deb
+          dpkg-deb --contents presslang.deb
+          # The package must contain both binaries at their final paths.
+          dpkg-deb --contents presslang.deb | grep -q '\./usr/bin/presslang$'
+          dpkg-deb --contents presslang.deb | grep -q '\./usr/bin/rho$'
+
+      - name: Upload .deb package
+        uses: actions/upload-artifact@v4
+        with:
+          name: presslang-deb-ubuntu-latest
+          path: presslang.deb
           if-no-files-found: error
           retention-days: 7
