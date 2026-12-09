@@ -347,7 +347,13 @@ stall. Non-interactive runs never prompt and never install.
 
 ### Release .deb package (Ubuntu)
 
-The build workflow produces a `.deb` package on tagged releases:
+Every run of the `Build compiler + rho` workflow (`build-compiler-rho.yml`,
+on pushes, pull requests and manual runs) produces a `presslang` `.deb`
+package. Its version is the Cargo version plus the short commit, for example
+`0.1.0+gitc82acee`. The package artifact is `presslang-deb-ubuntu-latest`.
+
+Tagged releases through `build.yml` produce the same package with the tag as
+the version (`v0.1.0` becomes `0.1.0`):
 
 ```bash
 # Trigger a release build

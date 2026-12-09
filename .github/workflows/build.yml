@@ -70,47 +70,29 @@ jobs:
       - name: Make binaries executable
         run: chmod +x binaries/presslang binaries/rho
 
-      - name: Build .deb package
+      # A tag such as `v0.1.0` names the package version; dpkg does not accept
+      # the leading `v`, so strip it. A manual run has no tag and gets the
+      # Cargo version plus the commit instead.
+      - name: Determine package version
+        id: version
         run: |
-          mkdir -p debian/DEBIAN
-          mkdir -p debian/usr/bin
-          mkdir -p debian/usr/lib/presslang
-          mkdir -p debian/usr/share/doc/presslang
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            cargo=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+            echo "value=${cargo}+git$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          fi
 
-          cp binaries/presslang debian/usr/bin/presslang
-          cp binaries/rho debian/usr/bin/rho
-          cat > debian/DEBIAN/control << 'EOF'
-          Package: presslang
-          Version: ${{ github.ref_name }}
-          Section: devel
-          Priority: optional
-          Architecture: amd64
-          Maintainer: Jason <jason@press.local>
-          Description: presslang interpreter and rho package tool
-           presslang is a small interpreted language REPL.
-           rho is a package tool for recording dependencies from other language ecosystems.
-          EOF
-
-          cat > debian/DEBIAN/postinst << 'EOF'
-          #!/bin/sh
-          set -e
-          echo "presslang and rho installed successfully."
-          EOF
-          chmod +x debian/DEBIAN/postinst
-
-          cat > debian/DEBIAN/prerm << 'EOF'
-          #!/bin/sh
-          set -e
-          echo "Removing presslang and rho."
-          EOF
-          chmod +x debian/DEBIAN/prerm
-
-          dpkg-deb --build debian presslang.deb
+      - name: Build .deb package
+        run: ./.github/scripts/build-deb.sh binaries "${{ steps.version.outputs.value }}" presslang.deb
 
       - name: Verify .deb package
         run: |
           dpkg-deb --info presslang.deb
           dpkg-deb --contents presslang.deb
+          # The package must contain both binaries at their final paths.
+          dpkg-deb --contents presslang.deb | grep -q '\./usr/bin/presslang$'
+          dpkg-deb --contents presslang.deb | grep -q '\./usr/bin/rho$'
 
       - name: Upload .deb package
         uses: actions/upload-artifact@v4
