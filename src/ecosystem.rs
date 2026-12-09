@@ -46,7 +46,7 @@ pub struct LanguageDef {
     /// names one today; the rest land with their Part 9 shims.
     #[serde(default)]
     pub backend: Option<String>,
-    /// Import snippet template (`import {lib}`). Used by `rho index` when an
+    /// Import snippet template (`import {lib}`). Used when building an index file (via `rho build`) when an
     /// `index` template exists; informational until Part 9.
     #[serde(default)]
     pub import_t: Option<String>,
@@ -137,7 +137,7 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
             "shim_cxxflags" => shim_cxxflags = Some(parse_string(v, lineno)?),
             "shim_ldflags" => shim_ldflags = Some(parse_string(v, lineno)?),
             // `index` (member-listing template) and any future Part 9/10
-            // fields are accepted and ignored here; `rho index` consumes
+            // fields are accepted and ignored here; `rho build`'s index step consumes
             // them once a language defines one.
             _ => {}
         }

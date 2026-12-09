@@ -1,13 +1,13 @@
 # press
 
-press is a small LLVM-compiled language with a package tool (`rho`) for recording and installing dependencies from other language ecosystems into global language sandboxes. A REPL (`presslang`) is also available for ad-hoc evaluation of the expression subset.
+press is a small LLVM-compiled language with a package tool (`rho`) for recording and installing dependencies from other language ecosystems into global language sandboxes. `rho` has just three commands — `rho build`, `rho help`, and `rho manage` (plugins and language environments) — and a chooser menu when run with no arguments. A REPL (`presslang`) is also available for ad-hoc evaluation of the expression subset.
 
 ## Binaries
 
 | Binary | Purpose |
 |--------|---------|
 | `presslang` | REPL for ad-hoc evaluation of the press expression subset (interpreter) |
-| `rho` | Package tool: `rho build`, `rho index`, `rho sandbox`, `rho plugin`, `rho env`; run with no arguments for an interactive menu |
+| `rho` | Package tool with three commands: `rho build`, `rho help`, `rho manage`; run with no arguments for a chooser menu |
 | `press_bench` | Benchmark harness used by `bench/run.sh` |
 
 All three binaries are built from this workspace.
@@ -45,19 +45,59 @@ EOF
 ./target/release/rho build
 ```
 
-`rho build` scans every `.pressl` file in the project, generates `rho.list` from the `steal()` forms it finds, and installs missing language libraries into the global sandbox under `$HOME/.rho`. Libraries already installed there are reused, so projects can share multiple language environments without leaving package directories in the project tree. The project is then built through LLVM. On success `rho build` prints the executable path; on failure it prints the error and exits non-zero.
+`rho build` scans every `.pressl` file in the project, generates `rho.list` and `pressINDEX/` from the `steal()`/`use()` forms it finds, and installs missing language libraries into the global sandbox under `$HOME/.rho`. Libraries already installed there are reused, so projects can share multiple language environments without leaving package directories in the project tree. The project is then built through LLVM. On success `rho build` prints the executable path; on failure it prints the error and exits non-zero.
+
+`rho help` prints this command guide (also available as `rho --help` / `rho -h`). Anything that is not `build`, `help`, or `manage` is an error: the old `rho index`, `rho sandbox`, `rho env`, and `rho plugin` commands are gone — indexing now happens as part of `rho build`, and the rest lives under `rho manage`.
 
 Set `PRESS_RHO_HOME` to use a different global store (useful for isolated installations and tests). The store used at build time is baked into the compiled shims, so a produced binary still finds its libraries when it is run without `PRESS_RHO_HOME` exported; setting it at run time overrides the baked path.
 
-Running `rho` with no arguments in a terminal opens a menu listing `build`, `index`, `sandbox`, `plugin`, `env` and `help`. Commands that need an argument (such as `sandbox <language>`) prompt for it. Press `/` in the menu to search your home directory for projects (directories containing `.pressl` files or a `rho.list`), filter the list as you type, and press Enter to run the chosen command inside that project. Choosing `plugin` searches the same way for plugin directories (ones containing `plugin.json`); Enter shows the install plan and `y` installs it after the same confirmation the command line prints. Outside a terminal, `rho` prints its usage and exits.
+Running `rho` with no arguments in a terminal opens a chooser with just three options — `build`, `manage`, and `help`. Press `/` in the chooser to search your home directory for projects (directories containing `.pressl` files or a `rho.list`), filter the list as you type, and press Enter to run the chosen command inside that project. Choosing `manage` opens a second chooser for plugins and language environments; the plugin manager searches for plugin directories (ones containing `plugin.json`), Enter shows the install plan and `y` installs it. Outside a terminal, `rho` prints its usage and exits.
 
 In a terminal, `rho build` shows a progress view: each stage has a spinner, then a ✔ or ✘ with its duration, and the output of the running install or compile command streams into a log pane. Non-terminal runs (such as CI) print the same stages as plain text.
+
+## Commands
+
+`rho` has exactly three top-level commands:
+
+| Command | What it does |
+|---------|--------------|
+| `rho build` | Build the project in the current directory (`pressSRC/main.pressl`, or `main.pressl`). Scans `.pressl` files for `steal()`/`use()`, writes `rho.list` and `pressINDEX/`, installs or reuses the language libraries in the global store (`$HOME/.rho`, or `$PRESS_RHO_HOME`), compiles the needed shims/plugins, and links `./press` via LLVM. |
+| `rho help` | Show the usage guide (`rho --help` / `rho -h` work too). |
+| `rho manage` | Manage plugins and language environments (details below). |
+
+With no arguments in a terminal, `rho` opens the chooser shown above; outside a terminal it prints the usage guide.
+
+### `rho manage`
+
+Plugins and language environments are both managed through `rho manage`:
+
+```bash
+rho manage                          # terminal: chooser for plugins / environments; piped: lists both
+rho manage plugins list             # installed plugins, with versions and exports
+rho manage plugins inspect <tag> [version]
+rho manage plugins install <dir>    # print the install plan only; nothing is installed from the CLI
+rho manage plugins remove <tag> [version]
+rho manage plugins pin <tag> [version]    # record a plugin version in press-plugins.json
+rho manage plugins unpin <tag>
+
+rho manage env                      # terminal: open the environment manager; piped: list environments
+rho manage env list
+rho manage env clear <language>|--all
+rho manage env path <language>      # print a language's environment directory (e.g. ~/.rho/python)
+```
+
+Installing a plugin is deliberately interactive-only: `rho manage plugins install <dir>` shows exactly what would run (including the build commands and the `sha256` digest of the plugin source tree) and writes nothing; any `--yes`/`--force` flag is rejected. The actual install happens in `rho manage plugins` in a terminal, where you search for a plugin directory (one containing `plugin.json`), press Enter to see the plan, and `y` to install it.
+
+In the environment manager, move with `↑`/`↓`, press `d` to clear the selected language, `a` to clear all, `r` to refresh, and `q` to quit; clearing always asks for confirmation.
 
 ## pressUI
 
 pressUI is a declarative desktop UI plugin. It uses `egui` for input and
-layout and `egui-wgpu` for the crystal surface shader. pressUI is distributed
-as a separate plugin (`rho plugin install` + `rho plugin pin`); see
+layout and `egui-wgpu` for the crystal surface shader. It is built from the
+[`pressui/`](pressui/) crate in this repo and installed with
+`rho manage plugins` (the install happens in the interactive manager; the CLI
+`rho manage plugins install <dir>` only prints the install plan), then pinned
+with `rho manage plugins pin pressui 0.1.0`; see
 [`example/pressui/`](example/pressui/) for the build flow.
 
 A UI is a zero-argument view function. The function is declarative: it
@@ -229,16 +269,18 @@ inc(41)@python   // explicit override
 
 - Press code names libraries from other ecosystems with `steal()` and possibly `use()`.
 - Foreign names are resolved once per module by `src/resolve.rs`, shared by codegen and the interpreter, so a call is bound at compile time instead of carrying an `@language` annotation to every site.
-- `rho index` writes `pressINDEX/<language>/<library>.json` member lists from each registry entry's index command; the resolver uses them for `use()` members and "did you mean" errors.
+- `rho build` also writes `pressINDEX/<language>/<library>.json` member lists (there is no separate index command); the resolver uses them for `use()` members and "did you mean" errors.
 - `rho build` generates `rho.list` from `.pressl` files, installs missing libraries into the global sandbox under `$HOME/.rho/<language>/`, reuses libraries already installed there, compiles the required shims, and builds the project through LLVM. It returns the executable path on success, or an error on failure.
-- `rho sandbox <language>` prints the global sandbox path for a language.
-- `rho env` opens the Ratatui environment manager. It can inspect installed languages, clear one language, or clear every language environment. Move with `↑`/`↓`, press `d` to clear the selected language, `a` to clear all, `r` to refresh, and `q` to quit; clearing asks for confirmation. Non-interactive equivalents are `rho env list` and `rho env clear <language>|--all`.
+- `rho manage env path <language>` prints a language's global environment directory.
+- `rho manage` (in a terminal) opens a chooser for plug-ins and language environments. The environment manager can inspect installed languages, clear one language, or clear every language environment. Move with `↑`/`↓`, press `d` to clear the selected language, `a` to clear all, `r` to refresh, and `q` to quit; clearing asks for confirmation. Non-interactive equivalents are `rho manage env list`, `rho manage env clear <language>|--all`, and `rho manage env path <language>`. Plug-ins are managed the same way: `rho manage plugins list|inspect|remove|pin|unpin`, and `rho manage plugins install <dir>` shows the install plan (installation itself happens only in the interactive manager).
 
 ## Project layout
 
 - `main.pressl` — entry point when `pressSRC/main.pressl` does not exist.
 - `pressSRC/` — directory that holds `.pressl` source files.
 - `rho.list` — project dependency record, committed to version control like `go.mod` or `Cargo.toml`. `rho build` regenerates it from the `steal()` forms. Each entry is `{"language": "...", "library": "...", "command": null or "..."}`, grouped by language.
+- `pressINDEX/<language>/<library>.json` — member lists written by `rho build` for the resolver (hand-curated files are never overwritten). Generated, and git-ignored.
+- `press`, `press.ll`, `press.o`, and (for plugin projects) `press_plugins_gen.c` — generated by `rho build` in the project root. Git-ignored; `rho.list` and `press-plugins.json` are the committed records.
 
 Language packages are not project files. They live in the global `$HOME/.rho/<language>/` sandbox (or `PRESS_RHO_HOME`), with a per-language manifest recording successful installations.
 
@@ -296,8 +338,10 @@ never reaches the host as a crash.
 ## Source layout
 
 - `src/main.rs` — presslang REPL (expression subset)
-- `src/rho.rs` — `rho` binary (`build`, `index`, `sandbox`, `env`, and the no-argument menu)
-- `src/rho_ui.rs` — ratatui views for `rho`: the build progress log, project menu, and global environment manager
+- `src/rho.rs` — `rho` binary (`build`, `help`, `manage`, and the no-argument chooser)
+- `src/rho_plugin.rs` — `rho manage plugins` subcommands (`install`, `list`, `inspect`, `remove`, `pin`, `unpin`)
+- `src/rho_ui.rs` — ratatui views for `rho`: the build progress log, the build/manage/help chooser, the manage chooser, and the plugin/environment managers
+- `src/plugins.rs` — plugin discovery, install plans, pinning, and the installed-plugin store
 - `src/codegen.rs` — LLVM codegen: NaN-boxed values, unboxed locals, native arrays, foreign calls
 - `src/value.rs` — `press_val` NaN-boxing constants and encode/decode helpers
 - `src/abi.rs` — Rust mirror of the C shim ABI plus the compile-time getter table
@@ -313,6 +357,8 @@ never reaches the host as a crash.
 - `runtime/press_shim.h` — the stable foreign ABI header
 - `shims/` — one implementation per foreign backend
 - `bench/` — fixtures, C references and `run.sh`; results live in `BENCH.md`
+- `pressui/` — the pressUI plugin crate (egui + egui-wgpu); see [`example/pressui/`](example/pressui/)
+- `example/` — the Pong example (`example/README.md`) and the pressUI example (`example/pressui/README.md`)
 
 ## Building
 
@@ -408,8 +454,10 @@ Test files:
 - `tests/parser_eval_test.rs` — parser and interpreter behavior
 - `tests/resolve_test.rs` — steal/use resolution order, aliases, shadowing and ambiguity errors
 - `tests/rho_test.rs` — `rho` scanner and `rho.list` output
-- `tests/shim_test.rs` — one backend per shim: numeric call, string call, exception-to-error, and a 10⁶-crossing loop; tests skip when a runtime's development files are absent. Point `LUA_CFLAGS`, `RUBY_CFLAGS` or `WASMTIME_CFLAGS` at a non-system prefix (the value must contain an `-I`) and the matching tests run against those files instead.
+- `tests/shim_test.rs` — one backend per shim: numeric call, string call, exception-to-error, and a 10⁶-crossing loop; tests skip when a runtime's development files are absent. Point `LUA_CFLAGS`, `RUBY_CFLAGS` or `WASMTIME_CFLAGS` at a non-system prefix (the value must contain an `-I`) and the matching tests   run against those files instead.
 - `tests/import_all_languages_test.rs` — imports every language in `ecosystems/`: checks the compiled registry matches the on-disk TOML files exactly, then parses, resolves, `rho`-scans and LLVM-compiles `steal( lib @ <language> )` for each primary key, alias and `use()` spelling. Adding a language file without embedding it in `environment_languages()` fails this test.
+- `tests/plugin_test.rs` — plugin install plans, pinning (`press-plugins.json`), and the `rho manage plugins` / `rho manage env` CLI surface.
+- `tests/environment_cli_test.rs` — `rho manage env list|clear|path` against a temporary `PRESS_RHO_HOME`.
 
 ## Status
 

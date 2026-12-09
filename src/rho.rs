@@ -36,15 +36,11 @@ fn main() {
 
 fn dispatch(args: &[String]) {
     match args[0].as_str() {
-        "help" => cmd_help(),
+        "help" | "--help" | "-h" => cmd_help(),
         "build" => cmd_build(),
-        "index" => cmd_index(),
-        "plugin" => rho_plugin::dispatch(&args[1..], &project_root()),
-        "sandbox" => cmd_sandbox(&args[1..]),
-        "env" => cmd_env(&args[1..]),
-        "test" => cmd_test(),
+        "manage" => cmd_manage(&args[1..]),
         other => {
-            eprintln!("Unknown command: {}", other);
+            eprintln!("Unknown command: {other}");
             print_usage();
             std::process::exit(1);
         }
@@ -52,68 +48,81 @@ fn dispatch(args: &[String]) {
 }
 
 fn print_usage() {
-    println!("rho - package tool for press");
+    println!("rho - build and manage press projects");
     println!();
     println!("Usage:");
-    println!("  rho help            Show this help");
-    println!("  rho build           Generate rho.list, use/install global language envs, LLVM-build");
-    println!("  rho index           Write pressINDEX/<lang>/<lib>.json member lists");
-    println!("  rho plugin <cmd>    Install/inspect/remove plugins, pin them for a build");
-    println!("                      (rho plugin help)");
-    println!("  rho sandbox <lang>  Print the global sandbox path for a language");
-    println!("  rho env             Manage global language environments");
-    println!("  rho env list        List global language environments");
-    println!("  rho env clear <lang>  Remove one language environment");
-    println!("  rho env clear --all    Remove every language environment");
-    println!("  rho test            Fetch the last successful press build and build the pong examples");
+    println!(
+        "  rho build           Build the project in the current directory (pressSRC/main.pressl,"
+    );
+    println!(
+        "                      or main.pressl). Scans .pressl files for steal()/use(), writes"
+    );
+    println!("                      rho.list and pressINDEX/, installs or reuses the language");
+    println!(
+        "                      libraries in the global store ($HOME/.rho, or $PRESS_RHO_HOME),"
+    );
+    println!(
+        "                      compiles the needed shims/plugins, and links ./press via LLVM."
+    );
+    println!("  rho help            Show this guide");
+    println!("  rho manage          Manage plugins and language environments");
+    println!("  rho                 (in a terminal) Choose build, manage, or help from a menu");
+    println!();
+    println!("Manage:");
+    println!(
+        "  rho manage                          Open the manager (in a terminal), or list both"
+    );
+    println!("  rho manage plugins [...]            Plugins: install <dir>, list, inspect <tag> [version],");
+    println!("                                      remove <tag> [version], pin <tag> [version], unpin <tag>");
+    println!("  rho manage env                        Same, for language environments: with no subcommand");
+    println!(
+        "                                      it opens the environment manager in a terminal"
+    );
+    println!("  rho manage env list                   List installed language environments");
+    println!("  rho manage env clear <lang>|--all    Remove one (or every) language environment");
+    println!("  rho manage env path <lang>            Print a language's environment directory");
+    println!();
+    println!("Examples:");
+    println!("  rho build");
+    println!("  rho manage plugins list");
+    println!("  rho manage env clear python");
 }
 
-/// Fetch the newest successful `press` compiler + rho build, then build every
-/// pong example with it. Uses the sibling `press-test` checkout, or the one
-/// named by `PRESS_TEST_DIR`.
-fn cmd_test() {
-    let dir = match press_test_dir() {
-        Ok(dir) => dir,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
+/// `rho manage`: the single entry point for plugins and language
+/// environments. With no subcommand it opens the interactive manager in a
+/// terminal, or lists both plugins and environments otherwise.
+fn cmd_manage(args: &[String]) {
+    let result: Result<(), String> = match args.first().map(String::as_str) {
+        None => {
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                rho_ui::run_manage().map_err(|e| format!("terminal error: {e}"))
+            } else {
+                list_environments().and_then(|()| rho_plugin::list_installed())
+            }
         }
+        Some("help" | "--help" | "-h") => {
+            print_usage();
+            Ok(())
+        }
+        Some("plugin" | "plugins") => {
+            rho_plugin::dispatch(&args[1..], &project_root());
+            Ok(())
+        }
+        Some("env" | "environment" | "environments" | "language" | "languages") => {
+            cmd_env_inner(&args[1..])
+        }
+        Some("sandbox") => {
+            cmd_sandbox(&args[1..]);
+            Ok(())
+        }
+        Some(other) => Err(format!(
+            "unknown manage command '{other}'; expected plugins or env (run `rho help`)"
+        )),
     };
-    for script in ["fetch-press-binaries.sh", "build-all.sh"] {
-        let status = Command::new("bash")
-            .arg(dir.join("scripts").join(script))
-            .current_dir(&dir)
-            .status();
-        match status {
-            Ok(s) if s.success() => {}
-            Ok(_) => {
-                eprintln!("Error: scripts/{} failed", script);
-                std::process::exit(1);
-            }
-            Err(e) => {
-                eprintln!("Error: failed to run scripts/{}: {}", script, e);
-                std::process::exit(1);
-            }
-        }
+    if let Err(e) = result {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
     }
-}
-
-fn press_test_dir() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("PRESS_TEST_DIR") {
-        let dir = PathBuf::from(dir);
-        if dir.join("scripts/build-all.sh").is_file() {
-            return Ok(dir);
-        }
-        return Err(format!("PRESS_TEST_DIR={} has no scripts/build-all.sh", dir.display()));
-    }
-    let start = project_root();
-    for ancestor in start.ancestors() {
-        let candidate = ancestor.join("press-test");
-        if candidate.join("scripts/build-all.sh").is_file() {
-            return Ok(candidate);
-        }
-    }
-    Err("press-test checkout not found; set PRESS_TEST_DIR to its path".to_string())
 }
 
 fn cmd_help() {
@@ -157,6 +166,39 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
                 out.push(path);
             }
         }
+    }
+    Ok(())
+}
+
+/// Write `pressINDEX/<lang>/<lib>.json` member lists for every steal/use in
+/// the project. The file records the binding with an empty member list so
+/// the resolver treats that library's members as unknown rather than empty.
+/// Hand-curated lists are never overwritten. Called by `rho build`, so
+/// there is no separate `rho index` command.
+fn write_press_index(root: &Path, entries: &[RhoEntry]) -> Result<(), String> {
+    let dir = root.join("pressINDEX");
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create pressINDEX/: {e}"))?;
+    let mut seen = std::collections::BTreeSet::new();
+    for e in entries {
+        if !seen.insert((e.language.clone(), e.library.clone())) {
+            continue;
+        }
+        let lang_dir = dir.join(&e.language);
+        fs::create_dir_all(&lang_dir)
+            .map_err(|e| format!("failed to create {}: {e}", lang_dir.display()))?;
+        let path = lang_dir.join(format!("{}.json", e.library));
+        // Never overwrite hand-curated member lists.
+        if path.exists() {
+            continue;
+        }
+        let doc = serde_json::json!({
+            "library": e.library,
+            "language": e.language,
+            "members": [],
+        });
+        let text = serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("failed to serialize index: {e}"))?;
+        fs::write(&path, text).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     }
     Ok(())
 }
@@ -257,7 +299,10 @@ fn install_toolchain(def: &LanguageDef, check: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to read answer: {}", e))?;
     let answer = answer.trim().to_ascii_lowercase();
     if !(answer.is_empty() || answer == "y" || answer == "yes") {
-        return Err(format!("{} toolchain is required; installation declined", name));
+        return Err(format!(
+            "{} toolchain is required; installation declined",
+            name
+        ));
     }
 
     let status = Command::new("sh")
@@ -266,7 +311,10 @@ fn install_toolchain(def: &LanguageDef, check: &str) -> Result<(), String> {
         .status()
         .map_err(|e| format!("failed to run `{}`: {}", command, e))?;
     if !status.success() {
-        return Err(format!("installing the {} toolchain failed: `{}`", name, command));
+        return Err(format!(
+            "installing the {} toolchain failed: `{}`",
+            name, command
+        ));
     }
     if !tool_present(check) {
         return Err(format!(
@@ -334,6 +382,7 @@ fn run_build(progress: &rho_ui::Progress) -> Result<PathBuf, String> {
 
     let list = progress.step("Scan .pressl files", || {
         let entries = scan_pressl_files(&root)?;
+        write_press_index(&root, &entries)?;
         write_rho_list(&root, &entries)
     })?;
 
@@ -427,7 +476,10 @@ fn install_entry(
         .as_deref()
         .or_else(|| automatic_install.as_deref());
     if store.is_installed(environment, lib, install_signature) {
-        progress.log(format!("using installed {}@{} from global environment", lib, lang));
+        progress.log(format!(
+            "using installed {}@{} from global environment",
+            lib, lang
+        ));
         return Ok(());
     }
 
@@ -437,7 +489,12 @@ fn install_entry(
             .replace("{lib}", lib)
             .replace("{sandbox}", &sandbox.display().to_string());
         let status = progress
-            .run(Command::new("sh").arg("-c").arg(&command).current_dir(sandbox))
+            .run(
+                Command::new("sh")
+                    .arg("-c")
+                    .arg(&command)
+                    .current_dir(sandbox),
+            )
             .map_err(|io_err| {
                 format!(
                     "failed to run custom command for {}@{}: {}",
@@ -451,13 +508,21 @@ fn install_entry(
             ));
         }
         store.mark_installed(environment, lib, Some(cmd))?;
-        progress.log(format!("installed {}@{} into global environment", lib, lang));
+        progress.log(format!(
+            "installed {}@{} into global environment",
+            lib, lang
+        ));
         return Ok(());
     }
 
     if let Some(install_cmd) = automatic_install {
         let status = progress
-            .run(Command::new("sh").arg("-c").arg(&install_cmd).current_dir(sandbox))
+            .run(
+                Command::new("sh")
+                    .arg("-c")
+                    .arg(&install_cmd)
+                    .current_dir(sandbox),
+            )
             .map_err(|io_err| format!("failed to run install for {}@{}: {}", lib, lang, io_err))?;
         if !status.success() {
             return Err(format!(
@@ -466,7 +531,10 @@ fn install_entry(
             ));
         }
         store.mark_installed(environment, lib, Some(&install_cmd))?;
-        progress.log(format!("installed {}@{} into global environment", lib, lang));
+        progress.log(format!(
+            "installed {}@{} into global environment",
+            lib, lang
+        ));
         return Ok(());
     }
 
@@ -509,7 +577,7 @@ fn resolve_plugins(
         let lowered = tag.to_ascii_lowercase();
         if installed_tags.contains_key(&lowered) && lock.pinned(&lowered).is_none() {
             return Err(format!(
-                "plugin `{tag}` (version {}) is installed but not pinned in {}; run `rho plugin \
+                "plugin `{tag}` (version {}) is installed but not pinned in {}; run `rho manage plugins \
                  pin {} {}`",
                 installed_tags[&lowered],
                 press::plugins::LOCK_FILE,
@@ -769,7 +837,12 @@ fn detect_lua_flags() -> Option<(String, String)> {
     let lib = find_shared_library(&format!("lib{}", name))?;
     let mut cflags = format!("-I{}", header.display());
     // Debian/Ubuntu may keep a multiarch luaconf include dir.
-    for root in ["/usr/include/x86_64-linux-gnu", "/usr/include/aarch64-linux-gnu", "/usr/include/arm-linux-gnueabihf", "/usr/local/include"] {
+    for root in [
+        "/usr/include/x86_64-linux-gnu",
+        "/usr/include/aarch64-linux-gnu",
+        "/usr/include/arm-linux-gnueabihf",
+        "/usr/local/include",
+    ] {
         let p = Path::new(root).join(format!("{}-deb-multiarch.h", name));
         if p.is_file() {
             cflags.push_str(&format!(" -I{}", root));
@@ -873,7 +946,11 @@ fn lookup_shim_var(name: &str) -> Result<String, String> {
                     name
                 )
             })?;
-            Ok(if name == "RUBY_CFLAGS" { cflags } else { ldflags })
+            Ok(if name == "RUBY_CFLAGS" {
+                cflags
+            } else {
+                ldflags
+            })
         }
         "LUA_CFLAGS" | "LUA_LDFLAGS" => {
             let (cflags, ldflags) = detect_lua_flags().ok_or_else(|| {
@@ -883,7 +960,11 @@ fn lookup_shim_var(name: &str) -> Result<String, String> {
                     name
                 )
             })?;
-            Ok(if name == "LUA_CFLAGS" { cflags } else { ldflags })
+            Ok(if name == "LUA_CFLAGS" {
+                cflags
+            } else {
+                ldflags
+            })
         }
         "WASMTIME_CFLAGS" | "WASMTIME_LDFLAGS" => {
             let (cflags, ldflags) = detect_wasm_flags().ok_or_else(|| {
@@ -893,7 +974,11 @@ fn lookup_shim_var(name: &str) -> Result<String, String> {
                     name
                 )
             })?;
-            Ok(if name == "WASMTIME_CFLAGS" { cflags } else { ldflags })
+            Ok(if name == "WASMTIME_CFLAGS" {
+                cflags
+            } else {
+                ldflags
+            })
         }
         _ => Err(format!("shim flags reference ${} but it is not set", name)),
     }
@@ -962,12 +1047,7 @@ fn compile_plugin_object(
         return Ok(object);
     }
     let counter = BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temporary = out_dir.join(format!(
-        ".{}.{}.{}.o",
-        stem,
-        std::process::id(),
-        counter
-    ));
+    let temporary = out_dir.join(format!(".{}.{}.{}.o", stem, std::process::id(), counter));
     let status = progress
         .run(
             Command::new("gcc")
@@ -1027,8 +1107,7 @@ fn generate_plugin_table(
         "const uint32_t press_plugin_count = {}u;\n",
         plugins.len()
     ));
-    fs::write(&path, &text)
-        .map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
+    fs::write(&path, &text).map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
     Ok(path)
 }
 
@@ -1065,7 +1144,10 @@ fn build_shim(
     def: &LanguageDef,
 ) -> Result<PathBuf, String> {
     let relative = def.shim_src.as_deref().ok_or_else(|| {
-        format!("language '{}' declares shim {} but no shim_src", def.key, getter)
+        format!(
+            "language '{}' declares shim {} but no shim_src",
+            def.key, getter
+        )
     })?;
     let source = locate_shim_source(root, relative).ok_or_else(|| {
         format!(
@@ -1076,18 +1158,14 @@ fn build_shim(
     })?;
     let store = EnvironmentStore::from_env();
     let out_dir = store.shims_dir();
-    fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create {}: {}", out_dir.display(), e))?;
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("cannot create {}: {}", out_dir.display(), e))?;
     let object = out_dir.join(format!("{}.o", getter));
     // Concurrent projects may need the same shim. Compile into a unique file
     // and publish it atomically so one build can never observe a half-written
     // object from another build.
     let counter = BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temporary = out_dir.join(format!(
-        ".{}.{}.{}.o",
-        getter,
-        std::process::id(),
-        counter
-    ));
+    let temporary = out_dir.join(format!(".{}.{}.{}.o", getter, std::process::id(), counter));
 
     let cxx = def
         .shim_cxxflags
@@ -1097,8 +1175,7 @@ fn build_shim(
     // Bake the active store into the shim so a binary still finds its packages
     // when it runs without PRESS_RHO_HOME set. An explicit environment value
     // at runtime still wins.
-    let baked_root = fs::canonicalize(store.root())
-        .unwrap_or_else(|_| store.root().to_path_buf());
+    let baked_root = fs::canonicalize(store.root()).unwrap_or_else(|_| store.root().to_path_buf());
     let default_home = format!(
         "-DPRESS_RHO_HOME_DEFAULT=\"{}\"",
         cpp_string_literal(&baked_root.display().to_string())
@@ -1121,7 +1198,11 @@ fn build_shim(
 
     // Localize hidden symbols when the binutils tool is present; the getter
     // keeps default visibility so the weak reference in the IR resolves.
-    if let Ok(status) = progress.run(Command::new("objcopy").arg("--localize-hidden").arg(&temporary)) {
+    if let Ok(status) = progress.run(
+        Command::new("objcopy")
+            .arg("--localize-hidden")
+            .arg(&temporary),
+    ) {
         if !status.success() {
             let _ = fs::remove_file(&temporary);
             return Err(format!("objcopy --localize-hidden failed for {}", getter));
@@ -1224,10 +1305,10 @@ fn build_with_llvm(
     // the pinned installs, so the produced binary carries the exact plugin
     // versions the project agreed to.
     if !plugins.is_empty() {
-        let objects_new =
-            progress.step(format!("Build plugin host ({} plugin(s))", plugins.len()), || {
-                build_plugin_host(progress, root, plugins)
-            })?;
+        let objects_new = progress.step(
+            format!("Build plugin host ({} plugin(s))", plugins.len()),
+            || build_plugin_host(progress, root, plugins),
+        )?;
         objects.extend(objects_new);
     }
 
@@ -1255,52 +1336,9 @@ fn build_with_llvm(
     Ok(out)
 }
 
-fn cmd_index() {
-    if let Err(e) = run_index() {
-        eprintln!("Error: {}", e);
-        std::process::exit(1);
-    }
-}
-
-/// Write `pressINDEX/<lang>/<lib>.json` for every steal/use in the project.
-/// Member lists come from each language's `index` template when one exists
-/// (Part 8 registry); otherwise the file records the binding with an empty
-/// member list so the resolver treats that library's members as unknown
-/// rather than empty.
-fn run_index() -> Result<(), String> {
-    let root = project_root();
-    let entries = scan_pressl_files(&root)?;
-    let dir = root.join("pressINDEX");
-    fs::create_dir_all(&dir).map_err(|e| format!("failed to create pressINDEX/: {}", e))?;
-    let mut seen = std::collections::BTreeSet::new();
-    for e in &entries {
-        if !seen.insert((e.language.clone(), e.library.clone())) {
-            continue;
-        }
-        let lang_dir = dir.join(&e.language);
-        fs::create_dir_all(&lang_dir)
-            .map_err(|e| format!("failed to create {}: {}", lang_dir.display(), e))?;
-        let path = lang_dir.join(format!("{}.json", e.library));
-        // Never overwrite hand-curated member lists.
-        if path.exists() {
-            continue;
-        }
-        let doc = serde_json::json!({
-            "library": e.library,
-            "language": e.language,
-            "members": [],
-        });
-        let text = serde_json::to_string_pretty(&doc)
-            .map_err(|e| format!("failed to serialize index: {}", e))?;
-        fs::write(&path, text).map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
-        println!("indexed {}@{}", e.library, e.language);
-    }
-    Ok(())
-}
-
 fn cmd_sandbox(args: &[String]) {
     if args.is_empty() {
-        eprintln!("Usage: rho sandbox <language>");
+        eprintln!("Usage: rho manage env path <language>");
         std::process::exit(1);
     }
     let lang = &args[0];
@@ -1315,25 +1353,27 @@ fn cmd_sandbox(args: &[String]) {
     println!("{}", store.language_dir(&def.key).display());
 }
 
-fn cmd_env(args: &[String]) {
-    let result = match args.first().map(String::as_str) {
+fn cmd_env_inner(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
         None => {
             if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                rho_ui::run_environment_manager().map_err(|e| format!("terminal error: {}", e))
+                rho_ui::run_environment_manager().map_err(|e| format!("terminal error: {e}"))
             } else {
                 list_environments()
             }
         }
         Some("list") if args.len() == 1 => list_environments(),
         Some("clear") => clear_environment(&args[1..]),
+        Some("path") => {
+            let lang = args.get(1).ok_or("usage: rho manage env path <language>")?;
+            let def = press::ecosystem::resolve_language(lang)?;
+            let store = EnvironmentStore::from_env();
+            println!("{}", store.language_dir(&def.key).display());
+            Ok(())
+        }
         Some(other) => Err(format!(
-            "unknown env command '{}'; expected list or clear",
-            other
+            "unknown env command '{other}'; expected list, clear, or path"
         )),
-    };
-    if let Err(e) = result {
-        eprintln!("Error: {}", e);
-        std::process::exit(1);
     }
 }
 
@@ -1374,7 +1414,7 @@ fn clear_environment(args: &[String]) -> Result<(), String> {
             println!("Removed language environment: {}", def.key);
             Ok(())
         }
-        _ => Err("usage: rho env clear <language> | rho env clear --all".to_string()),
+        _ => Err("usage: rho manage env clear <language> | rho manage env clear --all".to_string()),
     }
 }
 
@@ -1444,7 +1484,9 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(logs.iter().any(|line| line.contains("installed example@demo")));
+        assert!(logs
+            .iter()
+            .any(|line| line.contains("installed example@demo")));
         assert!(logs
             .iter()
             .any(|line| line.contains("using installed example@demo")));

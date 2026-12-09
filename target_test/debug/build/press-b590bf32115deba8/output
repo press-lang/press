@@ -1,3 +1,0 @@
-cargo:rerun-if-env-changed=LLVM_SYS_2110_PREFIX
-cargo:rustc-env=LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu
-cargo:rustc-link-arg=-Wl,--exclude-libs,ALL

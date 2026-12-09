@@ -1,7 +1,7 @@
 //! Plugin management commands: install, list, inspect, remove, pin, unpin.
 //!
 //! Third-party plugin code is installed only from the interactive manager
-//! (`rho plugin` in a terminal, or the menu). The scriptable `rho plugin install`
+//! (`rho manage plugins` in a terminal, or the menu). The scriptable `rho manage plugins install`
 //! reports exactly what would run and writes nothing; it refuses `--yes`, so
 //! installation cannot be automated.
 //!
@@ -15,28 +15,28 @@ use press::environment::EnvironmentStore;
 use press::plugins::{self, PluginLock, PluginManifest};
 
 pub fn usage() -> String {
-    "usage: rho plugin <command> [args]
+    "usage: rho manage plugins <command> [args]
 
 Commands:
-  rho plugin                 (in a terminal)
+  rho manage plugins                 (in a terminal)
       Open the plugin manager: find, review and install plugins, or remove them.
-  rho plugin install <dir|plugin.json>
+  rho manage plugins install <dir|plugin.json>
       Show what installing a local plugin would run. Nothing is written and no
       plugin code runs. Installation itself happens only in the manager.
-  rho plugin list
+  rho manage plugins list
       List installed plugins with their versions and exports.
-  rho plugin inspect <tag> [version]
+  rho manage plugins inspect <tag> [version]
       Show one plugin's manifest and how it compares to the project pin.
-  rho plugin remove <tag> [version]
+  rho manage plugins remove <tag> [version]
       Remove one installed version, or every version of a tag.
-  rho plugin pin <tag> [version]
+  rho manage plugins pin <tag> [version]
       Record the version this project's builds must use (press-plugins.json).
-  rho plugin unpin <tag>
+  rho manage plugins unpin <tag>
       Drop a project pin."
         .to_string()
 }
 
-/// Dispatch one `rho plugin ...` invocation. `project_root` is passed in rather
+/// Dispatch one `rho manage plugins ...` invocation. `project_root` is passed in rather
 /// than discovered here so the pin lives where the build lives.
 pub fn dispatch(args: &[String], project_root: &std::path::Path) {
     let store = EnvironmentStore::from_env();
@@ -90,7 +90,7 @@ fn install(store: &EnvironmentStore, args: &[String]) -> Result<(), String> {
     let parsed = parse(args);
     if parsed.yes || parsed.force {
         return Err(
-            "plugins cannot be installed from the command line; run `rho plugin` in a terminal, \
+            "plugins cannot be installed from the command line; run `rho manage plugins` in a terminal, \
              find the plugin there and confirm the install"
                 .to_string(),
         );
@@ -99,7 +99,7 @@ fn install(store: &EnvironmentStore, args: &[String]) -> Result<(), String> {
         .positional
         .first()
         .map(PathBuf::from)
-        .ok_or("rho plugin install needs a directory or plugin.json path")?;
+        .ok_or("rho manage plugins install needs a directory or plugin.json path")?;
     let plan = plugins::plan_install(store, &source)?;
     // The trust decision, spelled out before any plugin code runs.
     print!("{}", plugins::describe_install(&plan));
@@ -108,7 +108,10 @@ fn install(store: &EnvironmentStore, args: &[String]) -> Result<(), String> {
 
 /// The pin command to suggest after an install, when this project has a lock or
 /// sources that a pin would affect.
-pub fn pin_hint(plugin: &plugins::InstalledPlugin, project_root: &std::path::Path) -> Option<String> {
+pub fn pin_hint(
+    plugin: &plugins::InstalledPlugin,
+    project_root: &std::path::Path,
+) -> Option<String> {
     let has_lock = project_root.join(plugins::LOCK_FILE).is_file();
     let has_sources = std::fs::read_dir(project_root)
         .map(|entries| {
@@ -123,11 +126,15 @@ pub fn pin_hint(plugin: &plugins::InstalledPlugin, project_root: &std::path::Pat
         .unwrap_or(false);
     (has_lock || has_sources).then(|| {
         format!(
-            "pin it for this project with: rho plugin pin {} {}",
+            "pin it for this project with: rho manage plugins pin {} {}",
             plugin.tag(),
             plugin.version()
         )
     })
+}
+
+pub fn list_installed() -> Result<(), String> {
+    list(&EnvironmentStore::from_env())
 }
 
 fn list(store: &EnvironmentStore) -> Result<(), String> {
@@ -167,7 +174,10 @@ fn inspect(
     args: &[String],
 ) -> Result<(), String> {
     let parsed = parse(args);
-    let tag = parsed.positional.first().ok_or("rho plugin inspect needs a tag")?;
+    let tag = parsed
+        .positional
+        .first()
+        .ok_or("rho manage plugins inspect needs a tag")?;
     let version = parsed.positional.get(1).map(String::as_str);
     let plugin = plugins::find(store, tag, version)?;
     print_manifest(&plugin.manifest);
@@ -218,7 +228,10 @@ fn print_manifest(manifest: &PluginManifest) {
 
 fn remove(store: &EnvironmentStore, args: &[String]) -> Result<(), String> {
     let parsed = parse(args);
-    let tag = parsed.positional.first().ok_or("rho plugin remove needs a tag")?;
+    let tag = parsed
+        .positional
+        .first()
+        .ok_or("rho manage plugins remove needs a tag")?;
     let version = parsed.positional.get(1).map(String::as_str);
     let removed = plugins::remove(store, tag, version)?;
     for dir in &removed {
@@ -227,9 +240,16 @@ fn remove(store: &EnvironmentStore, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn pin(store: &EnvironmentStore, project_root: &std::path::Path, args: &[String]) -> Result<(), String> {
+fn pin(
+    store: &EnvironmentStore,
+    project_root: &std::path::Path,
+    args: &[String],
+) -> Result<(), String> {
     let parsed = parse(args);
-    let tag = parsed.positional.first().ok_or("rho plugin pin needs a tag")?;
+    let tag = parsed
+        .positional
+        .first()
+        .ok_or("rho manage plugins pin needs a tag")?;
     let version = parsed.positional.get(1).map(String::as_str);
     let mut lock = PluginLock::load(project_root)?;
     let pin = lock.pin(store, tag, version, None)?;
@@ -246,7 +266,10 @@ fn pin(store: &EnvironmentStore, project_root: &std::path::Path, args: &[String]
 
 fn unpin(project_root: &std::path::Path, args: &[String]) -> Result<(), String> {
     let parsed = parse(args);
-    let tag = parsed.positional.first().ok_or("rho plugin unpin needs a tag")?;
+    let tag = parsed
+        .positional
+        .first()
+        .ok_or("rho manage plugins unpin needs a tag")?;
     let mut lock = PluginLock::load(project_root)?;
     if !lock.unpin(tag) {
         return Err(format!("plugin {} is not pinned in this project", tag));

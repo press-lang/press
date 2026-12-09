@@ -105,9 +105,11 @@ pub struct PluginManifest {
 impl PluginManifest {
     /// Parse and validate manifest text. `origin` appears in error messages.
     pub fn parse(text: &str, origin: &Path) -> Result<Self, String> {
-        let manifest: PluginManifest =
-            serde_json::from_str(text).map_err(|e| format!("malformed {}: {}", display(origin), e))?;
-        manifest.validate().map_err(|e| format!("{}: {e}", display(origin)))?;
+        let manifest: PluginManifest = serde_json::from_str(text)
+            .map_err(|e| format!("malformed {}: {}", display(origin), e))?;
+        manifest
+            .validate()
+            .map_err(|e| format!("{}: {e}", display(origin)))?;
         Ok(manifest)
     }
 
@@ -270,7 +272,9 @@ pub fn validate_version(version: &str) -> Result<(), String> {
         ));
     }
     if version.starts_with('.') {
-        return Err(format!("plugin version `{version}` must not start with a dot"));
+        return Err(format!(
+            "plugin version `{version}` must not start with a dot"
+        ));
     }
     let mut chars = version.chars();
     let first = chars.next().expect("non-empty");
@@ -418,7 +422,7 @@ pub struct InstallSource {
     pub manifest_path: PathBuf,
 }
 
-/// What `rho plugin install` would write, computed without running anything.
+/// What `rho manage plugins install` would write, computed without running anything.
 #[derive(Debug, Clone)]
 pub struct InstallPlan {
     pub manifest: PluginManifest,
@@ -468,7 +472,7 @@ pub fn locate_manifest(path: &Path) -> Result<InstallSource, String> {
 }
 
 /// Read and validate a manifest and its payload. Nothing is written and nothing
-/// is run; this is also what `rho plugin install` reports.
+/// is run; this is also what `rho manage plugins install` reports.
 pub fn plan_install(store: &EnvironmentStore, path: &Path) -> Result<InstallPlan, String> {
     let source = locate_manifest(path)?;
     let text = fs::read_to_string(&source.manifest_path)
@@ -517,7 +521,10 @@ pub fn describe_install(plan: &InstallPlan) -> String {
     let mut out = String::new();
     out.push_str(&format!("tag        : {}\n", plan.manifest.tag));
     out.push_str(&format!("version    : {}\n", plan.manifest.version));
-    out.push_str(&format!("source     : {}\n", display(&plan.source.directory)));
+    out.push_str(&format!(
+        "source     : {}\n",
+        display(&plan.source.directory)
+    ));
     out.push_str(&format!("executable : {}\n", display(&plan.exe)));
     if plan.sha256.is_empty() {
         out.push_str("sha256     : (payload not built yet)\n");
@@ -547,7 +554,7 @@ pub fn describe_install(plan: &InstallPlan) -> String {
     out.push_str(&format!(
         "\nInstalling means rho will run this executable to check it, and every Press\n\
          program that calls @{tag} will run it as a child process. It is not sandboxed.\n\
-         Install it from the `rho plugin` manager, which asks before running anything.\n",
+         Install it from the `rho manage plugins` manager, which asks before running anything.\n",
         tag = plan.manifest.tag
     ));
     out
@@ -571,7 +578,7 @@ pub fn install(
     }
     if plan.replaces && !force {
         return Err(format!(
-            "plugin {} {} is already installed at {}; replace it from `rho plugin`",
+            "plugin {} {} is already installed at {}; replace it from `rho manage plugins`",
             plan.manifest.tag,
             plan.manifest.version,
             display(&plan.target_dir)
@@ -617,7 +624,10 @@ pub fn install(
         // directory the staging area needed.
         let _ = fs::remove_dir_all(&staging);
         let dir = tag_dir(store, &plan.manifest.tag);
-        if fs::read_dir(&dir).map(|mut d| d.next().is_none()).unwrap_or(false) {
+        if fs::read_dir(&dir)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false)
+        {
             let _ = fs::remove_dir(&dir);
         }
     }
@@ -633,7 +643,7 @@ fn install_staged(plan: &InstallPlan, staging: &Path) -> Result<InstalledPlugin,
         .map_err(|e| format!("plugin {tag}: failed to copy the executable: {e}"))?;
     set_executable_bit(&staged_exe, tag)?;
     // The staged manifest is the validated model, not the author's text: it is
-    // what later builds and `rho plugin inspect` read.
+    // what later builds and `rho manage plugins inspect` read.
     fs::write(staging.join(MANIFEST_FILE), plan.manifest.to_json())
         .map_err(|e| format!("plugin {tag}: failed to write the staged manifest: {e}"))?;
 
@@ -723,10 +733,7 @@ fn check_executable(path: &Path, tag: &str) -> Result<(), String> {
     {
         use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o111 == 0 {
-            return Err(format!(
-                "plugin {tag}: {} is not executable",
-                display(path)
-            ));
+            return Err(format!("plugin {tag}: {} is not executable", display(path)));
         }
     }
     #[cfg(not(unix))]
@@ -780,9 +787,7 @@ pub fn list(store: &EnvironmentStore) -> (Vec<InstalledPlugin>, Vec<String>) {
             match read_plugin_dir(&version_dir) {
                 // The directory name is where rho puts a plugin, so a manifest
                 // that disagrees with it is broken even if it is valid on its own.
-                Ok(plugin)
-                    if plugin.tag() == name && plugin.version() == version =>
-                {
+                Ok(plugin) if plugin.tag() == name && plugin.version() == version => {
                     plugins.push(plugin)
                 }
                 Ok(plugin) => broken.push(format!(
@@ -795,7 +800,11 @@ pub fn list(store: &EnvironmentStore) -> (Vec<InstalledPlugin>, Vec<String>) {
             }
         }
     }
-    plugins.sort_by(|a, b| a.tag().cmp(b.tag()).then_with(|| a.version().cmp(b.version())));
+    plugins.sort_by(|a, b| {
+        a.tag()
+            .cmp(b.tag())
+            .then_with(|| a.version().cmp(b.version()))
+    });
     (plugins, broken)
 }
 
@@ -825,10 +834,12 @@ pub fn find(
                 }
             }
         }
-        found.ok_or_else(|| format!(
-            "plugin `{tag}` is not installed in {}; install it with `rho plugin`",
-            display(&store.plugins_dir())
-        ))?
+        found.ok_or_else(|| {
+            format!(
+                "plugin `{tag}` is not installed in {}; install it with `rho manage plugins`",
+                display(&store.plugins_dir())
+            )
+        })?
     };
     let versions = match version {
         Some(v) => {
@@ -839,7 +850,7 @@ pub fn find(
     };
     if versions.is_empty() {
         return Err(format!(
-            "plugin `{tag}` is not installed in {}; install it with `rho plugin`",
+            "plugin `{tag}` is not installed in {}; install it with `rho manage plugins`",
             display(&store.plugins_dir())
         ));
     }
@@ -848,7 +859,7 @@ pub fn find(
         let dir = plugin_dir(store, &actual_tag, v);
         if !dir.is_dir() {
             return Err(format!(
-                "plugin `{tag}` version {v} is not installed in {} (install it with `rho plugin`)",
+                "plugin `{tag}` version {v} is not installed in {} (install it with `rho manage plugins`)",
                 display(&dir)
             ));
         }
@@ -858,7 +869,7 @@ pub fn find(
         return Ok(found.pop().expect("length 1"));
     }
     Err(format!(
-        "plugin `{tag}` has several installed versions ({}); pin one with `rho plugin pin {tag} \
+        "plugin `{tag}` has several installed versions ({}); pin one with `rho manage plugins pin {tag} \
          <version>`",
         versions.join(", ")
     ))
@@ -897,14 +908,16 @@ pub fn remove(
     };
     for v in versions {
         let dir = plugin_dir(store, tag, &v);
-        fs::remove_dir_all(&dir)
-            .map_err(|e| format!("failed to remove {}: {e}", display(&dir)))?;
+        fs::remove_dir_all(&dir).map_err(|e| format!("failed to remove {}: {e}", display(&dir)))?;
         removed.push(dir);
     }
-    // Leave no empty tag directory behind, or `rho plugin list` would show a tag
+    // Leave no empty tag directory behind, or `rho manage plugins list` would show a tag
     // with no versions.
     let dir = tag_dir(store, tag);
-    if fs::read_dir(&dir).map(|mut d| d.next().is_none()).unwrap_or(false) {
+    if fs::read_dir(&dir)
+        .map(|mut d| d.next().is_none())
+        .unwrap_or(false)
+    {
         let _ = fs::remove_dir(&dir);
     }
     Ok(removed)
@@ -933,7 +946,10 @@ impl PluginBinding {
     }
 
     pub fn function_names(&self) -> Vec<&str> {
-        self.functions.iter().map(|(name, _)| name.as_str()).collect()
+        self.functions
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect()
     }
 }
 
@@ -1042,8 +1058,7 @@ impl PluginLock {
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, format!("{text}\n"))
             .map_err(|e| format!("failed to write {}: {e}", display(&tmp)))?;
-        fs::rename(&tmp, &path)
-            .map_err(|e| format!("failed to update {}: {e}", display(&path)))?;
+        fs::rename(&tmp, &path).map_err(|e| format!("failed to update {}: {e}", display(&path)))?;
         Ok(path)
     }
 
@@ -1073,7 +1088,8 @@ impl PluginLock {
             sha256: plugin.sha256.clone(),
             source,
         };
-        self.plugins.insert(plugin.tag().to_ascii_lowercase(), pin.clone());
+        self.plugins
+            .insert(plugin.tag().to_ascii_lowercase(), pin.clone());
         Ok(pin)
     }
 
@@ -1083,11 +1099,7 @@ impl PluginLock {
 
     /// The installed plugin a build must use for `tag`, validated against the
     /// pin.
-    pub fn resolve(
-        &self,
-        store: &EnvironmentStore,
-        tag: &str,
-    ) -> Result<InstalledPlugin, String> {
+    pub fn resolve(&self, store: &EnvironmentStore, tag: &str) -> Result<InstalledPlugin, String> {
         let lowered = tag.to_ascii_lowercase();
         let pin = self.plugins.get(&lowered).ok_or_else(|| {
             format!(
@@ -1099,10 +1111,8 @@ impl PluginLock {
         if !pin.sha256.is_empty() && plugin.sha256 != pin.sha256 {
             return Err(format!(
                 "plugin {tag}: pinned digest {} does not match the installed executable ({}); \
-                 install the intended build and re-run `rho plugin pin {tag} {}`",
-                pin.sha256,
-                plugin.sha256,
-                pin.version
+                 install the intended build and re-run `rho manage plugins pin {tag} {}`",
+                pin.sha256, plugin.sha256, pin.version
             ));
         }
         check_executable(&plugin.exe, tag)?;
@@ -1134,9 +1144,8 @@ fn spawn_plugin(exe: &Path, tag: &str) -> Result<Child, String> {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             other => {
-                return other.map_err(|e| {
-                    format!("plugin {tag}: failed to start {}: {e}", display(exe))
-                })
+                return other
+                    .map_err(|e| format!("plugin {tag}: failed to start {}: {e}", display(exe)))
             }
         }
     }
@@ -1194,9 +1203,7 @@ fn stdin_closed(child: &mut Child, tag: &str) -> Result<(), String> {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
-                return Err(format!(
-                    "plugin {tag}: exited {status} after SHUTDOWN"
-                ))
+                return Err(format!("plugin {tag}: exited {status} after SHUTDOWN"))
             }
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
             Ok(None) => {
@@ -1256,7 +1263,7 @@ fn check_hello_reply(payload: &[u8], manifest: &PluginManifest) -> Result<(), St
 }
 
 /// Read one frame on a worker thread: a plugin that never answers must not
-/// wedge `rho plugin install`. On timeout the thread is left holding the pipe
+/// wedge `rho manage plugins install`. On timeout the thread is left holding the pipe
 /// and finishes when the killed child closes it.
 fn read_frame_with_timeout(
     stdout: std::process::ChildStdout,
