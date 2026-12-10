@@ -3,3 +3,7 @@
 /press.s
 /press_rt.c
 /press.o
+
+# rho build output in this directory
+press_plugins_gen.c
+pressINDEX/

@@ -12,7 +12,10 @@ use std::process::{Command, Output};
 use press::environment::EnvironmentStore;
 use press::plugins;
 
-const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/plugin_fixture.py");
+const FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/plugin_fixture.py"
+);
 
 /// Every function name the fixtures can answer, with its manifest timeout.
 const ALL_FUNCTIONS: &[(&str, &str)] = &[
@@ -58,9 +61,7 @@ fn rho_binary() -> PathBuf {
 /// installs cannot leak into the developer's real store.
 fn rho(store: &Path, cwd: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(rho_binary());
-    cmd.args(args)
-        .current_dir(cwd)
-        .env("PRESS_RHO_HOME", store);
+    cmd.args(args).current_dir(cwd).env("PRESS_RHO_HOME", store);
     apply_path(&mut cmd);
     cmd.output().expect("run rho")
 }
@@ -165,7 +166,13 @@ fn plugin_source(
     let exe = dir.join("bin").join(format!("{tag}-plugin"));
     write_executable(&exe, &script);
 
-    let manifest = manifest_json(tag, version, &format!("bin/{}-plugin", tag), functions, None);
+    let manifest = manifest_json(
+        tag,
+        version,
+        &format!("bin/{}-plugin", tag),
+        functions,
+        None,
+    );
     fs::write(dir.join("plugin.json"), manifest).expect("write plugin.json");
 }
 
@@ -221,13 +228,17 @@ fn project(name: &str, source: &str) -> PathBuf {
 /// Installation is only offered by the interactive manager, which reviews the
 /// plan and then calls the same library function with trust. Tests stand in for
 /// that step by calling the library directly; the CLI itself must refuse `--yes`.
-fn lib_install(store: &Path, source: &Path, force: bool) -> Result<plugins::InstalledPlugin, String> {
+fn lib_install(
+    store: &Path,
+    source: &Path,
+    force: bool,
+) -> Result<plugins::InstalledPlugin, String> {
     plugins::install(&EnvironmentStore::new(store), source, true, force)
 }
 
 fn install(store: &Path, source: &Path) -> String {
-    let plugin = lib_install(store, source, false)
-        .unwrap_or_else(|e| panic!("install failed:\n{e}"));
+    let plugin =
+        lib_install(store, source, false).unwrap_or_else(|e| panic!("install failed:\n{e}"));
     format!("installed plugin {} {}", plugin.tag(), plugin.version())
 }
 
@@ -254,7 +265,7 @@ fn pin(store: &Path, project_dir: &Path, tag: &str, version: &str) -> String {
     ok(
         store,
         project_dir,
-        &["plugin", "pin", tag, version],
+        &["manage", "plugins", "pin", tag, version],
     )
 }
 
@@ -297,7 +308,16 @@ fn install_reports_without_running_anything_until_yes() {
     let source = scratch("trust-report-src");
     plugin_source(&source, "calc", "1.0.0", &[("plus", "default")], &[]);
 
-    let report = rho(&store, &source, &["plugin", "install", &source.display().to_string()]);
+    let report = rho(
+        &store,
+        &source,
+        &[
+            "manage",
+            "plugins",
+            "install",
+            &source.display().to_string(),
+        ],
+    );
     let text = combined(&report);
     assert!(report.status.success(), "dry run should succeed:\n{text}");
     assert!(text.contains("calc"), "missing tag:\n{text}");
@@ -310,7 +330,10 @@ fn install_reports_without_running_anything_until_yes() {
         text.contains("sha256") && text.matches(char::is_alphanumeric).count() > 0,
         "missing digest:\n{text}"
     );
-    assert!(text.contains("rho plugin"), "no pointer to the manager:\n{text}");
+    assert!(
+        text.contains("rho manage plugins"),
+        "no pointer to the manager:\n{text}"
+    );
     assert!(
         !store.join("plugins").join("calc").exists(),
         "a dry run must not install"
@@ -320,7 +343,13 @@ fn install_reports_without_running_anything_until_yes() {
     let refused = rho(
         &store,
         &source,
-        &["plugin", "install", &source.display().to_string(), "--yes"],
+        &[
+            "manage",
+            "plugins",
+            "install",
+            &source.display().to_string(),
+            "--yes",
+        ],
     );
     assert!(!refused.status.success(), "the CLI must refuse --yes");
     assert!(
@@ -347,7 +376,10 @@ fn install_then_list_inspect_and_remove_round_trip() {
     );
 
     let installed = install(&store, &source);
-    assert!(installed.contains("installed plugin calc 1.0.0"), "{installed}");
+    assert!(
+        installed.contains("installed plugin calc 1.0.0"),
+        "{installed}"
+    );
     assert!(store
         .join("plugins")
         .join("calc")
@@ -362,13 +394,13 @@ fn install_then_list_inspect_and_remove_round_trip() {
         .join("calc-plugin")
         .is_file());
 
-    let listed = ok(&store, &source, &["plugin", "list"]);
+    let listed = ok(&store, &source, &["manage", "plugins", "list"]);
     assert!(listed.contains("calc"), "{listed}");
     assert!(listed.contains("1.0.0"), "{listed}");
     assert!(listed.contains("plus[default]"), "{listed}");
     assert!(listed.contains("ask_host[none]"), "{listed}");
 
-    let inspected = ok(&store, &source, &["plugin", "inspect", "calc"]);
+    let inspected = ok(&store, &source, &["manage", "plugins", "inspect", "calc"]);
     assert!(inspected.contains("tag        : calc"), "{inspected}");
     assert!(inspected.contains("protocol   : 1"), "{inspected}");
     assert!(inspected.contains("sha256     :"), "{inspected}");
@@ -379,19 +411,19 @@ fn install_then_list_inspect_and_remove_round_trip() {
     let text = again.as_ref().err().cloned().unwrap_or_default();
     assert!(again.is_err(), "duplicate install must be refused");
     assert!(
-        text.contains("rho plugin"),
+        text.contains("rho manage plugins"),
         "duplicate install must say how to replace it:\n{text}"
     );
     let forced = lib_install(&store, &source, true).expect("replacement install");
     assert_eq!(forced.version(), "1.0.0");
 
-    let removed = ok(&store, &source, &["plugin", "remove", "calc"]);
+    let removed = ok(&store, &source, &["manage", "plugins", "remove", "calc"]);
     assert!(removed.contains("removed"), "{removed}");
     assert!(
         !store.join("plugins").join("calc").exists(),
         "removing a plugin must clear its tag directory"
     );
-    let empty = ok(&store, &source, &["plugin", "list"]);
+    let empty = ok(&store, &source, &["manage", "plugins", "list"]);
     assert!(empty.contains("(none installed)"), "{empty}");
 }
 
@@ -403,16 +435,15 @@ fn several_versions_coexist_and_the_project_chooses_one() {
         plugin_source(&source, "calc", version, &[("plus", "default")], &[]);
         install(&store, &source);
     }
-    let listed = ok(&store, &store, &["plugin", "list"]);
-    assert!(listed.contains("1.0.0") && listed.contains("2.0.0"), "{listed}");
+    let listed = ok(&store, &store, &["manage", "plugins", "list"]);
+    assert!(
+        listed.contains("1.0.0") && listed.contains("2.0.0"),
+        "{listed}"
+    );
 
     // Without a pin, an ambiguous tag is an error that names what to do.
     let project = project("versions", "plus(1, 2)@calc\n");
-    let ambiguous = rho(
-        &store,
-        &project,
-        &["plugin", "pin", "calc"],
-    );
+    let ambiguous = rho(&store, &project, &["manage", "plugins", "pin", "calc"]);
     assert!(!ambiguous.status.success());
     assert!(
         combined(&ambiguous).contains("several installed versions"),
@@ -431,7 +462,7 @@ fn a_plugin_is_not_a_language_environment() {
     plugin_source(&source, "calc", "1.0.0", &[("plus", "default")], &[]);
     install(&store, &source);
 
-    let listed = ok(&store, &store, &["env", "list"]);
+    let listed = ok(&store, &store, &["manage", "env", "list"]);
     assert!(
         !listed.contains("\n  calc"),
         "a plugin tag must not appear as a language environment:\n{listed}"
@@ -439,7 +470,7 @@ fn a_plugin_is_not_a_language_environment() {
     assert!(listed.contains("(none installed)"), "{listed}");
 
     // Clearing environments must leave plugins alone.
-    ok(&store, &store, &["env", "clear", "--all"]);
+    ok(&store, &store, &["manage", "env", "clear", "--all"]);
     assert!(store
         .join("plugins")
         .join("calc")
@@ -454,7 +485,8 @@ fn a_plugin_is_not_a_language_environment() {
 
 /// Install and return the refusal or success text, for tests that expect failure.
 fn install_raw(store: &Path, source: &Path) -> Result<String, String> {
-    lib_install(store, source, false).map(|p| format!("installed plugin {} {}", p.tag(), p.version()))
+    lib_install(store, source, false)
+        .map(|p| format!("installed plugin {} {}", p.tag(), p.version()))
 }
 
 #[test]
@@ -502,7 +534,13 @@ fn malformed_manifests_are_rejected_before_anything_runs() {
         ),
         (
             "bad-function-name",
-            manifest_json("calc", "1", "bin/calc-plugin", &[("plus two", "default")], None),
+            manifest_json(
+                "calc",
+                "1",
+                "bin/calc-plugin",
+                &[("plus two", "default")],
+                None,
+            ),
             "may only contain letters, digits and underscores",
         ),
         (
@@ -519,12 +557,24 @@ fn malformed_manifests_are_rejected_before_anything_runs() {
         ),
         (
             "dot-version",
-            manifest_json("calc", "../escape", "bin/calc-plugin", &[("plus", "default")], None),
+            manifest_json(
+                "calc",
+                "../escape",
+                "bin/calc-plugin",
+                &[("plus", "default")],
+                None,
+            ),
             "must not start with a dot",
         ),
         (
             "path-in-version",
-            manifest_json("calc", "1.0/2", "bin/calc-plugin", &[("plus", "default")], None),
+            manifest_json(
+                "calc",
+                "1.0/2",
+                "bin/calc-plugin",
+                &[("plus", "default")],
+                None,
+            ),
             "may only contain letters, digits, dots",
         ),
         ("truncated", "{\"tag\": \"calc\"".to_string(), "malformed"),
@@ -567,7 +617,10 @@ fn conflicting_tags_are_rejected() {
         );
     }
     // Language keywords, builtins and store directory names.
-    for tag in ["use", "steal", "arr", "len", "get", "set", "true", "false", "null", "plugins", "shims", "rho", "press"] {
+    for tag in [
+        "use", "steal", "arr", "len", "get", "set", "true", "false", "null", "plugins", "shims",
+        "rho", "press",
+    ] {
         let source = scratch(&format!("conflicts-reserved-{tag}"));
         plugin_source(&source, tag, "1.0.0", &[("plus", "default")], &[]);
         let out = install_raw(&store, &source);
@@ -610,7 +663,11 @@ fn the_install_handshake_rejects_binaries_that_disagree_with_the_manifest() {
             "reported version 9.9.9",
         ),
         // The executable claims another protocol version.
-        ("wrong-protocol", vec![("PP_BAD_PROTOCOL", "1")], "speaks protocol"),
+        (
+            "wrong-protocol",
+            vec![("PP_BAD_PROTOCOL", "1")],
+            "speaks protocol",
+        ),
     ];
     for (name, env, expect) in cases {
         let source = scratch(&format!("handshake-{name}"));
@@ -619,9 +676,7 @@ fn the_install_handshake_rejects_binaries_that_disagree_with_the_manifest() {
             "calc",
             "1.0.0",
             &[("plus", "default")],
-            &env.iter()
-                .map(|(k, v)| (*k, *v))
-                .collect::<Vec<_>>(),
+            &env.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
         );
         let out = install_raw(&store, &source);
         assert!(out.is_err(), "{name} must not install");
@@ -698,7 +753,16 @@ fn install_can_build_the_payload_from_the_manifest() {
     )
     .unwrap();
     // No payload yet: the review report says it still has to build.
-    let report = rho(&store, &source, &["plugin", "install", &source.display().to_string()]);
+    let report = rho(
+        &store,
+        &source,
+        &[
+            "manage",
+            "plugins",
+            "install",
+            &source.display().to_string(),
+        ],
+    );
     assert!(
         report.status.success(),
         "dry run of a build-step install failed:\n{}",
@@ -860,7 +924,10 @@ fn a_hung_plugin_hits_the_deadline_and_the_next_call_works() {
         "expected a timeout error, got {text:?} (stderr {})",
         stderr(&run)
     );
-    assert!(run.status.success(), "a hung plugin must not kill the program");
+    assert!(
+        run.status.success(),
+        "a hung plugin must not kill the program"
+    );
 
     // A call that follows a dead plugin gets a freshly started process.
     let restarted = calc_project(
@@ -940,10 +1007,13 @@ fn an_installed_plugin_used_without_a_pin_is_a_build_error() {
     let dir = project("unpinned", "plus(1, 2)@calc\n");
 
     let out = build(&store, &dir);
-    assert!(!out.status.success(), "unpinned plugin use must fail the build");
+    assert!(
+        !out.status.success(),
+        "unpinned plugin use must fail the build"
+    );
     let text = combined(&out);
     assert!(text.contains("not pinned"), "{text}");
-    assert!(text.contains("rho plugin pin calc"), "{text}");
+    assert!(text.contains("rho manage plugins pin calc"), "{text}");
 }
 
 #[test]
@@ -980,7 +1050,7 @@ fn a_pin_that_does_not_match_the_store_is_a_build_error() {
     assert!(!out.status.success());
     let text = combined(&out);
     assert!(text.contains("does not match"), "{text}");
-    assert!(text.contains("rho plugin pin calc 1.0.0"), "{text}");
+    assert!(text.contains("rho manage plugins pin calc 1.0.0"), "{text}");
 
     // A correct pin builds.
     pin(&store, &dir, "calc", "1.0.0");
@@ -1021,9 +1091,11 @@ fn foreign_targets_come_from_the_parser_not_the_text() {
         }]
     );
     // A tag inside a string literal is not a dependency either.
-    assert!(press::rho_scan::collect_foreign_targets_from_text("\"plus(1,2)@calc\"\n")
-        .unwrap()
-        .is_empty());
+    assert!(
+        press::rho_scan::collect_foreign_targets_from_text("\"plus(1,2)@calc\"\n")
+            .unwrap()
+            .is_empty()
+    );
 }
 
 fn hex(text: &str) -> String {

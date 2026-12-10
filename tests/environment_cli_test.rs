@@ -23,10 +23,10 @@ fn environment_cli_lists_and_clears_global_environments() {
         .expect("mark python environment");
 
     let list = Command::new(env!("CARGO_BIN_EXE_rho"))
-        .args(["env", "list"])
+        .args(["manage", "env", "list"])
         .env("PRESS_RHO_HOME", &root)
         .output()
-        .expect("run rho env list");
+        .expect("run rho manage env list");
     assert!(list.status.success());
     let stdout = String::from_utf8_lossy(&list.stdout);
     assert!(stdout.contains(&root.display().to_string()), "{stdout}");
@@ -34,10 +34,10 @@ fn environment_cli_lists_and_clears_global_environments() {
     assert!(stdout.contains("requests"), "{stdout}");
 
     let clear = Command::new(env!("CARGO_BIN_EXE_rho"))
-        .args(["env", "clear", "python"])
+        .args(["manage", "env", "clear", "python"])
         .env("PRESS_RHO_HOME", &root)
         .output()
-        .expect("run rho env clear");
+        .expect("run rho manage env clear");
     assert!(clear.status.success());
     assert!(!root.join("python").exists());
 
@@ -50,10 +50,10 @@ fn environment_cli_lists_and_clears_global_environments() {
 fn sandbox_command_uses_the_global_store() {
     let root = temp_store();
     let output = Command::new(env!("CARGO_BIN_EXE_rho"))
-        .args(["sandbox", "py"])
+        .args(["manage", "env", "path", "py"])
         .env("PRESS_RHO_HOME", &root)
         .output()
-        .expect("run rho sandbox");
+        .expect("run rho manage env path");
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),

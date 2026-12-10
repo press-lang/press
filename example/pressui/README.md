@@ -4,19 +4,26 @@ A declarative UI demo using the pressUI plugin.
 
 ## Prerequisites
 
-Install the pressUI plugin (one-time setup):
+Build the pressUI plugin and install it with `rho`. Installing is
+interactive-only: `rho manage plugins install <dir>` on the command line only
+prints the install plan (there is no `--yes` flag), so run the plugin manager
+in a terminal and confirm the install there.
 
 ```bash
-# Build the pressUI plugin
-cd ../../pressUI
+# Build the pressUI plugin (the crate lives at <repo>/pressui)
+cd ../../pressui
 cargo build --release
 
-# Install it via rho
-cd ../press/example/pressui
-../../target/release/rho plugin install ../../pressUI --yes
+# Show the install plan from the command line
+../../target/release/rho manage plugins install ../pressui
 
-# Pin it for this project
-../../target/release/rho plugin pin pressUI 0.1.0
+# Install it: run the manager in a terminal, find the plugin directory,
+# press Enter for the plan and `y` to install
+../../target/release/rho manage plugins
+
+# Pin it for this project (the tag is `pressui`, lower-case, matching
+# press-plugins.json)
+../../target/release/rho manage plugins pin pressui 0.1.0
 ```
 
 ## Build and Run
@@ -36,9 +43,11 @@ cd press/example/pressui
 
 ## Plugin workflow
 
-- `rho plugin install <dir> --yes` - installs a plugin from a local directory (runs `--print-manifest` to verify)
-- `rho plugin list` - lists all installed plugins
-- `rho plugin pin <tag> <version>` - records a plugin version in `press-plugins.json` for reproducible builds
+- `rho manage plugins` - the interactive manager: search for plugin directories, review the install plan, install with `y`, or remove installed plugins
+- `rho manage plugins install <dir>` - prints the install plan for a local plugin directory; nothing is installed from the command line
+- `rho manage plugins list` - lists all installed plugins
+- `rho manage plugins pin <tag> <version>` - records a plugin version in `press-plugins.json` for reproducible builds
+- `rho manage plugins inspect <tag> [version]` / `rho manage plugins remove <tag> [version]` / `rho manage plugins unpin <tag>`
 - `rho build` - uses pinned plugins only; never installs or fetches plugins automatically
 
 ## Headless runs
