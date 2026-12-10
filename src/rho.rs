@@ -37,7 +37,7 @@ fn main() {
 fn dispatch(args: &[String]) {
     match args[0].as_str() {
         "help" | "--help" | "-h" => cmd_help(),
-        "build" => cmd_build(),
+        "build" => cmd_build(&args[1..]),
         "manage" => cmd_manage(&args[1..]),
         other => {
             eprintln!("Unknown command: {other}");
@@ -416,7 +416,7 @@ fn resolve_project(arg: Option<&str>) -> Result<(PathBuf, Option<PathBuf>), Stri
 }
 
 fn cmd_build(args: &[String]) {
-    let json = wants_json(args) || !std::io::stdout().is_terminal();
+    let json = wants_json(args);
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("Usage: rho build [<path to main.pressl or project directory>] [--json]");
         return;

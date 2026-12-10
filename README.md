@@ -45,13 +45,13 @@ EOF
 ./target/release/rho build
 ```
 
-`rho build` scans every `.pressl` file in the project, generates `rho.list` and `pressINDEX/` from the `steal()`/`use()` forms it finds, and installs missing language libraries into the global sandbox under `$HOME/.rho`. Libraries already installed there are reused, so projects can share multiple language environments without leaving package directories in the project tree. The project is then built through LLVM. On success `rho build` prints the executable path; on failure it prints the error and exits non-zero.
+`rho build` scans every `.pressl` file in the project, generates `rho.list` and `pressINDEX/` from the `steal()`/`use()` forms it finds, and installs missing language libraries into the global sandbox under `$HOME/.rho`. Libraries already installed there are reused, so projects can share multiple language environments without leaving package directories in the project tree. The project is then built through LLVM. `rho build` takes an optional path: the project's `main.pressl` file, or the project directory. With no path it builds the current directory. On success it prints the executable path. On failure it prints one JSON object to stderr, with `error` and the failed `stage`, and exits non-zero, so a script never blocks on an error. Add `--json` (or set `RHO_JSON=1`) to get the success result as JSON too. A path inside `pressSRC/` builds the project above it.
 
 `rho help` prints this command guide (also available as `rho --help` / `rho -h`). Anything that is not `build`, `help`, or `manage` is an error: the old `rho index`, `rho sandbox`, `rho env`, and `rho plugin` commands are gone — indexing now happens as part of `rho build`, and the rest lives under `rho manage`.
 
 Set `PRESS_RHO_HOME` to use a different global store (useful for isolated installations and tests). The store used at build time is baked into the compiled shims, so a produced binary still finds its libraries when it is run without `PRESS_RHO_HOME` exported; setting it at run time overrides the baked path.
 
-Running `rho` with no arguments in a terminal opens a chooser with just three options — `build`, `manage`, and `help`. Press `/` in the chooser to search your home directory for projects (directories containing `.pressl` files or a `rho.list`), filter the list as you type, and press Enter to run the chosen command inside that project. Choosing `manage` opens a second chooser for plugins and language environments; the plugin manager searches for plugin directories (ones containing `plugin.json`), Enter shows the install plan and `y` installs it. Outside a terminal, `rho` prints its usage and exits.
+Running `rho` with no arguments in a terminal opens a chooser with just three options — `build`, `manage`, and `help`. Press `/` in the chooser to search your home directory for projects (directories containing `.pressl` files or a `rho.list`), filter the list as you type, and press Enter to run the chosen command inside that project. Choosing `build` searches the whole file system for projects with a `main.pressl`; filter the list and press Enter to build the selected project. Choosing `manage` opens a second chooser for plugins and language environments; the plugin manager searches for plugin directories (ones containing `plugin.json`), Enter shows the install plan and `y` installs it. Outside a terminal, `rho` prints its usage and exits.
 
 In a terminal, `rho build` shows a progress view: each stage has a spinner, then a ✔ or ✘ with its duration, and the output of the running install or compile command streams into a log pane. Non-terminal runs (such as CI) print the same stages as plain text.
 
@@ -61,7 +61,7 @@ In a terminal, `rho build` shows a progress view: each stage has a spinner, then
 
 | Command | What it does |
 |---------|--------------|
-| `rho build` | Build the project in the current directory (`pressSRC/main.pressl`, or `main.pressl`). Scans `.pressl` files for `steal()`/`use()`, writes `rho.list` and `pressINDEX/`, installs or reuses the language libraries in the global store (`$HOME/.rho`, or `$PRESS_RHO_HOME`), compiles the needed shims/plugins, and links `./press` via LLVM. |
+| `rho build [<path>] [--json]` | Build a project. `<path>` is its `main.pressl` or its directory; with no path, the current directory (`pressSRC/main.pressl`, or `main.pressl`). Failures print one JSON object to stderr. Scans `.pressl` files for `steal()`/`use()`, writes `rho.list` and `pressINDEX/`, installs or reuses the language libraries in the global store (`$HOME/.rho`, or `$PRESS_RHO_HOME`), compiles the needed shims/plugins, and links `./press` via LLVM. |
 | `rho help` | Show the usage guide (`rho --help` / `rho -h` work too). |
 | `rho manage` | Manage plugins and language environments (details below). |
 
