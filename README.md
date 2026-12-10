@@ -45,13 +45,28 @@ EOF
 ./target/release/rho build
 ```
 
+`rho build` also takes the project path explicitly. Give it a `main.pressl` file or a project directory:
+
+```bash
+./target/release/rho build ../myproject/pressSRC/main.pressl
+./target/release/rho build ../myproject
+```
+
 `rho build` scans every `.pressl` file in the project, generates `rho.list` from the `steal()` forms it finds, and installs missing language libraries into the global sandbox under `$HOME/.rho`. Libraries already installed there are reused, so projects can share multiple language environments without leaving package directories in the project tree. The project is then built through LLVM. On success `rho build` prints the executable path; on failure it prints the error and exits non-zero.
 
 Set `PRESS_RHO_HOME` to use a different global store (useful for isolated installations and tests). The store used at build time is baked into the compiled shims, so a produced binary still finds its libraries when it is run without `PRESS_RHO_HOME` exported; setting it at run time overrides the baked path.
 
-Running `rho` with no arguments in a terminal opens a menu listing `build`, `index`, `sandbox`, `plugin`, `env` and `help`. Commands that need an argument (such as `sandbox <language>`) prompt for it. Press `/` in the menu to search your home directory for projects (directories containing `.pressl` files or a `rho.list`), filter the list as you type, and press Enter to run the chosen command inside that project. Choosing `plugin` searches the same way for plugin directories (ones containing `plugin.json`); Enter shows the install plan and `y` installs it after the same confirmation the command line prints. Outside a terminal, `rho` prints its usage and exits.
+Running `rho` with no arguments in a terminal opens a menu listing `build`, `index`, `sandbox`, `plugin`, `env` and `help`. Commands that need an argument (such as `sandbox <language>`) prompt for it. Choosing `build` searches the whole file system for `main.pressl` files; pick a project and the build starts there. Press `/` in the menu to search your home directory for projects (directories containing `.pressl` files or a `rho.list`), filter the list as you type, and press Enter to run the chosen command inside that project. Choosing `plugin` searches the same way for plugin directories (ones containing `plugin.json`); Enter shows the install plan and `y` installs it after the same confirmation the command line prints. Outside a terminal, `rho` prints its usage and exits.
 
 In a terminal, `rho build` shows a progress view: each stage has a spinner, then a ✔ or ✘ with its duration, and the output of the running install or compile command streams into a log pane. Non-terminal runs (such as CI) print the same stages as plain text.
+
+A failed build always writes one JSON object to stderr and exits non-zero, so a caller never waits on a screen or a prompt:
+
+```json
+{"ok":false,"command":"build","project":"/work/app","stage":"Link executable (gcc)","error":"linker invocation failed"}
+```
+
+Pass `--json` (or set `RHO_JSON=1`) to skip the progress view and also get success as JSON: `{"ok":true,"command":"build","project":"...","output":"..."}`. A run without a terminal prints JSON in this form too.
 
 ## pressUI
 

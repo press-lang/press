@@ -37,7 +37,7 @@ fn main() {
 fn dispatch(args: &[String]) {
     match args[0].as_str() {
         "help" => cmd_help(),
-        "build" => cmd_build(),
+        "build" => cmd_build(&args[1..]),
         "index" => cmd_index(),
         "plugin" => rho_plugin::dispatch(&args[1..], &project_root()),
         "sandbox" => cmd_sandbox(&args[1..]),
@@ -56,7 +56,9 @@ fn print_usage() {
     println!();
     println!("Usage:");
     println!("  rho help            Show this help");
-    println!("  rho build           Generate rho.list, use/install global language envs, LLVM-build");
+    println!("  rho build [<path>]  Generate rho.list, use/install global language envs, LLVM-build");
+    println!("                      <path> is a main.pressl file or a project directory");
+    println!("                      --json prints the result and errors as one JSON object");
     println!("  rho index           Write pressINDEX/<lang>/<lib>.json member lists");
     println!("  rho plugin <cmd>    Install/inspect/remove plugins, pin them for a build");
     println!("                      (rho plugin help)");
@@ -301,40 +303,158 @@ fn is_root() -> bool {
         .unwrap_or(false)
 }
 
-fn cmd_build() {
-    let root = project_root();
-    let interactive = std::io::stdout().is_terminal();
+/// True when `--json` was passed or `RHO_JSON` is set to a true value.
+fn wants_json(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--json")
+        || std::env::var("RHO_JSON").is_ok_and(|value| {
+            let value = value.trim();
+            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+        })
+}
+
+fn build_error_json(project: Option<&Path>, stage: Option<&str>, message: &str) -> String {
+    serde_json::json!({
+        "ok": false,
+        "command": "build",
+        "project": project.map(|path| path.display().to_string()),
+        "stage": stage,
+        "error": message,
+    })
+    .to_string()
+}
+
+/// Report a build failure as one JSON object on stderr, so a caller never
+/// waits for a prompt, a key press or a screen to be dismissed.
+fn fail_build(project: Option<&Path>, stage: Option<&str>, message: &str) -> ! {
+    eprintln!("{}", build_error_json(project, stage, message));
+    std::process::exit(1);
+}
+
+/// Resolve the optional build argument to a project root and, when the user
+/// named a main.pressl file, the exact entry point to compile.
+fn resolve_project(arg: Option<&str>) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let Some(arg) = arg else {
+        return Ok((project_root(), None));
+    };
+    let path = PathBuf::from(arg);
+    let metadata = fs::metadata(&path)
+        .map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    if metadata.is_dir() {
+        let mut root = fs::canonicalize(&path).unwrap_or(path);
+        // Accept the source directory itself as a project path.
+        if root.file_name().and_then(|name| name.to_str()) == Some("pressSRC") {
+            if let Some(parent) = root.parent() {
+                root = parent.to_path_buf();
+            }
+        }
+        return Ok((root, None));
+    }
+    if !metadata.is_file() {
+        return Err(format!("'{}' is not a file or directory", path.display()));
+    }
+    if path.extension().and_then(|ext| ext.to_str()) != Some("pressl") {
+        return Err(format!("'{}' is not a .pressl file", path.display()));
+    }
+    let entry = fs::canonicalize(&path).unwrap_or(path);
+    let mut root = entry
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    // `pressSRC/main.pressl` belongs to the directory above `pressSRC`.
+    if root.file_name().and_then(|name| name.to_str()) == Some("pressSRC") {
+        if let Some(parent) = root.parent() {
+            root = parent.to_path_buf();
+        }
+    }
+    Ok((root, Some(entry)))
+}
+
+fn cmd_build(args: &[String]) {
+    let json = wants_json(args) || !std::io::stdout().is_terminal();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("Usage: rho build [<path to main.pressl or project directory>] [--json]");
+        return;
+    }
+    let mut path_arg: Option<&str> = None;
+    for arg in args {
+        if arg == "--json" {
+            continue;
+        }
+        if arg.starts_with('-') {
+            fail_build(None, None, &format!("unknown build option '{}'", arg));
+        }
+        if path_arg.is_some() {
+            fail_build(None, None, "rho build takes at most one path");
+        }
+        path_arg = Some(arg);
+    }
+    let (root, entry) = match resolve_project(path_arg) {
+        Ok(resolved) => resolved,
+        Err(e) => fail_build(None, None, &e),
+    };
     if let Err(e) = ensure_toolchains(&root) {
-        eprintln!("Error: {}", e);
-        std::process::exit(1);
+        fail_build(Some(&root), None, &e);
     }
     let (progress, updates) = rho_ui::Progress::new();
+    let monitor = progress.clone();
+    let build_root = root.clone();
     std::thread::spawn(move || {
-        let result = run_build(&progress);
+        let result = run_build(&progress, &build_root, entry.as_deref());
         progress.finish(result);
     });
-    match rho_ui::watch_build(updates, interactive, &root) {
-        Some(Ok(out)) => println!("Build successful: {}", out.display()),
+    let outcome = if json {
+        Some(rho_ui::collect_build(updates))
+    } else {
+        rho_ui::watch_build(updates, std::io::stdout().is_terminal(), &root)
+    };
+    match outcome {
+        Some(Ok(out)) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "command": "build",
+                        "project": root.display().to_string(),
+                        "output": out.display().to_string(),
+                    })
+                );
+            } else {
+                println!("Build successful: {}", out.display());
+            }
+        }
         Some(Err(e)) => {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
+            let stage = monitor.failed_stage();
+            fail_build(Some(&root), stage.as_deref(), &e)
         }
         None => {
-            eprintln!("Build cancelled");
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "command": "build",
+                    "project": root.display().to_string(),
+                    "cancelled": true,
+                    "error": "build cancelled",
+                })
+            );
             std::process::exit(130);
         }
     }
 }
 
-fn run_build(progress: &rho_ui::Progress) -> Result<PathBuf, String> {
-    let root = project_root();
+fn run_build(
+    progress: &rho_ui::Progress,
+    root: &Path,
+    entry: Option<&Path>,
+) -> Result<PathBuf, String> {
     let store = EnvironmentStore::from_env();
     fs::create_dir_all(store.root())
         .map_err(|e| format!("failed to create {}: {}", store.root().display(), e))?;
 
     let list = progress.step("Scan .pressl files", || {
-        let entries = scan_pressl_files(&root)?;
-        write_rho_list(&root, &entries)
+        let entries = scan_pressl_files(root)?;
+        write_rho_list(root, &entries)
     })?;
 
     if list.languages.is_empty() {
@@ -354,8 +474,8 @@ fn run_build(progress: &rho_ui::Progress) -> Result<PathBuf, String> {
     }
 
     let shims = collect_shims(progress, &list)?;
-    let plugins = resolve_plugins(progress, &root)?;
-    build_with_llvm(progress, &root, &shims, &plugins)
+    let plugins = resolve_plugins(progress, root)?;
+    build_with_llvm(progress, root, entry, &shims, &plugins)
 }
 
 /// Merge aliases into canonical environment names. For example, `python`,
@@ -1138,16 +1258,22 @@ fn build_shim(
 fn build_with_llvm(
     progress: &rho_ui::Progress,
     root: &Path,
+    entry: Option<&Path>,
     shims: &[(String, LanguageDef)],
     plugins: &[press::plugins::PluginBinding],
 ) -> Result<PathBuf, String> {
-    // Find a single entry point: pressSRC/main.pressl, otherwise main.pressl.
+    // Use the entry point the caller named, or find a single one:
+    // pressSRC/main.pressl, otherwise main.pressl.
+    let named = entry.map(Path::to_path_buf);
     let candidates = [root.join("pressSRC/main.pressl"), root.join("main.pressl")];
-    let entry = candidates.iter().find(|p| p.exists()).ok_or_else(|| {
-        "no entry point found (expected pressSRC/main.pressl or main.pressl)".to_string()
-    })?;
+    let entry = match &named {
+        Some(path) => path.clone(),
+        None => candidates.iter().find(|p| p.exists()).cloned().ok_or_else(|| {
+            "no entry point found (expected pressSRC/main.pressl or main.pressl)".to_string()
+        })?,
+    };
 
-    let source = std::fs::read_to_string(entry)
+    let source = std::fs::read_to_string(&entry)
         .map_err(|e| format!("failed to read {}: {}", entry.display(), e))?;
 
     let ll = root.join("press.ll");
@@ -1397,6 +1523,48 @@ fn format_size(bytes: u64) -> String {
 mod tests {
     use super::*;
     use press::environment::EnvironmentStore;
+
+    #[test]
+    fn build_error_json_has_machine_readable_fields() {
+        let text = build_error_json(Some(Path::new("/tmp/p")), Some("Link executable"), "boom");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+        assert_eq!(value["ok"], serde_json::json!(false));
+        assert_eq!(value["command"], "build");
+        assert_eq!(value["project"], "/tmp/p");
+        assert_eq!(value["stage"], "Link executable");
+        assert_eq!(value["error"], "boom");
+    }
+
+    #[test]
+    fn build_accepts_a_main_pressl_path_or_a_project_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "press_rho_entry_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("pressSRC")).expect("create project");
+        fs::write(root.join("pressSRC/main.pressl"), "1\n").expect("write main.pressl");
+
+        let entry = root.join("pressSRC/main.pressl");
+        let (entry_root, resolved_entry) =
+            resolve_project(Some(entry.to_str().unwrap())).expect("resolve main.pressl path");
+        assert_eq!(entry_root, root.canonicalize().unwrap());
+        assert_eq!(
+            resolved_entry,
+            Some(entry.canonicalize().unwrap()),
+            "the named file is the entry point"
+        );
+
+        let (dir_root, dir_entry) =
+            resolve_project(Some(root.to_str().unwrap())).expect("resolve project directory");
+        assert_eq!(dir_root, root.canonicalize().unwrap());
+        assert!(dir_entry.is_none(), "a directory lets the build find its entry");
+
+        fs::remove_dir_all(root).expect("remove test project");
+    }
 
     #[test]
     fn language_aliases_share_one_global_environment() {
