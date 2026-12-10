@@ -456,6 +456,8 @@ struct Menu {
     input: Option<String>,
     /// Open project search, if any.
     search: Option<ProjectSearch>,
+    /// Command to run after the search picks a project.
+    search_command: Option<String>,
 }
 
 fn menu_loop(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec<String>>> {
@@ -467,6 +469,7 @@ fn menu_loop(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec<String>>> 
         home: home_dir(),
         input: None,
         search: None,
+        search_command: None,
     };
 
     loop {
@@ -546,7 +549,17 @@ fn menu_loop(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec<String>>> 
             }
             KeyCode::Enter => {
                 let command = &COMMANDS[selected];
-                return start(&menu, vec![command.name.to_string()]);
+                if command.name == "build" {
+                    terminal.draw(|frame| draw_status(frame, "Searching for main.pressl..."))?;
+                    menu.search_command = Some(command.name.to_string());
+                    menu.search = Some(ProjectSearch::new(
+                        find_build_projects(),
+                        menu.home.clone(),
+                        MAIN_PROJECTS,
+                    ));
+                } else {
+                    return start(&menu, vec![command.name.to_string()]);
+                }
             }
             _ => {}
         }
