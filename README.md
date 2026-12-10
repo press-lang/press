@@ -72,21 +72,15 @@ With no arguments in a terminal, `rho` opens the chooser shown above; outside a 
 Plugins and language environments are both managed through `rho manage`:
 
 ```bash
-rho manage                          # terminal: chooser for plugins / environments; piped: lists both
-rho manage plugins list             # installed plugins, with versions and exports
-rho manage plugins inspect <tag> [version]
-rho manage plugins install <dir>    # print the install plan only; nothing is installed from the CLI
-rho manage plugins remove <tag> [version]
-rho manage plugins pin <tag> [version]    # record a plugin version in press-plugins.json
-rho manage plugins unpin <tag>
-
-rho manage env                      # terminal: open the environment manager; piped: list environments
-rho manage env list
-rho manage env clear <language>|--all
-rho manage env path <language>      # print a language's environment directory (e.g. ~/.rho/python)
+rho manage                          # interactive TUI only; needs a terminal and the system password
 ```
 
-Installing a plugin is deliberately interactive-only: `rho manage plugins install <dir>` shows exactly what would run (including the build commands and the `sha256` digest of the plugin source tree) and writes nothing; any `--yes`/`--force` flag is rejected. The actual install happens in `rho manage plugins` in a terminal, where you search for a plugin directory (one containing `plugin.json`), press Enter to see the plan, and `y` to install it.
+`rho manage` is an interactive TUI only: it requires a terminal and verifies
+the system (sudo) password before opening. There are no non-interactive
+subcommands; plugins and language environments are managed inside the TUI,
+where you search for a plugin directory (one containing `plugin.json`), press
+Enter to see the install plan, and `y` to install it, and use ↑/↓, d, a, r
+and q in the environment manager.
 
 In the environment manager, move with `↑`/`↓`, press `d` to clear the selected language, `a` to clear all, `r` to refresh, and `q` to quit; clearing always asks for confirmation.
 

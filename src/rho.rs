@@ -65,22 +65,17 @@ fn print_usage() {
         "                      compiles the needed shims/plugins, and links ./press via LLVM."
     );
     println!("  rho help            Show this guide");
-    println!("  rho manage          Manage plugins and language environments");
+    println!("  rho manage          Manage plugins and language environments (interactive TUI, needs a terminal and the system password)");
     println!("  rho                 (in a terminal) Choose build, manage, or help from a menu");
     println!();
     println!("Manage:");
     println!(
-        "  rho manage                          Open the manager (in a terminal), or list both"
+        "  rho manage                          Interactive TUI only: needs a terminal and the"
     );
-    println!("  rho manage plugins [...]            Plugins: install <dir>, list, inspect <tag> [version],");
-    println!("                                      remove <tag> [version], pin <tag> [version], unpin <tag>");
-    println!("  rho manage env                        Same, for language environments: with no subcommand");
     println!(
-        "                                      it opens the environment manager in a terminal"
+        "                                      system password. Manages plugins and language"
     );
-    println!("  rho manage env list                   List installed language environments");
-    println!("  rho manage env clear <lang>|--all    Remove one (or every) language environment");
-    println!("  rho manage env path <lang>            Print a language's environment directory");
+    println!("                                      environments. Takes no arguments.");
     println!();
     println!("Examples:");
     println!("  rho build");
@@ -88,39 +83,32 @@ fn print_usage() {
     println!("  rho manage env clear python");
 }
 
-/// `rho manage`: the single entry point for plugins and language
-/// environments. With no subcommand it opens the interactive manager in a
-/// terminal, or lists both plugins and environments otherwise.
-fn cmd_manage(args: &[String]) {
-    let result: Result<(), String> = match args.first().map(String::as_str) {
-        None => {
-            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                rho_ui::run_manage().map_err(|e| format!("terminal error: {e}"))
-            } else {
-                list_environments().and_then(|()| rho_plugin::list_installed())
+/// `rho manage`: interactive TUI only. It requires a terminal and verifies
+/// the system (sudo) password before opening. There are no non-interactive
+/// subcommands; plugins and environments are managed inside the TUI.
+fn cmd_manage(_args: &[String]) {
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        eprintln!("Error: `rho manage` is interactive only and needs a terminal");
+        std::process::exit(1);
+    }
+    // Require the system password up front, the way toolchain installs do.
+    if !is_root() {
+        let status = Command::new("sudo")
+            .arg("-v")
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status();
+        match status {
+            Ok(s) if s.success() => {}
+            _ => {
+                eprintln!("Error: `rho manage` requires the system password");
+                std::process::exit(1);
             }
         }
-        Some("help" | "--help" | "-h") => {
-            print_usage();
-            Ok(())
-        }
-        Some("plugin" | "plugins") => {
-            rho_plugin::dispatch(&args[1..], &project_root());
-            Ok(())
-        }
-        Some("env" | "environment" | "environments" | "language" | "languages") => {
-            cmd_env_inner(&args[1..])
-        }
-        Some("sandbox") => {
-            cmd_sandbox(&args[1..]);
-            Ok(())
-        }
-        Some(other) => Err(format!(
-            "unknown manage command '{other}'; expected plugins or env (run `rho help`)"
-        )),
-    };
-    if let Err(e) = result {
-        eprintln!("Error: {e}");
+    }
+    if let Err(e) = rho_ui::run_manage() {
+        eprintln!("Error: terminal error: {e}");
         std::process::exit(1);
     }
 }
