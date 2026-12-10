@@ -10,6 +10,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::rho_plugin::pin_hint;
@@ -37,14 +38,28 @@ pub enum Update {
 }
 
 /// Sending half handed to the build pipeline.
+#[derive(Clone)]
 pub struct Progress {
     tx: Sender<Update>,
+    /// Label of the first step that failed, for structured error reports.
+    failed: Arc<Mutex<Option<String>>>,
 }
 
 impl Progress {
     pub fn new() -> (Progress, Receiver<Update>) {
         let (tx, rx) = channel();
-        (Progress { tx }, rx)
+        (
+            Progress {
+                tx,
+                failed: Arc::new(Mutex::new(None)),
+            },
+            rx,
+        )
+    }
+
+    /// The step that failed first, if any.
+    pub fn failed_stage(&self) -> Option<String> {
+        self.failed.lock().ok().and_then(|stage| stage.clone())
     }
 
     fn send(&self, update: Update) {
@@ -65,6 +80,13 @@ impl Progress {
         let label = label.into();
         self.send(Update::Start(label.clone()));
         let result = f();
+        if result.is_err() {
+            if let Ok(mut failed) = self.failed.lock() {
+                if failed.is_none() {
+                    *failed = Some(label.clone());
+                }
+            }
+        }
         self.send(Update::Done {
             label,
             error: result.as_ref().err().cloned(),
@@ -137,6 +159,17 @@ pub fn watch_build(
         Ok(outcome) => outcome,
         Err(e) => Some(Err(format!("terminal error: {}", e))),
     }
+}
+
+/// Consume the build updates without printing anything and return the result.
+/// Used for machine-readable (`--json`) runs.
+pub fn collect_build(rx: Receiver<Update>) -> Result<PathBuf, String> {
+    for update in rx {
+        if let Update::Finish(outcome) = update {
+            return outcome;
+        }
+    }
+    Err("build thread stopped unexpectedly".to_string())
 }
 
 fn print_updates(rx: Receiver<Update>) -> Result<PathBuf, String> {
@@ -270,7 +303,7 @@ impl BuildView {
         );
 
         let hint = if self.result.is_some() {
-            "press any key to exit"
+            "closing"
         } else {
             "q / Esc / Ctrl+C: cancel"
         };
@@ -329,6 +362,13 @@ fn build_loop(
         view.frame = view.frame.wrapping_add(1);
         terminal.draw(|frame| view.render(frame))?;
 
+        // A finished build closes the view by itself. On failure the error is
+        // printed as JSON after the terminal is restored, so no key press is
+        // needed and a scripted run cannot block here.
+        if view.result.is_some() {
+            return Ok(view.result.take());
+        }
+
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
@@ -363,7 +403,7 @@ const COMMANDS: [MenuCommand; 3] = [
     MenuCommand {
         name: "build",
         arg: None,
-        description: "Install dependencies and build the project with LLVM",
+        description: "Find a main.pressl anywhere on the disk, then build it",
     },
     MenuCommand {
         name: "manage",
@@ -378,7 +418,23 @@ const COMMANDS: [MenuCommand; 3] = [
 ];
 
 /// Directories skipped while searching for projects.
-const SEARCH_SKIP_DIRS: [&str; 2] = ["target", "node_modules"];
+const SEARCH_SKIP_DIRS: [&str; 9] = [
+    "target",
+    "node_modules",
+    "proc",
+    "sys",
+    "dev",
+    "run",
+    "boot",
+    "lost+found",
+    "snap",
+];
+
+const MAIN_PROJECTS: SearchLabels = SearchLabels {
+    noun: "project",
+    heading: " projects ",
+    marker: "main.pressl",
+};
 /// How deep below the home directory the project search descends.
 const SEARCH_MAX_DEPTH: usize = 12;
 
@@ -426,10 +482,17 @@ fn menu_loop(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec<String>>> 
         if let Some(search) = menu.search.as_mut() {
             match search.key(key.code) {
                 SearchStep::Continue => {}
-                SearchStep::Cancel => menu.search = None,
+                SearchStep::Cancel => {
+                    menu.search = None;
+                    menu.search_command = None;
+                }
                 SearchStep::Pick(path) => {
                     menu.project = path;
                     menu.search = None;
+                    if let Some(command) = menu.search_command.take() {
+                        let project = menu.project.display().to_string();
+                        return start(&menu, vec![command, project]);
+                    }
                 }
             }
             continue;
@@ -467,6 +530,7 @@ fn menu_loop(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec<String>>> 
             KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
             KeyCode::Char('/') => {
                 terminal.draw(|frame| draw_status(frame, "Searching for projects..."))?;
+                menu.search_command = None;
                 menu.search = Some(ProjectSearch::new(
                     find_with_marker(&menu.home, is_project_marker),
                     menu.home.clone(),
@@ -535,6 +599,25 @@ fn find_with_marker(root: &Path, marker: fn(&OsStr) -> bool) -> Vec<PathBuf> {
 fn is_project_marker(name: &OsStr) -> bool {
     name.to_str()
         .is_some_and(|n| n.ends_with(".pressl") || n == "rho.list")
+}
+
+fn is_main_marker(name: &OsStr) -> bool {
+    name.to_str() == Some("main.pressl")
+}
+
+/// Every project with a `main.pressl` entry point, searched from the
+/// filesystem root. A `pressSRC` directory maps to its project directory.
+fn find_build_projects() -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = find_with_marker(Path::new("/"), is_main_marker)
+        .into_iter()
+        .map(|dir| match dir.file_name().and_then(|name| name.to_str()) {
+            Some("pressSRC") => dir.parent().map(Path::to_path_buf).unwrap_or(dir),
+            _ => dir,
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 fn is_plugin_marker(name: &OsStr) -> bool {
