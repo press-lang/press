@@ -38,7 +38,7 @@ ratatui = "0.29"
 wasmparser = "0.264"
 # Agent bridge (plan §17): rho speaks ACP/MCP tool dispatch through the
 # press-rs-lib SDK. Path dependency, so no registry fetch is needed.
-press-plugin = { path = "../press-rs-lib" }
+press-plugin = { path = "vendor/press-rs-lib" }
 
 [dev-dependencies]
 # §21.5 fuzz gate only (never linked into shipped binaries): generates
