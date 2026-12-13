@@ -1,0 +1,12 @@
+# Rust build output
+/target/
+
+# Licence-tree generator scratch (see license/README.md)
+license/.gen-cache/
+license/__pycache__/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
