@@ -1,0 +1,86 @@
+use super::*;
+pub(super) fn project_root() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Scan every `.pressl` file anywhere under the project root for
+/// `steal{ lib @ lang ["custom"] }` forms and return a consolidated list.
+pub(super) fn scan_pressl_files(root: &Path) -> Result<Vec<RhoEntry>, String> {
+    let press_files = find_pressl_files(root)?;
+    let mut entries = Vec::new();
+    for path in &press_files {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+        let file_entries = collect_steals_from_text(&text)?;
+        entries.extend(file_entries);
+    }
+    Ok(entries)
+}
+
+pub(super) fn find_pressl_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    walk_dir(root, &mut out)?;
+    Ok(out)
+}
+
+pub(super) fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let read =
+        fs::read_dir(dir).map_err(|e| format!("cannot read dir {}: {}", dir.display(), e))?;
+    for entry in read {
+        let entry = entry.map_err(|e| format!("dir entry error: {}", e))?;
+        let path = entry.path();
+        if path.is_dir() {
+            walk_dir(&path, out)?;
+        } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name.ends_with(".pressl") {
+                out.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write `pressINDEX/<lang>/<lib>.json` member lists for every steal/use in
+/// the project. The file records the binding with an empty member list so
+/// the resolver treats that library's members as unknown rather than empty.
+/// Hand-curated lists are never overwritten. Called by `rho build`, so
+/// there is no separate `rho index` command.
+pub(super) fn write_press_index(root: &Path, entries: &[RhoEntry]) -> Result<(), String> {
+    let dir = root.join("pressINDEX");
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create pressINDEX/: {e}"))?;
+    let mut seen = std::collections::BTreeSet::new();
+    for e in entries {
+        if !seen.insert((e.language.clone(), e.library.clone())) {
+            continue;
+        }
+        let lang_dir = dir.join(&e.language);
+        fs::create_dir_all(&lang_dir)
+            .map_err(|e| format!("failed to create {}: {e}", lang_dir.display()))?;
+        let path = lang_dir.join(format!("{}.json", e.library));
+        // Never overwrite hand-curated member lists.
+        if path.exists() {
+            continue;
+        }
+        let doc = serde_json::json!({
+            "library": e.library,
+            "language": e.language,
+            "members": [],
+        });
+        let text = serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("failed to serialize index: {e}"))?;
+        fs::write(&path, text).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub(super) fn write_rho_list(root: &Path, entries: &[RhoEntry]) -> Result<RhoList, String> {
+    let mut list = RhoList::new();
+    for e in entries {
+        list.add(e.language.clone(), e.library.clone(), e.command.clone());
+    }
+    let path = root.join("rho.list");
+    let text = serde_json::to_string_pretty(&list)
+        .map_err(|e| format!("failed to serialize rho.list: {}", e))?;
+    fs::write(&path, text).map_err(|e| format!("failed to write rho.list: {}", e))?;
+    Ok(list)
+}

@@ -1,0 +1,71 @@
+name: Sanitizers
+
+# Plan §20.5 items 3-4: Miri on the press_rt unit tests that make no FFI
+# calls, AddressSanitizer and ThreadSanitizer on the press-rt test suite
+# (the thread test is the TSan signal for the ATOMIC protocol), all under
+# nightly `-Zsanitizer`. Local stable toolchains cannot run these, so they
+# live here on a weekly schedule + manual dispatch instead of blocking PRs.
+# The loom model check (§20.5 item 2) runs on stable in test.yml, since it
+# needs no nightly features.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 7 * * 1"
+
+jobs:
+  miri:
+    name: Miri (press-rt, no-FFI unit tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly Rust with Miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      # Exactly the §20.5.3 set: unit tests that make no FFI calls. The
+      # proptest cases (entropy-adjacent harness) and the real-thread test
+      # are excluded here - Miri is single-thread-friendly but slow with
+      # std::thread fan-out; both run under ASan/TSan below instead.
+      - name: Miri test
+        working-directory: src/press-rt
+        run: |
+          cargo miri test --lib -- \
+            --exact \
+            arc::tests::alloc_starts_at_one \
+            arc::tests::retain_release_balance \
+            arc::tests::immortal_is_noop \
+            arc::tests::atomic_matches_local \
+            arc::tests::null_is_safe \
+            arc::tests::deep_release_skips_numbers_and_frees_array \
+            arc::tests::payload_is_zeroed_and_writable \
+            arc::tests::random_retain_release_matches_model
+
+  asan:
+    name: AddressSanitizer (press-rt tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: ASan test
+        working-directory: src/press-rt
+        env:
+          RUSTFLAGS: "-Zsanitizer=address"
+        run: cargo test -Zbuild-std=std --target x86_64-unknown-linux-gnu --lib
+
+  tsan:
+    name: ThreadSanitizer (press-rt tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: TSan test
+        working-directory: src/press-rt
+        env:
+          RUSTFLAGS: "-Zsanitizer=thread"
+        run: cargo test -Zbuild-std=std --target x86_64-unknown-linux-gnu --lib

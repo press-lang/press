@@ -48,7 +48,16 @@ pub struct Scope {
 }
 
 /// Builtins are always press-scope names, never foreign.
-const BUILTINS: [&str; 4] = ["arr", "len", "get", "set"];
+/// Native press builtins, lowered by codegen itself (see `compile_expr`'s
+/// builtin dispatch). They must never resolve to a stolen library member:
+/// with a steal in scope and no index data, `resolve_call` would otherwise
+/// bind e.g. `spawn(...)` to the library, which cannot even compile (its
+/// first argument is a function name, not a value). Keep this list in sync
+/// with codegen's builtin dispatch.
+const BUILTINS: [&str; 14] = [
+    "arr", "len", "get", "set", "free", "band", "bor", "bxor", "bnot", "shl", "shr", "hash",
+    "spawn", "join",
+];
 
 /// Collect every `Steal`/`Use` node in `exprs` (including ones nested in
 /// `def`/`let`/`if`/`loop`/block bodies) and build the module [`Scope`].
@@ -77,7 +86,9 @@ pub fn build_scope(exprs: &[Expr], index_dir: Option<&std::path::Path>) -> Resul
                             .iter()
                             .filter_map(|x| x.as_str().map(|s| s.to_string()))
                             .collect();
-                        scope.members.insert((s.language.clone(), s.library.clone()), names);
+                        scope
+                            .members
+                            .insert((s.language.clone(), s.library.clone()), names);
                     }
                 }
             }
@@ -212,7 +223,10 @@ pub fn resolve_call(
                     language: best[0].0.language.clone(),
                 }));
             }
-            Err(ambiguity_error(name, &best.iter().map(|(s, _)| *s).collect::<Vec<_>>()))
+            Err(ambiguity_error(
+                name,
+                &best.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            ))
         }
     }
 }
@@ -349,18 +363,30 @@ pub fn rewrite_expr(
             name,
             value: Box::new(rewrite_expr(*value, scope, press_names)?),
         }),
-        Expr::Return(e) => Ok(Expr::Return(Box::new(rewrite_expr(*e, scope, press_names)?))),
+        Expr::Return(e) => Ok(Expr::Return(Box::new(rewrite_expr(
+            *e,
+            scope,
+            press_names,
+        )?))),
         Expr::BinaryOp { op, left, right } => Ok(Expr::BinaryOp {
             op,
             left: Box::new(rewrite_expr(*left, scope, press_names)?),
             right: Box::new(rewrite_expr(*right, scope, press_names)?),
         }),
-        Expr::ForeignCall { function, args, language } => {
+        Expr::ForeignCall {
+            function,
+            args,
+            language,
+        } => {
             let args = args
                 .into_iter()
                 .map(|a| rewrite_expr(a, scope, press_names))
                 .collect::<Result<_, _>>()?;
-            Ok(Expr::ForeignCall { function, args, language })
+            Ok(Expr::ForeignCall {
+                function,
+                args,
+                language,
+            })
         }
         other => Ok(other),
     }

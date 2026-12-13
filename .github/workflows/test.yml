@@ -36,13 +36,13 @@ jobs:
           echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
 
-      # The shim tests compile a small C++ object per backend and run the
-      # resulting binary. Python needs only `python3` (the shim hosts it as a
-      # persistent child); Ruby, Lua and the JVM need their development files.
-      # Missing toolchains make the corresponding test skip, not fail.
+      # The shim tests build each Rust shim crate and run the resulting
+      # binary (no C++ anywhere, §18). Python needs only `python3` (the
+      # shim hosts it as a persistent child); Ruby, Lua and the JVM need
+      # their runtime libraries. Missing toolchains skip, not fail.
       - name: Install shim toolchains
         run: |
-          sudo apt-get install -y g++ python3 ruby-dev liblua5.4-dev lua5.4 default-jdk
+          sudo apt-get install -y python3 ruby-dev liblua5.4-dev lua5.4 default-jdk
           # The lua-dev package ships the headers; the interpreter package ships
           # `lua5.4`. `rho build` checks for `lua`, so give it the usual name.
           sudo ln -sf /usr/bin/lua5.4 /usr/local/bin/lua
@@ -84,3 +84,23 @@ jobs:
 
       - name: Run tests
         run: cargo test --no-fail-fast
+
+      # §3.2 determinism gate (serial half): same source must lower to
+      # byte-identical IR across runs. Parallel codegen must match this output.
+      - name: Determinism gate
+        run: cargo test codegen_ir_is_deterministic -- --nocapture
+
+      # §21.3 no-C gate: press's own source must not regress toward a C
+      # toolchain (new C files, cc/cmake/bindgen, gcc/llc/objcopy call
+      # sites, unreviewed *-sys, unsafe Send/Sync in codegen).
+      - name: No-C gate
+        run: sh .github/scripts/check-no-c.sh .
+
+      # §20.5.2: loom model-checks the ARC ATOMIC protocol in press-rt.
+      # Stable-safe (the loom types are swapped in by `#[cfg(loom)]`
+      # in src/arc.rs); filtered to the loom test because std-thread tests
+      # are not intercepted by the loom scheduler.
+      - name: press-rt loom model check
+        env:
+          RUSTFLAGS: "--cfg loom"
+        run: cargo test --manifest-path src/press-rt/Cargo.toml --lib loom_

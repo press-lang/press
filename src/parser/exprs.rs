@@ -1,0 +1,379 @@
+use super::*;
+pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let r = if i[pos..].starts_with("let ") {
+        &i[pos + 4..]
+    } else {
+        &i[pos + 3..]
+    };
+    let bs = r.find('(').ok_or("Expected (")?;
+    // Find the matching ')' by tracking paren depth
+    let after_open = &r[bs + 1..];
+    let mut depth = 1usize;
+    let mut close = 0usize;
+    for (idx, c) in after_open.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = idx;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err("Unbalanced ( in let".to_string());
+    }
+    let inner = &after_open[..close];
+    let segments: Vec<&str> = inner.split(';').collect();
+    if segments.len() < 2 {
+        return Err("Expected bindings and body in let".to_string());
+    }
+    let body_str = segments.last().unwrap().trim();
+    let (body_expr, _) = parse_expr(body_str, 0)?;
+    let mut bindings = Vec::new();
+    for seg in segments[..segments.len() - 1].iter() {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        for binding_str in seg.split(',') {
+            let binding_str = binding_str.trim();
+            if binding_str.is_empty() {
+                continue;
+            }
+            if let Some(eq_pos) = binding_str.find('=') {
+                let name = binding_str[..eq_pos].trim().to_string();
+                let default_str = binding_str[eq_pos + 1..].trim();
+                let (default_expr, _) = parse_expr(default_str, 0)?;
+                bindings.push(LetBinding {
+                    name,
+                    default: Some(default_expr),
+                });
+            } else {
+                let name = binding_str.to_string();
+                bindings.push(LetBinding {
+                    name,
+                    default: None,
+                });
+            }
+        }
+    }
+    Ok((
+        Expr::Let {
+            bindings,
+            body: Box::new(body_expr),
+        },
+        pos + (if i[pos..].starts_with("let ") { 4 } else { 3 }) + bs + 1 + close + 1,
+    ))
+}
+
+pub fn parse_expr(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    if i[pos..].starts_with("let")
+        && (i.len() == pos + 3
+            || i.as_bytes().get(pos + 3) == Some(&b' ')
+            || i.as_bytes().get(pos + 3) == Some(&b'('))
+    {
+        return parse_let(i, pos);
+    }
+    if i[pos..].starts_with("if")
+        && (i.len() == pos + 2
+            || i.as_bytes().get(pos + 2) == Some(&b' ')
+            || i.as_bytes().get(pos + 2) == Some(&b'('))
+    {
+        return parse_if(i, pos);
+    }
+    if i[pos..].starts_with("loop")
+        && (i.len() == pos + 4
+            || i.as_bytes().get(pos + 4) == Some(&b' ')
+            || i.as_bytes().get(pos + 4) == Some(&b'('))
+    {
+        return parse_loop(i, pos);
+    }
+    if i[pos..].starts_with("steal(") {
+        return parse_steal(i, pos);
+    }
+    if i[pos..].starts_with("use(") {
+        return parse_use(i, pos);
+    }
+    if i[pos..].starts_with("import(") {
+        return parse_import(i, pos);
+    }
+    if i[pos..].starts_with("return(") {
+        return parse_return(i, pos);
+    }
+    if i[pos..].starts_with("@")
+        && (i.len() == pos + 1 || i[pos + 1..].chars().next().is_some_and(char::is_whitespace))
+    {
+        return Err("unexpected @ language without a preceding call".to_string());
+    }
+    if matches!(i[pos..].chars().next(), Some('t'))
+        && (i[pos..].starts_with("try(") || i[pos..].starts_with("try "))
+    {
+        return parse_try(i, pos);
+    }
+    if i[pos..].starts_with("update")
+        && (i.len() == pos + 6 || i.as_bytes().get(pos + 6) == Some(&b' '))
+    {
+        return parse_update(i, pos);
+    }
+    let (left, end) = parse_primary(i, pos)?;
+    return parse_binop_rhs(i, end, left, 0);
+}
+
+/// Parse a single operand: a literal/variable, a parenthesized expression, or
+/// a function call. Binary operators are handled by `parse_binop_rhs`.
+pub(super) fn parse_primary(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let ws = skip_ws(i, pos);
+    if ws < i.len() && i[ws..].starts_with('-') && allows_unary_minus(&i[ws..]) {
+        let op_pos = ws;
+        let rhs_start = skip_ws(i, op_pos + 1);
+        let (operand, operand_end) = parse_primary(i, rhs_start)?;
+        return Ok((Expr::Neg(Box::new(operand)), operand_end));
+    }
+    if i[pos..].starts_with("(") {
+        let mut depth = 1usize;
+        let mut p = pos + 1;
+        while p < i.len() && depth > 0 {
+            match i.as_bytes()[p] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            p += 1;
+        }
+        if depth != 0 {
+            return Err("Unbalanced (".to_string());
+        }
+        // A parenthesised group is a block: `(a, b, c)` runs each element in
+        // order and yields the last, so press code can sequence steps inside
+        // if/else, loop, let and def bodies.
+        let (inner, _) = parse_block(i, pos)?;
+        return Ok((inner, p + 1));
+    }
+    let (first, end) = parse_value(i, pos)?;
+    let after = &i[end..].trim_start();
+    if after.is_empty() {
+        return Ok((first, end));
+    }
+    if after.starts_with("(") {
+        let (call_expr, call_end) = parse_call_after_target(first, end, i)?;
+        let rest = &i[call_end..].trim_start();
+        if rest.is_empty() {
+            return Ok((call_expr, call_end));
+        }
+        return parse_at_lang_suffix(call_expr, call_end, i);
+    }
+    Ok((first, end))
+}
+
+/// After a call target and its argument list, enforce the standard
+/// `func(args)@lang` shape for external calls. If there is no `@lang`,
+/// the form is a plain Press function call. If there is an `@lang`,
+/// it becomes a foreign call and the language tag is mandatory.
+pub(super) fn parse_at_lang_suffix(
+    call_expr: Expr,
+    call_end: usize,
+    i: &str,
+) -> Result<(Expr, usize), String> {
+    // Allow whitespace between the closing paren and the `@`.
+    let rest = &i[call_end..];
+    let rest = rest.trim_start();
+    if !rest.starts_with('@') {
+        return Ok((call_expr, call_end));
+    }
+    let _at_in_rest = rest.chars().next().unwrap();
+    let lang_start = call_end + (i[call_end..].len() - rest.len()) + 1;
+    let lang_start = skip_ws(i, lang_start);
+    // The language token ends at whitespace, a quote, or the end of the call
+    // we are nested in (`f(tuple(1, 2)@python, 3)`).
+    let lang_end = i[lang_start..]
+        .find(|c: char| c.is_whitespace() || c == '"' || c == ',' || c == ')')
+        .map(|offset| lang_start + offset)
+        .unwrap_or(i.len());
+    let language = i[lang_start..lang_end].trim().to_string();
+    if language.is_empty() {
+        return Err("expected language name after @ in a foreign call".to_string());
+    }
+    let total_end = lang_end;
+    let expr = match call_expr {
+        Expr::FunctionCall(name, args) => Expr::ForeignCall {
+            function: name,
+            args,
+            language,
+        },
+        _ => return Err("only function calls can be followed by @lang".to_string()),
+    };
+    Ok((expr, total_end))
+}
+
+/// Parse `function_name(args...)` after the call target `function_name`.
+pub(super) fn parse_call_after_target(first: Expr, name_end: usize, i: &str) -> Result<(Expr, usize), String> {
+    let after = &i[name_end..].trim_start();
+    if !after.starts_with("(") {
+        return Ok((first, name_end));
+    }
+    let mut depth = 1usize;
+    let mut p = 1;
+    while p < after.len() && depth > 0 {
+        match after.as_bytes()[p] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        p += 1;
+    }
+    if depth != 0 {
+        return Err("Unbalanced (".to_string());
+    }
+    let mut args = Vec::new();
+    let mut cur = 1;
+    let inner = &after[..p];
+    let inv_len = inner.len();
+    while cur < inv_len {
+        let rest = &inner[cur..].trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let base = cur + (inner[cur..].len() - rest.len());
+        let (arg, arg_end) = parse_expr(rest, 0)?;
+        args.push(arg);
+        cur = base + arg_end;
+        let tail = &inner[cur..].trim_start();
+        if tail.is_empty() {
+            break;
+        }
+        if !tail.starts_with(",") {
+            return Err("Expected , between call arguments".to_string());
+        }
+        cur += 1;
+    }
+    let total_end = name_end + p + 1;
+    let expr = match &first {
+        Expr::Variable(name) => Expr::FunctionCall(name.clone(), args),
+        _ => {
+            return Err("call target must be a name".to_string());
+        }
+    };
+    Ok((expr, total_end))
+}
+
+/// Parse zero or more binary operators, climbing by precedence so that
+/// multiplicative binds tighter than additive, which binds tighter than
+/// comparison. Operators of equal precedence associate left.
+pub(super) fn parse_binop_rhs(
+    i: &str,
+    mut end: usize,
+    mut left: Expr,
+    min_prec: u8,
+) -> Result<(Expr, usize), String> {
+    loop {
+        let rest = i[end..].trim_start();
+        let (op, op_len) = match parse_operator(rest) {
+            Some(o) => o,
+            None => break,
+        };
+        let prec = op.precedence();
+        if prec < min_prec {
+            break;
+        }
+        let op_pos = end + (i[end..].len() - rest.len());
+        let rhs_start = skip_ws(i, op_pos + op_len);
+        let (mut right, mut right_end) = parse_primary(i, rhs_start)?;
+        loop {
+            let rest2 = i[right_end..].trim_start();
+            let (op2, op2_len) = match parse_operator(rest2) {
+                Some(o) => o,
+                None => break,
+            };
+            let prec2 = op2.precedence();
+            if prec2 < prec + 1 {
+                break;
+            }
+            let op2_pos = right_end + (i[right_end..].len() - rest2.len());
+            let rhs_after_op = skip_ws(i, op2_pos + op2_len);
+            let (r2, r2end) = parse_primary(i, rhs_after_op)?;
+            // A tighter operator keeps its own left operand: `1 > 2 - 1` must
+            // read as `1 > (2 - 1)`, not `1 > 1`.
+            right = Expr::BinaryOp {
+                op: op2,
+                left: Box::new(right),
+                right: Box::new(r2),
+            };
+            right_end = r2end;
+        }
+        left = Expr::BinaryOp {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        };
+        end = right_end;
+    }
+    Ok((left, end))
+}
+
+/// Parse an optional binary operator at the start of `rest`.
+pub(super) fn skip_ws(i: &str, mut p: usize) -> usize {
+    while p < i.len() && i[p..].starts_with(char::is_whitespace) {
+        p += 1;
+    }
+    p
+}
+
+pub(super) fn allows_unary_minus(rest: &str) -> bool {
+    // Treat `-` as unary negation when the next token is a value, a
+    // parenthesized expression, a block, or another unary construct (if/loop/let/def/steal).
+    // We allow whitespace between the `-` and the operand.
+    let rest = rest.trim_start();
+    if rest.is_empty() || !rest.starts_with('-') {
+        return false;
+    }
+    // After the `-`, skip whitespace to find the operand's first character.
+    let operand_start = rest[1..].trim_start();
+    if operand_start.is_empty() {
+        return false;
+    }
+    let first = operand_start.chars().next().unwrap();
+    matches!(
+        first,
+        '(' | '-' | '"' | 't' | 'f' | 'n' | 'i' | 'l' | 's' | 'd' | 'e' | 'c' | 'b' | 'a' | 'r'
+    ) || first.is_ascii_digit()
+        || first.is_alphabetic()
+}
+
+pub(super) fn parse_operator(rest: &str) -> Option<(BinOp, usize)> {
+    if rest.starts_with("==") {
+        return Some((BinOp::Eq, 2));
+    }
+    if rest.starts_with("!=") {
+        return Some((BinOp::Ne, 2));
+    }
+    if rest.starts_with("<=") {
+        return Some((BinOp::Le, 2));
+    }
+    if rest.starts_with(">=") {
+        return Some((BinOp::Ge, 2));
+    }
+    match rest.chars().next() {
+        Some('+') => Some((BinOp::Add, 1)),
+        Some('-') => Some((BinOp::Sub, 1)),
+        Some('*') => Some((BinOp::Mul, 1)),
+        Some('/') => Some((BinOp::Div, 1)),
+        Some('<') => Some((BinOp::Lt, 1)),
+        Some('>') => Some((BinOp::Gt, 1)),
+        _ => None,
+    }
+}
+

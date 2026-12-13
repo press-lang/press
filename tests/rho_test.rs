@@ -30,11 +30,7 @@ fn steal_split_across_lines_is_collected() {
 fn steal_after_let_is_collected() {
     assert_eq!(
         entries("let(x = 1; steal( bar @ py \"pip install bar\" ))\n"),
-        vec![(
-            "py".into(),
-            "bar".into(),
-            Some("pip install bar".into())
-        )]
+        vec![("py".into(), "bar".into(), Some("pip install bar".into()))]
     );
 }
 
@@ -62,10 +58,6 @@ fn example_press_src_produces_expected_entry() {
     .unwrap();
     assert_eq!(
         entries(&source),
-        vec![(
-            "python".into(),
-            "pygame".into(),
-            Some("true".into())
-        )]
+        vec![("python".into(), "pygame".into(), Some("true".into()))]
     );
 }

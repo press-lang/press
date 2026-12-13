@@ -64,6 +64,27 @@ pub struct LanguageDef {
     /// Extra linker flags needed by the shim runtime (`-lnode`, ...).
     #[serde(default)]
     pub shim_ldflags: Option<String>,
+    /// Shim implementation language (plan §18.4): `rust` (a cargo
+    /// `staticlib` crate whose directory is named by `shim_src`, e.g.
+    /// `src/backends/lua`) or `wasm-aot` (a guest `.wasm` file named by
+    /// `shim_src`, lowered at build time by `press::wasm_lower`, §4).
+    /// Registry data only; `rho build` branches on it exactly here, never
+    /// per language in Rust code (P6).
+    #[serde(default)]
+    pub shim_lang: Option<String>,
+    /// Shim thread-safety class (plan §3.4, decision D2).
+    /// `none` (default) = foreign calls reject `spawn` targets at compile
+    /// time; `serialized` = calls take the shim lock; `free` = instances
+    /// are thread-local (wasm candidate). Registry data only; enforcement
+    /// stays the compile-time rejection in `codegen.rs` until D2 lands.
+    #[serde(default)]
+    pub threadsafe: Option<String>,
+    /// Capabilities granted to this language's guests (plan §21.1): strings
+    /// such as `"fs:read:<dir>"` or `"net"`. Absent/empty = no ambient
+    /// authority: file and network access stay off, and an unlisted
+    /// capability request fails with `stage: "capability"`.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 impl LanguageDef {
@@ -79,6 +100,24 @@ impl LanguageDef {
         languages
             .iter()
             .find(|l| l.key == key || l.aliases.iter().any(|a| a == key))
+    }
+
+    /// Thread class for this language's shim (`none` when unset).
+    /// See the `threadsafe` field docs; valid values are enforced at parse.
+    pub fn thread_class(&self) -> &str {
+        self.threadsafe.as_deref().unwrap_or("none")
+    }
+
+    /// Whether this language's guests hold `capability` (plan §21.1).
+    /// Matching is exact, or a prefix entry ending in `:*` covers the whole
+    /// family (`"fs:*"` grants `"fs:read:/tmp"`). An empty list grants
+    /// nothing: guests have no ambient authority.
+    pub fn grants(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| {
+            c == capability
+                || c.strip_suffix(":*")
+                    .is_some_and(|p| capability.starts_with(p))
+        })
     }
 
     /// Command to install one library into a sandbox directory for this
@@ -108,20 +147,31 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
     let mut shim_src: Option<String> = None;
     let mut shim_cxxflags: Option<String> = None;
     let mut shim_ldflags: Option<String> = None;
+    let mut threadsafe: Option<String> = None;
+    let mut shim_lang: Option<String> = None;
+    let mut capabilities: Vec<String> = Vec::new();
     for (lineno, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let eq = line.find('=').ok_or_else(|| {
-            format!("ecosystems TOML line {}: expected `key = value`", lineno + 1)
+            format!(
+                "ecosystems TOML line {}: expected `key = value`",
+                lineno + 1
+            )
         })?;
         let k = line[..eq].trim();
         let v = line[eq + 1..].trim();
         match k {
-            "aliases" => aliases = parse_string_array(v).map_err(|e| {
-                format!("ecosystems TOML line {}: {}", lineno + 1, e)
-            })?,
+            "aliases" => {
+                aliases = parse_string_array(v)
+                    .map_err(|e| format!("ecosystems TOML line {}: {}", lineno + 1, e))?
+            }
+            "capabilities" => {
+                capabilities = parse_string_array(v)
+                    .map_err(|e| format!("ecosystems TOML line {}: {}", lineno + 1, e))?
+            }
             "key" => key = Some(parse_string(v, lineno)?),
             "name" => name = Some(parse_string(v, lineno)?),
             "manager" => manager = Some(parse_string(v, lineno)?),
@@ -136,6 +186,32 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
             "shim_src" => shim_src = Some(parse_string(v, lineno)?),
             "shim_cxxflags" => shim_cxxflags = Some(parse_string(v, lineno)?),
             "shim_ldflags" => shim_ldflags = Some(parse_string(v, lineno)?),
+            "shim_lang" => {
+                let value = parse_string(v, lineno)?;
+                match value.as_str() {
+                    "rust" | "wasm-aot" => shim_lang = Some(value),
+                    _ => {
+                        return Err(format!(
+                        "ecosystems TOML line {}: shim_lang must be \"rust\" or \"wasm-aot\", got `{}`",
+                        lineno + 1,
+                        value
+                    ))
+                    }
+                }
+            }
+            "threadsafe" => {
+                let value = parse_string(v, lineno)?;
+                match value.as_str() {
+                    "serialized" | "free" | "none" => threadsafe = Some(value),
+                    _ => {
+                        return Err(format!(
+                            "ecosystems TOML line {}: threadsafe must be one of \"serialized\", \"free\", \"none\", got `{}`",
+                            lineno + 1,
+                            value
+                        ))
+                    }
+                }
+            }
             // `index` (member-listing template) and any future Part 9/10
             // fields are accepted and ignored here; `rho build`'s index step consumes
             // them once a language defines one.
@@ -156,6 +232,9 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
         shim_src,
         shim_cxxflags,
         shim_ldflags,
+        shim_lang,
+        threadsafe,
+        capabilities,
     })
 }
 
@@ -226,6 +305,7 @@ pub fn environment_languages() -> Vec<LanguageDef> {
         "csharp.toml",
         "custom.toml",
         "wasm.toml",
+        "wasm-aot.toml",
         "worker.toml"
     )
 }
@@ -252,8 +332,7 @@ pub fn load_registry_from_dir(dir: &Path) -> Result<Vec<LanguageDef>, String> {
     for path in files {
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-        let def = parse_registry_toml(&text)
-            .map_err(|e| format!("{}: {}", path.display(), e))?;
+        let def = parse_registry_toml(&text).map_err(|e| format!("{}: {}", path.display(), e))?;
         if let Some(slot) = base.iter_mut().find(|l| l.key == def.key) {
             *slot = def;
         } else {
@@ -304,6 +383,9 @@ pub fn resolve_language_in(languages: &[LanguageDef], key: &str) -> Result<Langu
         shim_src: None,
         shim_cxxflags: None,
         shim_ldflags: None,
+        shim_lang: None,
+        threadsafe: None,
+        capabilities: Vec::new(),
     })
 }
 

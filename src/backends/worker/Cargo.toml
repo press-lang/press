@@ -1,0 +1,27 @@
+# Standalone crate: excluded from the press workspace so `cargo build` here
+# never takes press's workspace lock (plan §19.2 L2 caveat).
+[workspace]
+
+[package]
+name = "press-shim-worker"
+version = "0.1.0"
+edition = "2021"
+description = "Persistent-worker backend for press, in Rust (plan §18.4). Forks one long-lived worker child speaking a tagged binary protocol over shared-memory mailboxes; only press_shim_worker() is exported."
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+name = "press_shim_worker"
+
+[features]
+default = []
+
+# No guest C library is consumed here (plan §18.1): the worker is a forked
+# copy of this same staticlib, so no C++ runtime, no -lstdc++, no headers.
+# libc symbols (mmap/fork/waitpid/kill/prctl/syscall) are declared by hand
+# below and resolve at the final `rho build` link, exactly as for the C++
+# shim's libc calls.
+
+[profile.release]
+panic = "abort"

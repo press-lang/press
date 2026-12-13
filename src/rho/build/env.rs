@@ -1,0 +1,318 @@
+use super::*;
+/// Merge aliases into canonical environment names. For example, `python`,
+/// `py` and `py3` all share the single global `python` environment.
+pub(crate) fn canonical_environments(list: &RhoList) -> BTreeMap<String, Vec<RhoEntry>> {
+    let mut environments: BTreeMap<String, Vec<RhoEntry>> = BTreeMap::new();
+    for (language, entries) in &list.languages {
+        let canonical = press::ecosystem::resolve_language(language)
+            .map(|definition| definition.key)
+            .unwrap_or_else(|_| language.clone());
+        environments
+            .entry(canonical)
+            .or_default()
+            .extend(entries.clone());
+    }
+    environments
+}
+
+/// Prepare a canonical language environment in the global store. A library is
+/// installed only when its successful installation is not already recorded in
+/// that environment.
+pub(crate) fn install_language_sandbox(
+    progress: &rho_ui::Progress,
+    store: &EnvironmentStore,
+    environment: &str,
+    entries: &[RhoEntry],
+) -> Result<(), String> {
+    let def = match press::ecosystem::resolve_language(environment) {
+        Ok(d) => d,
+        Err(e) => {
+            progress.log(format!(
+                "Warning: skipping unknown language '{}': {}",
+                environment, e
+            ));
+            return Ok(());
+        }
+    };
+    let lang_sandbox = store.language_dir(environment);
+    fs::create_dir_all(&lang_sandbox)
+        .map_err(|e| format!("failed to create sandbox for {}: {}", environment, e))?;
+    // Hold the lock across the check, install and record steps so two builds
+    // never install the same package into one environment at once.
+    let _install_lock = store.lock_installs(environment)?;
+
+    // Toolchains were already detected and installed by `ensure_toolchains`
+    // before the build UI started, so only the libraries are handled here.
+    for e in entries {
+        install_entry(progress, store, environment, &lang_sandbox, &def, e)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn install_entry(
+    progress: &rho_ui::Progress,
+    store: &EnvironmentStore,
+    environment: &str,
+    sandbox: &Path,
+    def: &LanguageDef,
+    entry: &RhoEntry,
+) -> Result<(), String> {
+    let lib = &entry.library;
+    let lang = &entry.language;
+    let automatic_install = def.install_command(lib, sandbox);
+
+    // The recorded command is the installation signature. If the registry's
+    // install template changes, the old package is not reused blindly.
+    let install_signature = entry
+        .command
+        .as_deref()
+        .or_else(|| automatic_install.as_deref());
+    if store.is_installed(environment, lib, install_signature) {
+        progress.log(format!(
+            "using installed {}@{} from global environment",
+            lib, lang
+        ));
+        return Ok(());
+    }
+
+    // Custom command takes precedence over the language's auto install template.
+    if let Some(cmd) = &entry.command {
+        let command = cmd
+            .replace("{lib}", lib)
+            .replace("{sandbox}", &sandbox.display().to_string());
+        let status = progress
+            .run(
+                Command::new("sh")
+                    .arg("-c")
+                    .arg(&command)
+                    .current_dir(sandbox),
+            )
+            .map_err(|io_err| {
+                format!(
+                    "failed to run custom command for {}@{}: {}",
+                    lib, lang, io_err
+                )
+            })?;
+        if !status.success() {
+            return Err(format!(
+                "custom command failed for {}@{}: {}",
+                lib, lang, cmd
+            ));
+        }
+        store.mark_installed(environment, lib, Some(cmd))?;
+        progress.log(format!(
+            "installed {}@{} into global environment",
+            lib, lang
+        ));
+        return Ok(());
+    }
+
+    if let Some(install_cmd) = automatic_install {
+        let status = progress
+            .run(
+                Command::new("sh")
+                    .arg("-c")
+                    .arg(&install_cmd)
+                    .current_dir(sandbox),
+            )
+            .map_err(|io_err| format!("failed to run install for {}@{}: {}", lib, lang, io_err))?;
+        if !status.success() {
+            return Err(format!(
+                "install command failed for {}@{}: {}",
+                lib, lang, install_cmd
+            ));
+        }
+        store.mark_installed(environment, lib, Some(&install_cmd))?;
+        progress.log(format!(
+            "installed {}@{} into global environment",
+            lib, lang
+        ));
+        return Ok(());
+    }
+
+    // No auto install path available. Record-only for manual ecosystems.
+    progress.log(format!(
+        "recorded {}@{} (no auto install path; install manually into {})",
+        lib,
+        lang,
+        sandbox.display()
+    ));
+    Ok(())
+}
+
+/// Plugin tags this project uses, validated against the store and the project
+/// lockfile. Returns the bindings that codegen and the plugin host config are
+/// built from. `rho build` installs nothing: an installed plugin the sources use
+/// without a pin is an error, and a pin that no longer matches the store is an
+/// error, so a build cannot be moved onto a different binary by accident.
+pub(crate) fn resolve_plugins(
+    progress: &rho_ui::Progress,
+    root: &Path,
+) -> Result<Vec<press::plugins::PluginBinding>, String> {
+    let store = EnvironmentStore::from_env();
+    let lock = press::plugins::PluginLock::load(root)?;
+    let tags = project_foreign_tags(root)?;
+    if tags.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (installed, _broken) = press::plugins::list(&store);
+    let installed_tags: std::collections::BTreeMap<String, String> = installed
+        .iter()
+        .map(|plugin| {
+            (
+                plugin.tag().to_ascii_lowercase(),
+                plugin.version().to_string(),
+            )
+        })
+        .collect();
+    for tag in &tags {
+        let lowered = tag.to_ascii_lowercase();
+        if installed_tags.contains_key(&lowered) && lock.pinned(&lowered).is_none() {
+            return Err(format!(
+                "plugin `{tag}` (version {}) is installed but not pinned in {}; run `rho manage plugins \
+                 pin {} {}`",
+                installed_tags[&lowered],
+                press::plugins::LOCK_FILE,
+                tag,
+                installed_tags[&lowered]
+            ));
+        }
+    }
+    let bindings = press::plugins::bindings_for(&store, &lock, &tags)?;
+    for binding in &bindings {
+        progress.log(format!(
+            "using plugin {} {} ({} functions)",
+            binding.tag,
+            binding.version,
+            binding.functions.len()
+        ));
+    }
+    Ok(bindings)
+}
+
+/// Every `@tag` used by an explicit foreign call in this project. Parser-based,
+/// so comments and string literals cannot create a dependency.
+pub(crate) fn project_foreign_tags(root: &Path) -> Result<Vec<String>, String> {
+    let mut texts = Vec::new();
+    for path in find_pressl_files(root)? {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+        texts.push(text);
+    }
+    let mut tags: Vec<String> = Vec::new();
+    for target in collect_foreign_targets_from_files(texts)? {
+        let lowered = target.tag.to_ascii_lowercase();
+        if !tags.contains(&lowered) {
+            tags.push(lowered);
+        }
+    }
+    Ok(tags)
+}
+
+/// Shims needed by the languages present in `rho.list`, deduplicated by
+/// exported getter symbol. Aliases (`js`, `node`) map to the same shim.
+pub(crate) fn collect_shims(
+    progress: &rho_ui::Progress,
+    list: &RhoList,
+) -> Result<Vec<(String, LanguageDef)>, String> {
+    let mut seen = HashSet::new();
+    let mut shims = Vec::new();
+    for lang in list.languages.keys() {
+        let def = press::ecosystem::resolve_language(lang)?;
+        let Some(file) = def.shim.as_deref() else {
+            continue;
+        };
+        let Some(getter) = press::abi::shim_symbol_for(file) else {
+            continue;
+        };
+        if def.shim_src.is_none() {
+            progress.log(format!(
+                "Warning: language '{}' declares shim {} but no shim_src; its foreign calls will report an error",
+                def.key, getter
+            ));
+            continue;
+        }
+        if seen.insert(getter.clone()) {
+            shims.push((getter, def));
+        }
+    }
+    Ok(shims)
+}
+
+/// Registry paths are relative to the press checkout, not to the project
+/// being built. Walk up from the executable and the cwd to find them.
+pub(crate) fn locate_shim_source(root: &Path, relative: &str) -> Option<PathBuf> {
+    let rel = Path::new(relative);
+    let mut bases = vec![root.to_path_buf()];
+    if let Ok(cwd) = std::env::current_dir() {
+        bases.extend(cwd.ancestors().take(5).map(Path::to_path_buf));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        bases.extend(exe.ancestors().take(5).map(Path::to_path_buf));
+    }
+    bases
+        .into_iter()
+        .map(|base| base.join(rel))
+        .find(|path| path.is_file())
+}
+
+/// Same search as [`locate_shim_source`], for a shim *directory* (a Rust
+/// `staticlib` crate, §18.4): the directory must contain a `Cargo.toml`.
+pub(crate) fn locate_shim_dir(root: &Path, relative: &str) -> Option<PathBuf> {
+    let rel = Path::new(relative);
+    let mut bases = vec![root.to_path_buf()];
+    if let Ok(cwd) = std::env::current_dir() {
+        bases.extend(cwd.ancestors().take(5).map(Path::to_path_buf));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        bases.extend(exe.ancestors().take(6).map(Path::to_path_buf));
+    }
+    bases
+        .into_iter()
+        .map(|base| base.join(rel))
+        .find(|path| path.join("Cargo.toml").is_file())
+}
+
+/// A JDK that can embed a JVM: JNI headers plus the `libjvm` server library.
+pub(crate) fn valid_java_home(path: &Path) -> bool {
+    path.join("include/jni.h").is_file() && path.join("lib/server/libjvm.so").is_file()
+}
+
+/// Find a usable JDK when `JAVA_HOME` is not exported. Distro JDKs live under
+/// `/usr/lib/jvm`; IDE-bundled runtimes (used in CI here) live under `/opt`.
+pub(crate) fn detect_java_home() -> Option<PathBuf> {
+    if let Ok(out) = Command::new("sh")
+        .arg("-c")
+        .arg("command -v javac")
+        .output()
+    {
+        let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if path.is_file() {
+            if let Ok(canonical) = fs::canonicalize(path) {
+                if let Some(home) = canonical.parent().and_then(Path::parent) {
+                    if valid_java_home(home) {
+                        return Some(home.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for dir in [Path::new("/usr/lib/jvm"), Path::new("/opt")] {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    candidates.push(path.clone());
+                    candidates.push(path.join("jbr"));
+                }
+            }
+        }
+    }
+    // Prefer the newest-looking path when several runtimes are installed.
+    candidates.sort();
+    candidates.reverse();
+    candidates.into_iter().find(|p| valid_java_home(p))
+}
+

@@ -1,0 +1,15 @@
+key = "wasm-aot"
+name = "WebAssembly (AOT)"
+aliases = ["wasmaot"]
+backend = "wasm-aot"
+shim = "libpress_shim_wasm_aot.so"
+# Production WASM->LLVM lane (plan §4): the guest module in shim_src is
+# validated and lowered to a native object at `rho build` time by
+# press::wasm_lower, behind the same press_shim ABI as the wasmtime shim
+# (which stays the default `wasm` backend and correctness oracle).
+shim_lang = "wasm-aot"
+shim_src = "src/backends/wasm-aot/bootstrap.wasm"
+# Thread class for §3.4 (D2): one guest instance per process (like the
+# wasmtime shim), so spawn targets stay rejected until per-instance
+# guests exist.
+threadsafe = "free"

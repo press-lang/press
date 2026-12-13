@@ -120,11 +120,8 @@ pub fn source_uses_press_ui(text: &str) -> Result<bool, String> {
 
 fn contains_press_ui(expr: &Expr) -> bool {
     match expr {
-        Expr::ForeignCall {
-            language, args, ..
-        } => {
-            language.eq_ignore_ascii_case("pressUI")
-                || args.iter().any(contains_press_ui)
+        Expr::ForeignCall { language, args, .. } => {
+            language.eq_ignore_ascii_case("pressUI") || args.iter().any(contains_press_ui)
         }
         Expr::FunctionDef(_, _, body) | Expr::Return(body) | Expr::Neg(body) => {
             contains_press_ui(body)

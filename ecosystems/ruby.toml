@@ -11,6 +11,17 @@ pkg_pacman = "ruby"
 backend = "engine"
 import_t = "require '{lib}'"
 shim = "libpress_shim_ruby.so"
-shim_src = "shims/ruby/press_shim_ruby.cpp"
-shim_cxxflags = "-std=c++17 -O2 -fPIC -fvisibility=hidden ${RUBY_CFLAGS}"
-shim_ldflags = "${RUBY_LDFLAGS} -lstdc++"
+# Rust staticlib shim (§18.4): the Ruby C API is declared by hand (no
+# bindgen, no cc), libruby is still linked through shim_ldflags. No C++
+# runtime is needed, so -lstdc++ is gone.
+shim_lang = "rust"
+shim_src = "src/backends/ruby"
+shim_ldflags = "${RUBY_LDFLAGS}"
+# Thread class for §3.4 (D2): NONE. The shim embeds MRI in-process and
+# `rb_protect` is only safe on the thread that initialised the interpreter
+# (in practice the main thread); `spawn` threads must not call it — a lock
+# cannot fix a thread-affinity constraint. Codegen therefore keeps the
+# compile-time rejection for spawn targets reaching @ruby. Revisit only if
+# the backend moves to a child process (like python/worker), which *can*
+# be serialized safely.
+threadsafe = "none"

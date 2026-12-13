@@ -1,5 +1,4 @@
 extern crate anyhow;
-extern crate cc;
 #[macro_use]
 extern crate lazy_static;
 extern crate regex_lite;
@@ -704,14 +703,9 @@ fn main() {
         Some(llvm_config_path) => llvm_config_path,
     };
 
-    // Build the extra wrapper functions.
-    if !cfg!(feature = "disable-alltargets-init") {
-        std::env::set_var("CFLAGS", get_llvm_cflags(&llvm_config_path));
-        cc::Build::new()
-            .file("wrappers/target.c")
-            .compile("targetwrappers");
-    }
-
+    // Target initialization is pure Rust now (src/target_init.rs, plan
+    // §18 spike C): no C wrapper, no `cc`. The `disable-alltargets-init`
+    // feature still suppresses the symbols, as it did the C file.
     if cfg!(feature = "no-llvm-linking") {
         return;
     }

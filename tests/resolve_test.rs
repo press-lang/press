@@ -92,7 +92,11 @@ fn two_steals_ambiguity_errors() {
     let scope = scope_of(&["steal( a @ python )", "steal( b @ python )"]);
     let err = resolve_call("thing", &scope, &BTreeSet::new()).unwrap_err();
     assert!(err.contains("ambiguous"), "unexpected: {}", err);
-    assert!(err.contains("a@python") && err.contains("b@python"), "{}", err);
+    assert!(
+        err.contains("a@python") && err.contains("b@python"),
+        "{}",
+        err
+    );
 }
 
 #[test]
@@ -112,8 +116,14 @@ fn use_member_resolves_when_steal_does_not_claim() {
             alias: None,
         }],
         members: [
-            (("python".to_string(), "pygame".to_string()), vec!["init".to_string()]),
-            (("python".to_string(), "requests".to_string()), vec!["fetch".to_string()]),
+            (
+                ("python".to_string(), "pygame".to_string()),
+                vec!["init".to_string()],
+            ),
+            (
+                ("python".to_string(), "requests".to_string()),
+                vec!["fetch".to_string()],
+            ),
         ]
         .into_iter()
         .collect(),
@@ -142,7 +152,11 @@ fn unknown_name_suggests_candidates() {
     // so craft ambiguity instead via two steals for the error path.
     let scope2 = scope_of(&["steal( a @ python )", "steal( b @ python )"]);
     let err = resolve_call("zzz_unknown", &scope2, &BTreeSet::new()).unwrap_err();
-    assert!(err.contains("ambiguous") || err.contains("did you mean"), "{}", err);
+    assert!(
+        err.contains("ambiguous") || err.contains("did you mean"),
+        "{}",
+        err
+    );
     let _ = scope;
 }
 
@@ -153,7 +167,11 @@ fn rewrite_turns_bare_call_into_foreign_call() {
     let expr = parse("set_mode(screen_w(), screen_h())");
     let rewritten = rewrite_expr(expr, &scope, &press).expect("rewrite failed");
     match rewritten {
-        Expr::ForeignCall { function, language, args } => {
+        Expr::ForeignCall {
+            function,
+            language,
+            args,
+        } => {
             assert_eq!(function, "set_mode");
             assert_eq!(language, "python");
             assert_eq!(args.len(), 2);
@@ -210,7 +228,8 @@ fn registry_toml_alias_resolves_without_rust_changes() {
     assert_eq!(def.key, "quux");
     assert_eq!(def.name, "Quux");
     assert_eq!(
-        def.install_command("somelib", std::path::Path::new("/sb")).unwrap(),
+        def.install_command("somelib", std::path::Path::new("/sb"))
+            .unwrap(),
         "quux add somelib"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -218,10 +237,10 @@ fn registry_toml_alias_resolves_without_rust_changes() {
 
 #[test]
 fn builtin_registry_matches_toml_sources() {
-    // The compiled default registry is exactly the 19 embedded TOML files:
+    // The compiled default registry is exactly the 20 embedded TOML files:
     // no per-language Rust constructors remain.
     let registry = press::ecosystem::environment_languages();
-    assert_eq!(registry.len(), 19);
+    assert_eq!(registry.len(), 20);
     let py = press::ecosystem::resolve_language_in(&registry, "py").unwrap();
     assert_eq!(py.key, "python");
     assert!(py.aliases.contains(&"py3".to_string()));
@@ -260,7 +279,10 @@ fn language_names_cannot_escape_the_global_sandbox() {
 
 #[test]
 fn duplicate_alias_is_rejected() {
-    let exprs = vec![parse("steal( a @ python as x )"), parse("steal( b @ js as x )")];
+    let exprs = vec![
+        parse("steal( a @ python as x )"),
+        parse("steal( b @ js as x )"),
+    ];
     let err = build_scope(&exprs, None).unwrap_err();
     assert!(err.contains("duplicate alias"), "{}", err);
 }

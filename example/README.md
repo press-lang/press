@@ -30,7 +30,7 @@ particular - the score bars at the top just keep counting.
 
 1. scans `pressSRC/*.pressl` for `steal( lib @ language )` and records them in `rho.list`
 2. installs each library into the global `~/.rho/<language>/` sandbox (`pip install --target ~/.rho/python pygame`), reusing it when it is already present
-3. compiles the press sources to LLVM IR, runs `llc`, and links the required shims (including `shims/python`) into `press`
+3. compiles the press sources to LLVM IR, emits objects in-process, builds the required backends (including `src/backends/python`), and links `press` with `ld.lld`
 
 Foreign `...@python` calls run through the Python shim: one persistent `python3` child process per `press` invocation,
 spoken to over a tagged binary protocol on a pair of pipes. A failing import or call is reported as an error value

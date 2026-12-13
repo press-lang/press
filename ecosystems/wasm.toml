@@ -3,6 +3,9 @@ name = "WebAssembly"
 aliases = ["wat", "wasm32"]
 backend = "wasm"
 shim = "libpress_shim_wasm.so"
-shim_src = "shims/wasm/press_shim_wasm.cpp"
-shim_cxxflags = "-std=c++17 -O2 -fPIC -fvisibility=hidden ${WASMTIME_CFLAGS}"
-shim_ldflags = "${WASMTIME_LDFLAGS} -lstdc++"
+# Rust staticlib shim (§18.4): the wasmtime engine is embedded as a crate
+# (src/backends/wasm), so no libwasmtime C library or C++ runtime to link.
+shim_lang = "rust"
+shim_src = "src/backends/wasm"
+# Thread class for §3.4 (D2): engine shareable, instances per thread (candidate free backend).
+threadsafe = "free"

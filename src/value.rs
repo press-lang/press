@@ -28,6 +28,16 @@ pub const PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 /// they cannot be mistaken for a tagged value.
 pub const CANONICAL_NAN: u64 = NAN_MASK;
 
+/// ARC object header (plan §20.1): 16 bytes immediately before the payload
+/// pointer carried in a press_val. Field offsets within the header:
+/// `strong: u32 @0`, `weak: u32 @4`, `kind: u16 @8`, `flags: u16 @10`,
+/// `aux: u32 @12` (allocation size in 16-byte units).
+pub const ARC_HEADER_SIZE: usize = 16;
+/// `flags` bit 0: block lives in `.rodata`; retain/release never write it.
+pub const ARC_FLAG_IMMORTAL: u16 = 0x0001;
+/// `flags` bit 1: debug builds only — a freed block (§20.5).
+pub const ARC_FLAG_POISONED: u16 = 0x0002;
+
 #[inline]
 pub fn is_number(v: u64) -> bool {
     v & NAN_MASK != NAN_MASK

@@ -1,13 +1,18 @@
 # press performance baseline
 
-Baseline recorded **before** the value-representation migration (Part 0 of
-`press-performance-migration-amp-multi-language-plan.md`). Every later phase
-should cite a delta against this table.
+Baseline recorded **before** the value-representation migration (the earlier
+performance migration plan, no longer in the tree). Every later phase should
+cite a delta against this table. The current plan is
+`press-optimisation-and-improvement-plan.md`.
 
 ## Environment
 
 - Date: 2026-11-30T06:23:29+00:00
 - LLVM: Ubuntu LLVM version 21.1.8 (`/usr/lib/llvm-21/bin`, `llc -O2 -relocation-model=static`)
+  - Since plan §18.2 stage 4 the same flags run in-process (new pass manager
+    `default<O2>`, `TargetMachine` with `RelocMode::Static`), so `llc` is no
+    longer on the `rho` path. Objects and program output match the `llc`
+    builds on all six fixtures; the timings below are within noise.
 - GCC: gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 (`gcc -O2 -no-pie`)
 - Host: x86-64 Linux
 - Runs per fixture: 25; reported value is the **median wall time** of the whole
@@ -223,7 +228,7 @@ reported figure is the per-foreign-crossing cost only.
 | Node/JS loop (`inc` in-process, 10⁶ iterations) | ~864 µs incl. ~70 ms VM startup | ~0.79 µs delta |
 
 - **Fallback crossing ≤1 µs: met (~0.41 µs measured).** The persistent-worker
-  shim (`shims/worker`) already speaks a tagged binary protocol over a
+  shim (`src/backends/worker`) already speaks a tagged binary protocol over a
   `mmap(MAP_SHARED|MAP_ANONYMOUS)` region created *before* `fork` — one
   request slot, one response slot, sequence counters, and a futex
   wake/wait per direction (a depth-1 SPSC ring per direction). The pipe-based
@@ -246,3 +251,111 @@ reported figure is the per-foreign-crossing cost only.
 
 - **Done:** build graph — `llc -filetype=obj` emits object files directly
   (`rho.rs:build_with_llvm`), skipping the intermediate assembly step.
+
+## Phase 0 rerun — shim cache and parallel shim builds
+
+Date: 2026-12-12T07:12:22+00:00 (x86-64 Linux, LLVM 21.1.8, GCC 15.2.0, 25 runs,
+`bench/run.sh 25`). Change under test: content-keyed shim object cache and
+parallel shim compilation in `src/rho.rs`. Generated code is unchanged, so the
+numeric and startup rows should be compared against the "After Parts 4–8" table.
+
+| fixture | press (µs) | C ref (µs) | press / C |
+|---|---:|---:|---:|
+| inc | 1,098 | 924 | 1.18x |
+| nbody | 900 | 840 | 1.07x |
+| seq | 1,081 | 891 | 1.21x |
+| seq_arr | 1,984 | 1,741 | 1.13x |
+| fannkuch-style count | 1,115 | 1,047 | 1.06x |
+| startup | 923 | 991 | 0.93x |
+
+Binary size (compiled `inc`): 17,256 bytes (16,376 in the pre-migration
+table; not separately attributed). RSS (compiled `inc`): 1,912 KB.
+
+The earlier 23.4x-to-25.0x rows above are the pre-migration baseline and are not
+comparable to these; compare against the "After Parts 4–8" table. Shim cache
+effect is a build-time property and is measured separately (cold shim build
+1.70 s, warm reuse 0.71 s end-to-end on the node shim).
+
+### Reproduction today (2026-12-12T17:49:52+00:00)
+
+`LLVM_SYS_211_PREFIX=/usr/lib/llvm-21 bash bench/run.sh 25` rerun on the same
+tree to confirm the denominator is stable:
+
+| fixture | press (µs) | C ref (µs) | press / C |
+|---|---:|---:|---:|
+| inc | 1010 | 921 | 1.09x |
+| nbody | 849 | 773 | 1.09x |
+| seq | 972 | 821 | 1.18x |
+| seq_arr | 1986 | 1721 | 1.15x |
+| fannkuch-style count | 954 | 852 | 1.11x |
+| startup | 951 | 915 | 1.03x |
+
+Binary size (compiled `inc`): 17256 bytes. RSS (compiled `inc`): 1828 KB.
+
+All six fixtures are within noise (±0.1x) of both the "After Parts 4–8" table
+and the Phase 0 rerun table above. The baseline is stable and reproducible —
+every later phase cites a delta against these rows.
+
+## Revision 11 rerun (2026-12-12T20:23:45+00:00)
+
+`bash bench/run.sh 25` after the §18.2 stage-5 link fix (`src/bench_bin.rs`
+now passes no `-pthread`/`-lpthread` to `ld.lld` — glibc folds libpthread
+into libc and `linker::link` uses explicit CRT paths) and the new
+`alloc_loop` fixture (§5.3/§20.6):
+
+| fixture | press (µs) | C ref (µs) | press / C |
+|---|---:|---:|---:|
+| inc | 890 | 862 | 1.03x |
+| nbody | 801 | 829 | 0.96x |
+| seq | 967 | 840 | 1.15x |
+| seq_arr | 1,545 | 1,673 | 0.92x |
+| alloc_loop (10^5 × 64-elem array) | 30,555 | 3,795 | 8.05x |
+| fannkuch | 933 | 866 | 1.07x |
+| startup | 817 | 809 | 1.00x |
+
+Binary size (compiled `inc`): 10,352 bytes. RSS (compiled `inc`): 1,912 KB.
+The six numeric/startup fixtures are within noise of the tables above
+(`alloc_loop` is new). `alloc_loop` measures the flag-off leaking allocator:
+its 8.05x is the pre-ARC cost the `--arc` flag (§20) exists to remove —
+under `--arc` the peak-RSS gate (`tests/arc_test.rs`,
+`arc_loop_rss_is_bounded`) holds while wall time is comparable; at 10^5
+iterations both modes peak at ~53 MB / ~60 MB RSS respectively (the ARC
+binary is larger because it statically links `press_rt`).
+
+## Revision 15 rerun + wasm-aot crossing (2026-12-13)
+
+`bash bench/run.sh 25` after the §4 `wasm_lower` production lane and the
+§18 legacy retirement (`gcc`/`g++`/`llc` fallbacks deleted; link is
+`ld.lld`-only, emit in-process):
+
+| fixture | press (µs) | C ref (µs) | press / C |
+|---|---:|---:|---:|
+| inc | 949 | 836 | 1.13x |
+| nbody | 863 | 822 | 1.04x |
+| seq | 961 | 827 | 1.16x |
+| seq_arr | 1,542 | 1,697 | 0.90x |
+| alloc_loop (10^5 × 64-elem array) | 31,825 | 3,746 | 8.49x |
+| fannkuch | 949 | 870 | 1.09x |
+| startup | 826 | 829 | 0.99x |
+
+Binary size (compiled `inc`): 10,560 bytes. RSS (compiled `inc`): 1,880 KB.
+All fixtures within noise of the revision-11 table.
+
+Wasm-aot crossing row (plan §4 acceptance: adopt only if ≤ wasmtime).
+Same 10⁶-tail-recursive-`inc` program shape as `tests/shim_test.rs`,
+built three ways with `rho build`, median of 15 whole-process runs on
+this host (x86-64, LLVM 21.1.8); per-crossing = (foreign − pure) / 10⁶:
+
+| program | wall (median) | per crossing |
+|---|---:|---:|
+| press pure loop (`acc + 1`) | 1,629 µs | — (baseline) |
+| `@wasm` (wasmtime Rust shim, `src/backends/wasm`) | 289,964 µs | ~0.29 µs |
+| `@wasm-aot` (`press::wasm_lower`, native guest) | 6,617 µs | ~0.005 µs (~5 ns) |
+
+The wasmtime figure also improves on the 0.69 µs recorded for the old
+C-API shim above (different host/run population — the rows here are
+same-host comparisons). The aot guest + press_fn wrapper live in one
+object, so the optimizer inlines the guest into the wrapper; what
+remains per crossing is the press-side cached foreign call plus wrapper
+argument conversion. Differential correctness vs Node/wasmtime semantics
+is gated by `tests/wasm_lower_test.rs` (not by this timing).

@@ -84,7 +84,7 @@ compile_c() {
 printf '%-14s %12s %12s %10s\n' fixture press_us c_us ratio
 printf '%-14s %12s %12s %10s\n' -------- -------- ------- -----
 
-for name in inc nbody seq seq_arr fannkuch startup; do
+for name in inc nbody seq seq_arr alloc_loop fannkuch startup; do
   compile_fixture "$name"
 
   press_us=$(median_us "$BIN_CACHE/$name")

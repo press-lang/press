@@ -1,0 +1,35 @@
+# Standalone crate: excluded from the press workspace so `cargo build` here
+# never takes press's workspace lock (plan §19.2 L2 caveat).
+[workspace]
+
+[package]
+name = "press-shim-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Wasm backend for press, in Rust (plan §18.4). One embedded wasmtime engine per process; only press_shim_wasm() is exported."
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+name = "press_shim_wasm"
+
+[features]
+default = []
+
+[dependencies]
+# wasmtime is consumed as a Rust crate here (unlike the C shims, which speak
+# guest C APIs): the C++ shim linked libwasmtime; this one embeds the Rust
+# crate directly. Features trimmed to what the shim uses — no component
+# model, gc, threads, async, caching or profiling.
+wasmtime = { version = "51", default-features = false, features = [
+    "runtime",
+    "cranelift",
+    "std",
+    "wat",
+    "anyhow",
+    "parallel-compilation",
+] }
+
+[profile.release]
+panic = "abort"

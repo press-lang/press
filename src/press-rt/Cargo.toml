@@ -1,0 +1,37 @@
+# Standalone crate: excluded from the press workspace so `cargo build` here
+# never takes press's workspace lock (plan §19.2 L2 caveat).
+[workspace]
+
+[package]
+name = "press-rt"
+version = "0.1.0"
+edition = "2021"
+description = "Press plugin host runtime in Rust (plan §18.4): one persistent child process per plugin tag, framed protocol v1."
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+name = "press_rt"
+
+[features]
+# Debug poisoning of freed ARC blocks (plan §20.5), off by default.
+press-arc-debug = []
+# Leak report at exit (plan §20.4/§20.5): every live ARC block is listed
+# with its size and kind. `rho build --debug` turns this on with poisoning.
+press-arc-leak = []
+
+[profile.release]
+panic = "abort"
+
+# §20.5 verification only: never linked into the shipped staticlib, and
+# `rho build`'s plain `cargo build` does not compile them. Licence review:
+# ../../docs/dependency-licence-review.md (plan §16.2). The loom types are
+# swapped in by `#[cfg(loom)]` in src/arc.rs, so loom runs are
+# `RUSTFLAGS="--cfg loom" cargo test --lib loom_` (test builds only).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
+[dev-dependencies]
+proptest = "1"
+loom = "0.7"

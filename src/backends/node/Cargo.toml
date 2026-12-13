@@ -1,0 +1,26 @@
+# Standalone crate: excluded from the press workspace so `cargo build` here
+# never takes press's workspace lock (plan §19.2 L2 caveat).
+[workspace]
+
+[package]
+name = "press-shim-node"
+version = "0.1.0"
+edition = "2021"
+description = "Node/JavaScript backend for press, in Rust (plan §18.4). One persistent `node` child per process; only press_shim_node() is exported."
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+name = "press_shim_node"
+
+[features]
+default = []
+
+# The guest runtime is consumed as a child process (same precedent as
+# src/backends/python): the V8 C++ API the old shim used cannot be declared by
+# hand, and libnode's development headers are not needed when a `node`
+# binary does the interpreting. No crates.io dependencies.
+
+[profile.release]
+panic = "abort"

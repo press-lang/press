@@ -104,6 +104,27 @@ fn every_ecosystem_file_is_embedded() {
             "{}: install drift",
             key
         );
+        assert_eq!(
+            from_build.backend, from_file.backend,
+            "{}: backend drift",
+            key
+        );
+        assert_eq!(
+            from_build.shim_lang, from_file.shim_lang,
+            "{}: shim_lang drift (§18.4)",
+            key
+        );
+        assert_eq!(
+            from_build.threadsafe, from_file.threadsafe,
+            "{}: threadsafe drift (§3.4)",
+            key
+        );
+        assert_eq!(
+            from_build.thread_class(),
+            from_file.thread_class(),
+            "{}: thread_class drift",
+            key
+        );
     }
 }
 

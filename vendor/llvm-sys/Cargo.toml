@@ -77,9 +77,6 @@ optional = true
 [build-dependencies.anyhow]
 version = "1.0"
 
-[build-dependencies.cc]
-version = "1.0"
-
 [build-dependencies.lazy_static]
 version = "1.0"
 

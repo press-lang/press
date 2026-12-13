@@ -51,6 +51,25 @@ EOF
 
 Set `PRESS_RHO_HOME` to use a different global store (useful for isolated installations and tests). The store used at build time is baked into the compiled shims, so a produced binary still finds its libraries when it is run without `PRESS_RHO_HOME` exported; setting it at run time overrides the baked path.
 
+### The press ecosystem
+
+press is four sibling repositories that move together — a change in one
+that breaks the ABI, the registry, the pin file, or a Pong marker is not
+done:
+
+| Repo | Role |
+|---|---|
+| `press` (this repo) | Compiler + `rho` + `presslang` REPL (LLVM 21, `ratatui`, `rayon`) |
+| [`pressUI`](https://github.com/press-lang/pressUI) | The `pressUI` plugin executable (crystal-glass UI), built on the SDK below |
+| [`press-rs-lib`](https://github.com/press-lang/press-rs-lib) | `press-plugin` Rust SDK, plugin protocol v1 (`PROTOCOL.md`) |
+| [`press-test`](https://github.com/press-lang/press-test) | End-to-end suite: one Pong per registry language + `pressui-demo` |
+
+Dependency licence texts for every repo live in its `license/` tree
+(regenerate with `license/tools/generate_licenses.py`; CI: `--check`) —
+this repo's is [`license/INDEX.md`](license/INDEX.md). The ecosystem
+roadmap and open decisions (D1–D12) are in
+`press-optimisation-and-improvement-plan.md`.
+
 Running `rho` with no arguments in a terminal opens a chooser with just three options — `build`, `manage`, and `help`. Press `/` in the chooser to search your home directory for projects (directories containing `.pressl` files or a `rho.list`), filter the list as you type, and press Enter to run the chosen command inside that project. Choosing `build` searches the whole file system for projects with a `main.pressl`; filter the list and press Enter to build the selected project. Choosing `manage` opens a second chooser for plugins and language environments; the plugin manager searches for plugin directories (ones containing `plugin.json`), Enter shows the install plan and `y` installs it. Outside a terminal, `rho` prints its usage and exits.
 
 In a terminal, `rho build` shows a progress view: each stage has a spinner, then a ✔ or ✘ with its duration, and the output of the running install or compile command streams into a log pane. Non-terminal runs (such as CI) print the same stages as plain text.
@@ -87,8 +106,11 @@ In the environment manager, move with `↑`/`↓`, press `d` to clear the select
 ## pressUI
 
 pressUI is a declarative desktop UI plugin. It uses `egui` for input and
-layout and `egui-wgpu` for the crystal surface shader. It is built from the
-[`pressui/`](pressui/) crate in this repo and installed with
+layout and `egui-wgpu` for the crystal surface shader. Canonical source is the
+[`pressUI/`](https://github.com/press-lang/pressUI) plugin executable
+(D4 plugin-only decision, confirmed rev 15; the deprecated built-in
+`press/pressui/` crate was deleted in rev 16 — no duplicate remains).
+Install with
 `rho manage plugins` (the install happens in the interactive manager; the CLI
 `rho manage plugins install <dir>` only prints the install plan), then pinned
 with `rho manage plugins pin pressui 0.1.0`; see
@@ -311,20 +333,20 @@ a built-in install template rely on custom commands in `steal()`.
 ### Foreign backends
 
 The foreign ABI is one NaN-boxed `press_val` contract
-(`runtime/press_shim.h`, mirrored by `src/abi.rs`). `rho build` compiles the
+(`src/press_shim.h`, mirrored by `src/abi.rs`). `rho build` compiles the
 shims a project needs, localizes their symbols, and links them; generated IR
 declares weak getters, so a binary without a shim returns an error value rather
 than failing to link.
 
 | Shim | Runtime model |
 |------|---------------|
-| `shims/python` | One persistent `python3` child; no CPython headers required |
-| `shims/node` | One embedded Node/V8 environment |
-| `shims/jvm` | One shared `JNI_CreateJavaVM` for Java/Kotlin |
-| `shims/ruby` | Embedded `libruby`, `rb_protect` around every call |
-| `shims/lua` | Embedded Lua, `lua_pcall` around every call |
-| `shims/wasm` | Wasmtime engine and guest module |
-| `shims/worker` | Forked persistent worker over shared-memory mailboxes |
+| `src/backends/python` | One persistent `python3` child; no CPython headers required |
+| `src/backends/node` | One embedded Node/V8 environment |
+| `src/backends/jvm` | One shared `JNI_CreateJavaVM` for Java/Kotlin |
+| `src/backends/ruby` | Embedded `libruby`, `rb_protect` around every call |
+| `src/backends/lua` | Embedded Lua, `lua_pcall` around every call |
+| `src/backends/wasm` | Wasmtime engine and guest module |
+| `src/backends/worker` | Forked persistent worker over shared-memory mailboxes |
 
 Each shim maps guest exceptions onto `PRESS_STATUS_THROW`; a guest traceback
 never reaches the host as a crash.
@@ -348,10 +370,10 @@ never reaches the host as a crash.
 - `src/expr.rs` — expression/value types
 - `src/lib.rs` — library root
 - `ecosystems/` — one TOML file per language
-- `runtime/press_shim.h` — the stable foreign ABI header
-- `shims/` — one implementation per foreign backend
+- `src/press_shim.h` — the stable foreign ABI header
+- `src/backends/` — one Rust implementation per foreign backend (plus the `wasm-aot` guest)
+- `src/press-rt/` — plugin host + ARC runtime crate
 - `bench/` — fixtures, C references and `run.sh`; results live in `BENCH.md`
-- `pressui/` — the pressUI plugin crate (egui + egui-wgpu); see [`example/pressui/`](example/pressui/)
 - `example/` — the Pong example (`example/README.md`) and the pressUI example (`example/pressui/README.md`)
 
 ## Building
@@ -373,7 +395,13 @@ Building press itself needs LLVM 21 development files. With the distro layout:
 LLVM_SYS_211_PREFIX=/usr/lib/llvm-21 cargo build --release
 ```
 
-`rho build` needs `llc` and a C/C++ toolchain (`gcc`/`g++` or `clang`), plus the
+`rho build` needs no C toolchain at all (plan §18, completed in revision
+15): press optimises (`default<O2>`) and emits objects in-process, shims
+are Rust `staticlib` crates or WASM modules lowered in-process
+(`press::wasm_lower`, plan §4), the plugin host is the Rust `press_rt`
+crate, and the final link is `ld.lld` directly (found on `PATH`, under
+`LLVM_SYS_211_PREFIX`, or in `/usr/lib/llvm-*/bin`). It does **not** need
+`llc`, `gcc` or `g++`. It also needs the
 host toolchains for the languages used in the project (pip, npm, cargo, go,
 ...). A shim that needs development files is built only when its language is
 present; missing files make that shim a build error, not a runtime surprise.
@@ -430,7 +458,7 @@ The `test.yml` workflow runs on every push and pull request to `main` or
 - Runs `cargo clippy --all-targets`
 - Runs `cargo test --no-fail-fast`
 
-It runs on `ubuntu-latest`, which also installs `g++`, `python3`, `ruby-dev`,
+It runs on `ubuntu-latest`, which also installs `python3`, `ruby-dev`,
 `liblua5.4-dev` and `default-jdk` so the backend tests execute instead of
 skipping. macOS and Windows are not supported. A shim whose development files
 are absent still skips its tests rather than failing.
@@ -452,15 +480,19 @@ Test files:
 - `tests/import_all_languages_test.rs` — imports every language in `ecosystems/`: checks the compiled registry matches the on-disk TOML files exactly, then parses, resolves, `rho`-scans and LLVM-compiles `steal( lib @ <language> )` for each primary key, alias and `use()` spelling. Adding a language file without embedding it in `environment_languages()` fails this test.
 - `tests/plugin_test.rs` — plugin install plans, pinning (`press-plugins.json`), and the `rho manage plugins` / `rho manage env` CLI surface.
 - `tests/environment_cli_test.rs` — `rho manage env list|clear|path` against a temporary `PRESS_RHO_HOME`.
+- `tests/wasm_lower_test.rs` — the WASM→LLVM lane (§4): differential vs Node on hand-written fixtures, WASI capability gate, multi-result ABI stub, and the §21.5 `wasm-smith` fuzz gate; skips when `wat2wasm`/`node`/`rustc` are absent.
+- `tests/arc_test.rs` — `--arc` retain/release behaviour, immortal literals, ATOMIC selection under `spawn`, bounded RSS.
 
 ## Status
 
 Press compiles ahead of time through LLVM. Values are NaN-boxed, numeric locals
 stay unboxed, arrays are native, and foreign calls go through one stable ABI
-with compile-time resolution. Seven backends are implemented (Python, Node/JS,
-JVM, Ruby, Lua, Wasm, persistent worker). Current performance deltas and the
-migration plan are recorded in [`BENCH.md`](BENCH.md) and
-[`press-performance-migration-amp-multi-language-plan.md`](press-performance-migration-amp-multi-language-plan.md).
+with compile-time resolution. Seven shim backends are implemented (Python, Node/JS,
+JVM, Ruby, Lua, Wasm, persistent worker), plus the `wasm-aot` lane that
+lowers guest WASM to native code at build time behind the same ABI. Current performance deltas are in
+[`BENCH.md`](BENCH.md); the ecosystem-wide optimisation/improvement plan
+(`press-optimisation-and-improvement-plan.md` at the ecosystem root) records
+the roadmap, its decisions, and its measured baselines.
 
 ## Known limitations
 
@@ -471,16 +503,25 @@ half-implemented:
 - **64-bit targets only.** A `press_val` is a NaN-boxed `u64`: an `f64` inline,
   otherwise a tag plus a 48-bit payload. This assumes 64-bit pointers that fit
   in 48 bits (x86-64 and aarch64 Linux); 32-bit targets are not supported.
-- **No cycle collector.** `press_retain` and `press_release` are no-ops; numbers,
-  booleans and null are immediates and string literals are immortal globals.
-  Native arrays are `calloc`'d blocks that live until `free(a)` or process exit,
-  so a program that allocates arrays in a loop without freeing them grows RSS.
-- **Shims are process-global and not thread-safe.** Each backend owns one
-  runtime per process (one Node environment, one JVM, one Lua state, one Python
-  child). `spawn()` therefore rejects a target that reaches a foreign call at
-  compile time, and `join()` is the only synchronization point; the interpreter
-  runs `spawn` inline.
+- **No cycle collector.** Reference counts are real only under `rho build
+  --arc` (16-byte headers, immortal literals, `--debug` leak report); without
+  the flag the legacy leaking allocator applies and a program that allocates
+  arrays in a loop without freeing them grows RSS. Cycles leak either way
+  (the leak report says so in `--debug` builds).
+- **Shims are process-global.** Each backend owns one runtime per process
+  (one Node environment, one JVM, one Lua state, one Python child). Shim
+  thread classes are registry data (`threadsafe` in `ecosystems/*.toml`):
+  `spawn()` targets reaching a `serialized` shim run under its per-call lock,
+  while `none`/`free` classes (e.g. embedded Ruby, wasmtime/wasm-aot) are
+  rejected at compile time naming the class; `join()` is the synchronization
+  point and the interpreter runs `spawn` inline.
 
 ## License
 
-MIT
+MIT (see [`LICENSE`](LICENSE)). Dependency licences are collected in
+[`license/`](license/) — regenerate from `Cargo.lock` with
+`python3 license/tools/generate_licenses.py` (CI: `--check`); the nested
+backend crates under `src/backends/*/` and `src/press-rt/` carry their
+own lockfiles and are reviewed in `docs/dependency-licence-review.md`,
+and `system/optional-shims.md` covers runtimes linked only when a
+project steals that language.

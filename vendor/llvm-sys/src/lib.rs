@@ -120,6 +120,8 @@ pub mod orc2;
 pub mod remarks;
 pub mod support;
 pub mod target;
+#[cfg(not(feature = "disable-alltargets-init"))]
+pub mod target_init;
 pub mod target_machine;
 
 pub mod transforms {

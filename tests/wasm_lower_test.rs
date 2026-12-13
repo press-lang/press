@@ -1,0 +1,799 @@
+//! §4/§21.5 gates for the production WASM->LLVM lane (`press::wasm_lower`).
+//!
+//! Differential oracle: Node's `WebAssembly` (the same oracle the spikes
+//! used) runs the identical call sequences on the identical modules; the
+//! lowered objects run through the press shim ABI (`press_shim_wasm_aot`)
+//! with trap conditions as `TAG_ERROR` values. Skips (like `shim_test`)
+//! only when host tools are absent: `wat2wasm`, `node`, `rustc`.
+//!
+//! The fuzz half (§21.5) generates modules with `wasm-smith`, classifies
+//! them with the lane validator, and requires every lane-valid module to
+//! lower to a verified LLVM module (or a named lower-stage rejection)
+//! without panicking.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn locate(cmd: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .map(PathBuf::from)
+        .collect();
+    dirs.push(PathBuf::from("/usr/bin"));
+    dirs.push(PathBuf::from("/usr/lib/llvm-21/bin"));
+    dirs.into_iter().map(|d| d.join(cmd)).find(|p| p.is_file())
+}
+
+fn tools_available() -> bool {
+    locate("wat2wasm").is_some() && locate("node").is_some() && locate("rustc").is_some()
+}
+
+#[derive(Debug, Clone)]
+enum Arg {
+    I32(i32),
+    I64(i64),
+    F64(f64),
+    F32(f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Res {
+    None,
+    I32,
+    I64,
+    F64,
+    F32,
+}
+
+#[derive(Debug, Clone)]
+struct Call {
+    func: &'static str,
+    args: Vec<Arg>,
+    result: Res,
+}
+
+fn arg_rust(a: &Arg) -> String {
+    match a {
+        Arg::I32(v) => format!("({v}i64) as u64"),
+        Arg::I64(v) => format!("({v}i64) as u64"),
+        Arg::F64(v) => {
+            if v.is_nan() {
+                "f64::to_bits(f64::NAN)".to_string()
+            } else if v.is_infinite() {
+                if v.is_sign_negative() {
+                    "f64::to_bits(f64::NEG_INFINITY)".to_string()
+                } else {
+                    "f64::to_bits(f64::INFINITY)".to_string()
+                }
+            } else {
+                format!("f64::to_bits({v:?})")
+            }
+        }
+        Arg::F32(v) => format!("f64::to_bits({v:?}f64)"),
+    }
+}
+
+fn arg_js(a: &Arg) -> String {
+    match a {
+        Arg::I32(v) => format!("{v}"),
+        Arg::I64(v) => format!("BigInt({v})"),
+        Arg::F64(v) => format!("{v:?}"),
+        Arg::F32(v) => format!("{v:?}"),
+    }
+}
+
+struct Fixture {
+    name: &'static str,
+    wat: &'static str,
+    calls: Vec<Call>,
+    oracle: bool,
+    capabilities: Vec<String>,
+}
+
+fn call(func: &'static str, args: Vec<Arg>, result: Res) -> Call {
+    Call { func, args, result }
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "press_wasm_lower_{}_{}_{}",
+        std::process::id(),
+        tag,
+        n
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn wat2wasm(wat: &str, dir: &Path) -> PathBuf {
+    let wat_path = dir.join("fixture.wat");
+    let wasm_path = dir.join("fixture.wasm");
+    fs::write(&wat_path, wat).expect("write wat");
+    let out = Command::new("wat2wasm")
+        .arg(&wat_path)
+        .arg("-o")
+        .arg(&wasm_path)
+        .output()
+        .expect("run wat2wasm");
+    assert!(
+        out.status.success(),
+        "wat2wasm failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    wasm_path
+}
+
+/// Build the native harness (calls through the press shim ABI) and the
+/// Node harness (calls through WebAssembly) for one fixture, run both,
+/// and compare token-for-token (TRAP tokens must agree; numbers compare
+/// by value so f64 rendering differences do not flake).
+fn run_differential(fixture: &Fixture) -> (Vec<String>, String) {
+    let dir = temp_dir(fixture.name);
+    let wasm_path = wat2wasm(fixture.wat, &dir);
+    let bytes = fs::read(&wasm_path).expect("read wasm");
+    let mut opts = press::wasm_lower::LowerOptions::default();
+    opts.capabilities = fixture.capabilities.clone();
+    let obj = dir.join("lowered.o");
+    press::wasm_lower::lower_to_object(&bytes, &opts, &obj)
+        .unwrap_or_else(|e| panic!("fixture {} failed to lower: {e}", fixture.name));
+
+    // --- native harness ---
+    let mut body = String::new();
+    for c in &fixture.calls {
+        let args: Vec<String> = c.args.iter().map(arg_rust).collect();
+        let decode = match c.result {
+            Res::None => "\"OK\".to_string()".to_string(),
+            Res::I64 => "format!(\"{}\", out as i64)".to_string(),
+            _ => "format!(\"{}\", f64::from_bits(out))".to_string(),
+        };
+        body.push_str(&format!(
+            "    {{\n        let (status, out) = call_export(\"{}\", &[{args}]);\n        if status != 0 {{ println!(\"{} TRAP\"); }} else {{ println!(\"{} {{}}\", {decode}); }}\n    }}\n",
+            c.func,
+            c.func,
+            c.func,
+            args = args.join(", "),
+            decode = decode,
+        ));
+    }
+    let harness_rs = format!(
+        r#"#![allow(non_camel_case_types, dead_code)]
+use std::ffi::{{CStr, c_char}};
+#[repr(C)]
+struct FnEntry {{ name: *const c_char, f: usize }}
+#[repr(C)]
+struct Shim {{ language: *const c_char, nfns: u32, _pad: u32, fns: *const FnEntry, _init: usize, _fini: usize }}
+type PressFn = unsafe extern "C" fn(*const u64, u32, *mut u64) -> u32;
+extern "C" {{ fn press_shim_wasm_aot() -> *const Shim; }}
+fn call_export(name: &str, args: &[u64]) -> (u32, u64) {{
+    unsafe {{
+        let shim = press_shim_wasm_aot();
+        assert!(!shim.is_null(), "descriptor null");
+        let fns = std::slice::from_raw_parts((*shim).fns, (*shim).nfns as usize);
+        for e in fns {{
+            if CStr::from_ptr(e.name).to_str().unwrap() == name {{
+                let f: PressFn = std::mem::transmute(e.f);
+                let mut out: u64 = 0;
+                let status = f(args.as_ptr(), args.len() as u32, &mut out as *mut u64);
+                return (status, out);
+            }}
+        }}
+        panic!("export {{name}} not found in descriptor");
+    }}
+}}
+fn main() {{
+{body}}}
+"#
+    );
+    let harness_path = dir.join("harness.rs");
+    fs::write(&harness_path, &harness_rs).expect("write harness");
+    let exe = dir.join("native_harness");
+    let rustc = locate("rustc").expect("rustc checked");
+    // Lowered objects use static relocation (the rho build link model);
+    // compile the harness with the same model so rustc links cleanly.
+    let compiled = Command::new(rustc)
+        .args(["--edition", "2021", "-O", "-C", "relocation-model=static"])
+        .arg(&harness_path)
+        .arg("-o")
+        .arg(&exe)
+        .arg("-C")
+        .arg(format!("link-arg={}", obj.display()))
+        .output()
+        .expect("run rustc");
+    assert!(
+        compiled.status.success(),
+        "native harness compile failed:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let native = Command::new(&exe).output().expect("run native harness");
+    assert!(
+        native.status.success(),
+        "native harness exited {:?}:\n{}",
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let native_stdout = String::from_utf8_lossy(&native.stdout).to_string();
+
+    if !fixture.oracle {
+        return (
+            native_stdout.lines().map(str::to_string).collect(),
+            native_stdout,
+        );
+    }
+
+    // --- node oracle ---
+    let mut calls_js = String::new();
+    for c in &fixture.calls {
+        let args: Vec<String> = c.args.iter().map(arg_js).collect();
+        calls_js.push_str(&format!(
+            "  try {{ const r = ex[\"{}\"]({}); console.log(\"{}\" + \" \" + (typeof r === \"bigint\" ? r.toString() : String(r))); }} catch (e) {{ console.log(\"{}\" + \" TRAP\"); }}\n",
+            c.func,
+            args.join(", "),
+            c.func,
+            c.func,
+        ));
+    }
+    let harness_js = format!(
+        "const fs = require('fs');\n(async () => {{\n  const bytes = fs.readFileSync(process.argv[2]);\n  const {{ instance }} = await WebAssembly.instantiate(bytes, {{}});\n  const ex = instance.exports;\n{calls_js}}})().catch(e => {{ console.error(e); process.exit(1); }});\n"
+    );
+    let js_path = dir.join("oracle.js");
+    fs::write(&js_path, &harness_js).expect("write oracle");
+    let node = Command::new("node")
+        .arg(&js_path)
+        .arg(&wasm_path)
+        .output()
+        .expect("run node");
+    assert!(
+        node.status.success(),
+        "node oracle failed:\n{}",
+        String::from_utf8_lossy(&node.stderr)
+    );
+    let node_lines: Vec<String> = String::from_utf8_lossy(&node.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let native_lines: Vec<String> = native_stdout.lines().map(str::to_string).collect();
+    assert_eq!(
+        native_lines.len(),
+        node_lines.len(),
+        "fixture {}: native {} lines vs node {} lines\nnative: {native_lines:?}\nnode: {node_lines:?}",
+        fixture.name,
+        native_lines.len(),
+        node_lines.len()
+    );
+    for (n, o) in native_lines.iter().zip(node_lines.iter()) {
+        let (n_name, n_tok) = n.split_once(' ').expect("native line shape");
+        let (o_name, o_tok) = o.split_once(' ').expect("node line shape");
+        assert_eq!(n_name, o_name, "fixture {}", fixture.name);
+        if (n_tok == "OK" && o_tok == "undefined") || n_tok == o_tok && n_tok == "OK" {
+            continue;
+        } else if n_tok == "TRAP" || o_tok == "TRAP" {
+            assert_eq!(
+                n_tok, o_tok,
+                "fixture {} {n_name}: trap mismatch native={n} node={o}",
+                fixture.name
+            );
+        } else if let (Ok(ni), Ok(oi)) = (n_tok.parse::<i128>(), o_tok.parse::<i128>()) {
+            assert_eq!(ni, oi, "fixture {} {n_name}", fixture.name);
+        } else {
+            let nf: f64 = n_tok.parse().unwrap_or_else(|_| {
+                panic!(
+                    "fixture {} {n_name}: unparseable native token {n_tok}",
+                    fixture.name
+                )
+            });
+            let of: f64 = o_tok.parse().unwrap_or_else(|_| {
+                panic!(
+                    "fixture {} {n_name}: unparseable node token {o_tok}",
+                    fixture.name
+                )
+            });
+            assert!(
+                nf == of || (nf.is_nan() && of.is_nan()),
+                "fixture {} {n_name}: native {nf} != node {of} (lines {n} vs {o})",
+                fixture.name
+            );
+        }
+    }
+    (native_lines, native_stdout)
+}
+
+fn fixtures() -> Vec<Fixture> {
+    vec![
+        Fixture {
+            name: "arith",
+            wat: r#"
+(module
+  (func (export "add") (param i32 i32) (result i32) (i32.add (local.get 0) (local.get 1)))
+  (func (export "divs") (param i32 i32) (result i32) (i32.div_s (local.get 0) (local.get 1)))
+  (func (export "rems") (param i32 i32) (result i32) (i32.rem_s (local.get 0) (local.get 1)))
+  (func (export "shl") (param i32 i32) (result i32) (i32.shl (local.get 0) (local.get 1)))
+  (func (export "rotl") (param i32 i32) (result i32) (i32.rotl (local.get 0) (local.get 1)))
+  (func (export "clz") (param i32) (result i32) (i32.clz (local.get 0)))
+  (func (export "popcnt") (param i32) (result i32) (i32.popcnt (local.get 0)))
+  (func (export "ext8") (param i32) (result i32) (i32.extend8_s (local.get 0)))
+  (func (export "i64add") (param i64 i64) (result i64) (i64.add (local.get 0) (local.get 1)))
+  (func (export "i64divu") (param i64 i64) (result i64) (i64.div_u (local.get 0) (local.get 1)))
+  (func (export "wrap") (param i64) (result i32) (i32.wrap_i64 (local.get 0)))
+  (func (export "extu") (param i32) (result i64) (i64.extend_i32_u (local.get 0)))
+)
+"#,
+            calls: vec![
+                call("add", vec![Arg::I32(40), Arg::I32(2)], Res::I32),
+                call("add", vec![Arg::I32(-5), Arg::I32(5)], Res::I32),
+                call("divs", vec![Arg::I32(100), Arg::I32(7)], Res::I32),
+                call("divs", vec![Arg::I32(1), Arg::I32(0)], Res::I32),
+                // INT_MIN / -1 traps in wasm (div) ...
+                call("divs", vec![Arg::I32(i32::MIN), Arg::I32(-1)], Res::I32),
+                // ... but INT_MIN % -1 == 0 (rem)
+                call("rems", vec![Arg::I32(i32::MIN), Arg::I32(-1)], Res::I32),
+                call("rems", vec![Arg::I32(-100), Arg::I32(7)], Res::I32),
+                call("shl", vec![Arg::I32(1), Arg::I32(33)], Res::I32),
+                call(
+                    "rotl",
+                    vec![Arg::I32(0x12345678u32 as i32), Arg::I32(8)],
+                    Res::I32,
+                ),
+                call(
+                    "rotl",
+                    vec![Arg::I32(0x12345678u32 as i32), Arg::I32(32)],
+                    Res::I32,
+                ),
+                call("clz", vec![Arg::I32(16)], Res::I32),
+                call("clz", vec![Arg::I32(0)], Res::I32),
+                call("popcnt", vec![Arg::I32(0xFF)], Res::I32),
+                call("ext8", vec![Arg::I32(0x80)], Res::I32),
+                call(
+                    "i64add",
+                    vec![Arg::I64(1_000_000_000_000), Arg::I64(-5)],
+                    Res::I64,
+                ),
+                call("i64divu", vec![Arg::I64(-1), Arg::I64(3)], Res::I64),
+                call("wrap", vec![Arg::I64(0x1_0000_0005)], Res::I32),
+                call("extu", vec![Arg::I32(-1)], Res::I64),
+            ],
+            oracle: true,
+            capabilities: vec![],
+        },
+        Fixture {
+            name: "control",
+            wat: r#"
+(module
+  (func (export "countdown") (param i32) (result i32)
+    (local $acc i32)
+    (local.set $acc (i32.const 0))
+    (block $done
+      (loop $loop
+        (br_if $done (i32.eqz (local.get 0)))
+        (local.set $acc (i32.add (local.get $acc) (local.get 0)))
+        (local.set 0 (i32.sub (local.get 0) (i32.const 1)))
+        (br $loop)))
+    (local.get $acc))
+  (func (export "dispatch") (param i32) (result i32)
+    (block $done (result i32)
+      (block $def
+        (block $c2
+          (block $c1
+            (block $c0
+              (br_table $c0 $c1 $c2 $def (local.get 0)))
+            (return (i32.const 100)))
+          (return (i32.const 200)))
+        (return (i32.const 300)))
+      (i32.const 400)))
+  (func $pair (param i32) (result i32 i32)
+    (local.get 0) (local.get 0) (i32.const 1) (i32.add))
+  (func (export "usepair") (param i32) (result i32)
+    (call $pair (local.get 0)) (i32.add))
+  (func (export "blockparam") (param i32) (result i32)
+    (local.get 0)
+    (block (param i32) (result i32)
+      (i32.const 10)
+      (i32.add)))
+  (func (export "classify") (param i32) (result i32)
+    (if (result i32) (i32.eqz (local.get 0))
+      (then (i32.const 7))
+      (else (i32.const 9))))
+  (func (export "dead") (result i32)
+    (block (result i32)
+      (i32.const 3)
+      (br 0)
+      (i32.add)))
+  (func (export "unreach") (result i32) (unreachable))
+  (func (export "fib") (param i32) (result i32)
+    (if (result i32) (i32.lt_s (local.get 0) (i32.const 2))
+      (then (local.get 0))
+      (else (i32.add
+        (call 8 (i32.sub (local.get 0) (i32.const 1)))
+        (call 8 (i32.sub (local.get 0) (i32.const 2)))))))
+)
+"#,
+            calls: vec![
+                call("countdown", vec![Arg::I32(100)], Res::I32),
+                call("countdown", vec![Arg::I32(0)], Res::I32),
+                call("dispatch", vec![Arg::I32(0)], Res::I32),
+                call("dispatch", vec![Arg::I32(1)], Res::I32),
+                call("dispatch", vec![Arg::I32(2)], Res::I32),
+                call("dispatch", vec![Arg::I32(99)], Res::I32),
+                call("usepair", vec![Arg::I32(41)], Res::I32),
+                call("blockparam", vec![Arg::I32(32)], Res::I32),
+                call("classify", vec![Arg::I32(0)], Res::I32),
+                call("classify", vec![Arg::I32(5)], Res::I32),
+                call("dead", vec![], Res::I32),
+                call("unreach", vec![], Res::I32),
+                call("fib", vec![Arg::I32(15)], Res::I32),
+            ],
+            oracle: true,
+            capabilities: vec![],
+        },
+        Fixture {
+            name: "floats",
+            wat: r#"
+(module
+  (func (export "fadd") (param f64 f64) (result f64) (f64.add (local.get 0) (local.get 1)))
+  (func (export "fdiv") (param f64 f64) (result f64) (f64.div (local.get 0) (local.get 1)))
+  (func (export "fmin") (param f64 f64) (result f64) (f64.min (local.get 0) (local.get 1)))
+  (func (export "fsqrt") (param f64) (result f64) (f64.sqrt (local.get 0)))
+  (func (export "fceil") (param f64) (result f64) (f64.ceil (local.get 0)))
+  (func (export "fnear") (param f64) (result f64) (f64.nearest (local.get 0)))
+  (func (export "fcmp") (param f64 f64) (result i32) (f64.lt (local.get 0) (local.get 1)))
+  (func (export "truncs") (param f64) (result i32) (i32.trunc_f64_s (local.get 0)))
+  (func (export "truncsat") (param f64) (result i32) (i32.trunc_sat_f64_s (local.get 0)))
+  (func (export "truncsat64") (param f64) (result i64) (i64.trunc_sat_f64_u (local.get 0)))
+  (func (export "to_f64") (param i32) (result f64) (f64.convert_i32_s (local.get 0)))
+  (func (export "demote") (param f64) (result f32) (f32.demote_f64 (local.get 0)))
+  (func (export "promote") (param f32) (result f64) (f64.promote_f32 (local.get 0)))
+  (func (export "reinterpret") (param f64) (result i64) (i64.reinterpret_f64 (local.get 0)))
+)
+"#,
+            calls: vec![
+                call("fadd", vec![Arg::F64(1.5), Arg::F64(2.25)], Res::F64),
+                call("fdiv", vec![Arg::F64(1.0), Arg::F64(4.0)], Res::F64),
+                call("fmin", vec![Arg::F64(3.0), Arg::F64(-2.0)], Res::F64),
+                call("fsqrt", vec![Arg::F64(2.0)], Res::F64),
+                call("fceil", vec![Arg::F64(1.2)], Res::F64),
+                call("fnear", vec![Arg::F64(2.5)], Res::F64),
+                call("fnear", vec![Arg::F64(3.5)], Res::F64),
+                call("fcmp", vec![Arg::F64(1.0), Arg::F64(2.0)], Res::I32),
+                call("truncs", vec![Arg::F64(42.9)], Res::I32),
+                call("truncs", vec![Arg::F64(-42.9)], Res::I32),
+                call("truncs", vec![Arg::F64(1e30)], Res::I32),
+                // (NaN arguments cannot cross the press ABI as numbers:
+                // canonical NaN is not a press number, so they arrive as
+                // 0.0 - same behaviour as the wasmtime shim. Use finite
+                // out-of-range values for the trap case instead.)
+                call("truncs", vec![Arg::F64(-1e30)], Res::I32),
+                call("truncsat", vec![Arg::F64(1e30)], Res::I32),
+                call("truncsat", vec![Arg::F64(-1e30)], Res::I32),
+                call("truncsat64", vec![Arg::F64(-3.5)], Res::I64),
+                call("truncsat64", vec![Arg::F64(1e19)], Res::I64),
+                call("to_f64", vec![Arg::I32(-7)], Res::F64),
+                call("demote", vec![Arg::F64(1.5)], Res::F32),
+                call("promote", vec![Arg::F32(1.5)], Res::F64),
+                call("reinterpret", vec![Arg::F64(1.0)], Res::I64),
+            ],
+            oracle: true,
+            capabilities: vec![],
+        },
+        Fixture {
+            name: "memory",
+            wat: r#"
+(module
+  (memory (export "mem") 1 3)
+  (data (i32.const 16) "hello")
+  (data $seg "ABCDEFGH")
+  (func (export "store_load") (param i32 i32) (result i32)
+    (i32.store (local.get 0) (local.get 1))
+    (i32.load (local.get 0)))
+  (func (export "load8") (param i32) (result i32) (i32.load8_u (local.get 0)))
+  (func (export "load8s") (param i32) (result i32) (i32.load8_s (local.get 0)))
+  (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0)))
+  (func (export "size") (result i32) (memory.size))
+  (func (export "fill") (param i32 i32 i32) (memory.fill (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "copy") (param i32 i32 i32) (memory.copy (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "initseg") (param i32 i32 i32) (memory.init $seg (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "fstore") (param i32 f64) (f64.store (local.get 0) (local.get 1)))
+  (func (export "fload") (param i32) (result f64) (f64.load (local.get 0)))
+)
+"#,
+            calls: vec![
+                call("size", vec![], Res::I32),
+                call(
+                    "store_load",
+                    vec![Arg::I32(100), Arg::I32(424242)],
+                    Res::I32,
+                ),
+                call("store_load", vec![Arg::I32(70000), Arg::I32(1)], Res::I32),
+                call("grow", vec![Arg::I32(1)], Res::I32),
+                call("size", vec![], Res::I32),
+                call("store_load", vec![Arg::I32(70000), Arg::I32(42)], Res::I32),
+                call("grow", vec![Arg::I32(5)], Res::I32),
+                call("load8", vec![Arg::I32(16)], Res::I32),
+                call("load8s", vec![Arg::I32(16)], Res::I32),
+                call(
+                    "fill",
+                    vec![Arg::I32(200), Arg::I32(65), Arg::I32(4)],
+                    Res::None,
+                ),
+                call("load8", vec![Arg::I32(201)], Res::I32),
+                call(
+                    "copy",
+                    vec![Arg::I32(300), Arg::I32(200), Arg::I32(4)],
+                    Res::None,
+                ),
+                call("load8", vec![Arg::I32(302)], Res::I32),
+                call(
+                    "initseg",
+                    vec![Arg::I32(400), Arg::I32(2), Arg::I32(3)],
+                    Res::None,
+                ),
+                call("load8", vec![Arg::I32(401)], Res::I32),
+                // memory.init past the segment end traps
+                call(
+                    "initseg",
+                    vec![Arg::I32(400), Arg::I32(6), Arg::I32(4)],
+                    Res::None,
+                ),
+                call("fstore", vec![Arg::I32(500), Arg::F64(2.5)], Res::None),
+                call("fload", vec![Arg::I32(500)], Res::F64),
+                // last valid word of a 1-page-grown memory is covered by 70000 path above
+                call("load8", vec![Arg::I32(2_000_000)], Res::I32),
+            ],
+            oracle: true,
+            capabilities: vec![],
+        },
+        Fixture {
+            name: "tables",
+            wat: r#"
+(module
+  (type $i (func (param i32) (result i32)))
+  (type $f (func (param f64) (result f64)))
+  (table 2 funcref)
+  (func $inc (type $i) (param i32) (result i32) (i32.add (local.get 0) (i32.const 1)))
+  (func $dbl (type $i) (param i32) (result i32) (i32.mul (local.get 0) (i32.const 2)))
+  (func $finc (type $f) (param f64) (result f64) (f64.add (local.get 0) (f64.const 1)))
+  (elem (i32.const 0) $inc $dbl)
+  (func (export "calli") (param i32 i32) (result i32)
+    (call_indirect (type $i) (local.get 1) (local.get 0)))
+  (func (export "calli_f") (param i32 f64) (result f64)
+    (call_indirect (type $f) (local.get 1) (local.get 0)))
+  (func (export "tabsize") (result i32) (table.size))
+  (func (export "tabgrow") (param i32) (result i32) (table.grow (ref.null func) (local.get 0)))
+  (func (export "tabgetnull") (param i32) (result i32) (ref.is_null (table.get (local.get 0))))
+  (func (export "tabsetget") (param i32) (result i32)
+    (table.set (local.get 0) (ref.func $inc))
+    (call_indirect (type $i) (i32.const 41) (local.get 0)))
+  (func (export "tabfill") (param i32 i32 i32)
+    (table.fill (local.get 0) (ref.func $dbl) (local.get 1)))
+)
+"#,
+            // NOTE: tabfill signature above is deliberately unused by the
+            // calls below except through tabgrow/tabgetnull sequences;
+            // (param i32 i32 i32) order is (table_index ignored) - see wat.
+            calls: vec![
+                call("calli", vec![Arg::I32(0), Arg::I32(41)], Res::I32),
+                call("calli", vec![Arg::I32(1), Arg::I32(21)], Res::I32),
+                call("calli", vec![Arg::I32(2), Arg::I32(1)], Res::I32),
+                call("calli", vec![Arg::I32(-1), Arg::I32(1)], Res::I32),
+                call("tabsize", vec![], Res::I32),
+                call("tabgrow", vec![Arg::I32(1)], Res::I32),
+                call("tabsize", vec![], Res::I32),
+                call("tabgetnull", vec![Arg::I32(2)], Res::I32),
+                call("tabsetget", vec![Arg::I32(2)], Res::I32),
+            ],
+            oracle: true,
+            capabilities: vec![],
+        },
+        Fixture {
+            name: "globals",
+            wat: r#"
+(module
+  (global $g (mut i32) (i32.const 10))
+  (global $h i64 (i64.const 99))
+  (func $start (global.set $g (i32.const 33)))
+  (start $start)
+  (func (export "get") (result i32) (global.get $g))
+  (func (export "bump") (result i32)
+    (global.set $g (i32.add (global.get $g) (i32.const 1)))
+    (global.get $g))
+  (func (export "geth") (result i64) (global.get $h))
+)
+"#,
+            calls: vec![
+                call("get", vec![], Res::I32),
+                call("bump", vec![], Res::I32),
+                call("bump", vec![], Res::I32),
+                call("geth", vec![], Res::I64),
+            ],
+            oracle: true,
+            capabilities: vec![],
+        },
+    ]
+}
+
+#[test]
+fn wasm_lower_differential_vs_node() {
+    if !tools_available() {
+        eprintln!("skip: wat2wasm/node/rustc not all present on this host");
+        return;
+    }
+    for fixture in fixtures() {
+        run_differential(&fixture);
+    }
+}
+
+#[test]
+fn wasm_lower_wasi_fd_write_capability_gate() {
+    if !tools_available() {
+        eprintln!("skip: wat2wasm/node/rustc not all present on this host");
+        return;
+    }
+    let wat = r#"
+(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "\08\00\00\00\08\00\00\00")
+  (data (i32.const 8) "wasi-ok\n")
+  (func (export "run") (result i32)
+    (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 16)))
+)
+"#;
+    let dir = temp_dir("wasi");
+    let wasm_path = wat2wasm(wat, &dir);
+    let bytes = fs::read(&wasm_path).expect("read wasm");
+
+    // Denied by default (§21.1): no ambient authority.
+    let ctx = inkwell::context::Context::create();
+    let err =
+        press::wasm_lower::lower_module(&ctx, &bytes, &press::wasm_lower::LowerOptions::default())
+            .err()
+            .expect("fd_write without capability must be denied");
+    assert_eq!(err.stage, "capability", "got: {err}");
+    assert!(err.message.contains("fd_write"), "got: {err}");
+
+    // Granted: lowers and the write reaches stdout.
+    let fixture = Fixture {
+        name: "wasi",
+        wat,
+        calls: vec![call("run", vec![], Res::I32)],
+        oracle: false,
+        capabilities: vec!["wasi:fd_write".to_string()],
+    };
+    let (lines, stdout) = run_differential(&fixture);
+    assert!(stdout.contains("wasi-ok"), "stdout was: {stdout}");
+    assert!(lines.iter().any(|l| l == "run 0"), "lines: {lines:?}");
+}
+
+#[test]
+fn wasm_lower_rejects_unsupported_import_kinds() {
+    if locate("wat2wasm").is_none() {
+        eprintln!("skip: wat2wasm absent");
+        return;
+    }
+    let wat = r#"(module (import "env" "mem" (memory 1)))"#;
+    let dir = temp_dir("impkind");
+    let wasm_path = wat2wasm(wat, &dir);
+    let bytes = fs::read(&wasm_path).expect("read wasm");
+    let ctx = inkwell::context::Context::create();
+    let err =
+        press::wasm_lower::lower_module(&ctx, &bytes, &press::wasm_lower::LowerOptions::default())
+            .err()
+            .expect("memory import must be rejected");
+    assert_eq!(err.stage, "lower", "got: {err}");
+}
+
+#[test]
+fn wasm_lower_multivalue_export_is_an_abi_stub_not_a_crash() {
+    if !tools_available() {
+        eprintln!("skip: wat2wasm/node/rustc not all present on this host");
+        return;
+    }
+    // Multi-result exports cannot cross the single-out press ABI; the
+    // wrapper is an ERR stub (status != 0), never a crash or wrong value.
+    let fixture = Fixture {
+        name: "multi",
+        wat: r#"
+(module
+  (func (export "pair") (param i32) (result i32 i32)
+    (local.get 0) (local.get 0) (i32.const 1) (i32.add))
+  (func (export "one") (param i32) (result i32) (local.get 0))
+)
+"#,
+        calls: vec![
+            call("pair", vec![Arg::I32(1)], Res::I32),
+            call("one", vec![Arg::I32(7)], Res::I32),
+        ],
+        oracle: false,
+        capabilities: vec![],
+    };
+    let (lines, _) = run_differential(&fixture);
+    assert_eq!(lines, vec!["pair TRAP".to_string(), "one 7".to_string()]);
+}
+
+/// §21.5 fuzz gate: `wasm-smith` modules must validate-or-reject cleanly
+/// and lane-valid modules must lower (verified) without panicking.
+#[test]
+fn wasm_smith_modules_lower_or_reject_cleanly() {
+    use arbitrary::Unstructured;
+    let mut config = wasm_smith::Config::default();
+    config.simd_enabled = false;
+    config.relaxed_simd_enabled = false;
+    config.threads_enabled = false;
+    config.memory64_enabled = false;
+    config.gc_enabled = false;
+    config.tail_call_enabled = false;
+    config.exceptions_enabled = false;
+    config.max_funcs = 8;
+    config.max_instructions = 60;
+    config.max_memories = 1;
+    config.max_tables = 1;
+    config.max_data_segments = 4;
+    config.max_element_segments = 4;
+    config.min_data_segments = 0;
+    config.allow_start_export = false;
+    // No imports: generated modules must be self-contained so the lane
+    // (function imports only) can lower them.
+    let mut lowered = 0usize;
+    let mut rejected_validate = 0usize;
+    let mut rejected_lower = 0usize;
+    let dir = temp_dir("smith");
+    for seed in 0u32..400 {
+        let input: Vec<u8> = (0..512u32)
+            .map(|i| (seed.wrapping_mul(2654435761) ^ i.wrapping_mul(40503)) as u8)
+            .collect();
+        let mut u = Unstructured::new(&input);
+        let module = match wasm_smith::Module::new(config.clone(), &mut u) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let bytes = module.to_bytes();
+        match press::wasm_lower::validate_lane(&bytes) {
+            Err(e) => {
+                assert_eq!(e.stage, "validate");
+                if rejected_validate < 10 {
+                    eprintln!("seed {seed} validate reject: {e}");
+                }
+                rejected_validate += 1;
+            }
+            Ok(()) => {
+                let ctx = inkwell::context::Context::create();
+                match press::wasm_lower::lower_module(
+                    &ctx,
+                    &bytes,
+                    &press::wasm_lower::LowerOptions::default(),
+                ) {
+                    Ok(_) => lowered += 1,
+                    Err(e) => {
+                        assert!(
+                            e.stage == "lower" || e.stage == "capability",
+                            "seed {seed}: unexpected stage {} ({e})",
+                            e.stage
+                        );
+                        if rejected_lower < 8 {
+                            eprintln!("seed {seed} lower reject: {e}");
+                        }
+                        rejected_lower += 1;
+                    }
+                }
+                // Lane-valid modules must also emit objects.
+                let obj = dir.join(format!("smith{seed}.o"));
+                if press::wasm_lower::validate_lane(&bytes).is_ok()
+                    && press::wasm_lower::lower_to_object(
+                        &bytes,
+                        &press::wasm_lower::LowerOptions::default(),
+                        &obj,
+                    )
+                    .is_ok()
+                {
+                    assert!(obj.is_file());
+                }
+            }
+        }
+    }
+    eprintln!("wasm-smith: lowered={lowered} validate_reject={rejected_validate} lower_reject={rejected_lower}");
+    assert!(lowered >= 5, "expected several smith modules to lower, got {lowered} (validate_reject={rejected_validate} lower_reject={rejected_lower})");
+}

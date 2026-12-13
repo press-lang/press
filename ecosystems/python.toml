@@ -12,9 +12,11 @@ pkg_pacman = "python-pip"
 backend = "process"
 import_t = "import {lib}"
 shim = "libpress_shim_python.so"
-# A persistent `python3` child (see shims/python), so no CPython headers or
-# libpython are needed at build time: one runtime per process, no per-call
-# spawn (Part 9).
-shim_src = "shims/python/press_shim_python.cpp"
-shim_cxxflags = "-std=c++17 -O2 -fPIC -fvisibility=hidden"
-shim_ldflags = "-lstdc++"
+# A persistent `python3` child (see src/backends/python), so no CPython headers
+# or libpython are needed at build time: one runtime per process, no
+# per-call spawn (Part 9). Rust staticlib shim (§18.4); no C++ runtime to
+# link, so no shim_ldflags.
+shim_lang = "rust"
+shim_src = "src/backends/python"
+# Thread class for §3.4 (D2): one runtime per process, calls are serialized.
+threadsafe = "serialized"

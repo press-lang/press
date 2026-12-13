@@ -9,13 +9,13 @@ name: Build press example (pong)
 # if the stamp does not match. Nothing here rebuilds the compiler a second time.
 #
 # press links against LLVM 21 (`inkwell`/`llvm-sys` pin the 21.1 API), so LLVM 21
-# is still installed in the example job: `rho build` shells out to `llc` and a
-# `gcc`-style driver to turn the emitted IR into an executable, linking the
-# shims a project needs. LLVM_SYS_211_PREFIX is only needed while compiling
-# press itself, so it is not set here.
+# is still installed in the example job: `rho build` links with `ld.lld`
+# directly (no C driver), so lld from the LLVM install is the one host tool
+# it needs beyond the language toolchains. LLVM_SYS_211_PREFIX is only
+# needed while compiling press itself, so it is not set here.
 #
 # Only Linux is supported: macOS is not a target for `rho build`, and Windows
-# runners provide neither `sh` nor the `gcc`-style driver it links with.
+# runners provide neither `sh` nor the distro link layout it assumes.
 
 
 on:

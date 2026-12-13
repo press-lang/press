@@ -2,42 +2,15 @@ use inkwell::context::Context;
 use press::codegen::Codegen;
 use std::process::Command;
 
-/// Return the first existing path for `cmd` among PATH and common LLVM locations.
-fn locate(cmd: &str) -> Option<String> {
-    let mut dirs: Vec<String> = if let Ok(p) = std::env::var("PATH") {
-        p.split(':').map(|s| s.to_string()).collect()
-    } else {
-        Vec::new()
-    };
-    dirs.extend(
-        [
-            "/usr/bin",
-            "/usr/local/bin",
-            "/usr/lib/llvm-21/bin",
-            "/usr/lib/llvm-14/bin",
-            "/usr/lib/llvm-15/bin",
-            "/usr/lib/llvm-16/bin",
-            "/usr/lib/llvm-17/bin",
-        ]
-        .iter()
-        .map(|s| s.to_string()),
-    );
-    for dir in dirs {
-        let path = std::path::Path::new(&dir).join(cmd);
-        if path.is_file() {
-            return Some(path.to_string_lossy().to_string());
-        }
-    }
-    None
-}
-
-/// Compile `source` through the inkwell backend, run it through `llc` + `gcc`,
-/// and return the program's stdout. Skips if `llc`/`gcc` are unavailable.
+/// Compile `source` through the inkwell backend, emit + link it with the
+/// pipeline's own stages (`press::emit` in-process object emission and
+/// `press::linker`'s `ld.lld` link — plan §18.4, no `llc`/`gcc` subprocess),
+/// and return the program's stdout. Skips if `ld.lld` is unavailable.
 fn run_compiled(source: &str) -> String {
-    let (llc, gcc) = match (locate("llc"), locate("gcc")) {
-        (Some(l), Some(g)) => (l, g),
-        _ => {
-            eprintln!("skipping: llc/gcc not found");
+    let ld = match press::linker::find_ld_lld() {
+        Some(ld) => ld,
+        None => {
+            eprintln!("skipping: ld.lld not found");
             return String::new();
         }
     };
@@ -50,36 +23,21 @@ fn run_compiled(source: &str) -> String {
     let dir = std::env::temp_dir().join(format!("press_codegen_test_{n}"));
     let _ = std::fs::create_dir_all(&dir);
     let ll = dir.join("press.ll");
-    let s = dir.join("press.s");
+    let o = dir.join("press.o");
     let out = dir.join("press");
 
     cg.module()
         .print_to_file(&ll)
         .expect("failed to write press.ll");
 
-    let llc_status = Command::new(&llc)
-        .args(["-O2", ll.to_str().unwrap(), "-o", s.to_str().unwrap()])
-        .status()
-        .expect("llc failed");
-    if !llc_status.success() {
+    if let Err(e) = press::emit::write_object(cg.module(), &o) {
         eprintln!("--- GENERATED LLVM IR ---");
         eprintln!("{}", std::fs::read_to_string(&ll).unwrap_or_default());
         eprintln!("--- END IR ---");
+        panic!("object emission failed: {e}");
     }
-    assert!(llc_status.success(), "llc failed");
 
-    let status = Command::new(&gcc)
-        .args([
-            s.to_str().unwrap(),
-            "-o",
-            out.to_str().unwrap(),
-            "-O2",
-            "-no-pie",
-            "-pthread",
-        ])
-        .status()
-        .expect("gcc failed");
-    assert!(status.success(), "gcc failed");
+    press::linker::link(&ld, &[o], &out, &[]).expect("ld.lld link failed");
 
     let output = Command::new(&out).output().expect("failed to run program");
     String::from_utf8_lossy(&output.stdout).to_string()
@@ -279,9 +237,7 @@ fn update_survives_branches() {
     );
     // A write in one arm must be visible to the loop header after the merge.
     assert_eq!(
-        run_compiled(
-            "update i = 0\nloop (i < 5) ( if (1) ( update i = i + 1 ) else ( i ) )\ni\n"
-        ),
+        run_compiled("update i = 0\nloop (i < 5) ( if (1) ( update i = i + 1 ) else ( i ) )\ni\n"),
         "Number(5)\n"
     );
 }
@@ -298,12 +254,31 @@ fn spawn_and_join_share_state_through_an_array() {
 
 #[test]
 fn spawn_rejects_thread_targets_that_reach_foreign_calls() {
+    // A `none`-class language (ruby: embedded MRI is main-thread-bound)
+    // keeps the compile-time rejection even under the D2 allowlist.
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
     let err = cg
-        .compile_entry("def f(a) ( inc(a)@python )\nupdate t = spawn(f, 1)\njoin(t)\n")
+        .compile_entry("def f(a) ( inc(a)@ruby )\nupdate t = spawn(f, 1)\njoin(t)\n")
         .expect_err("foreign target must be rejected");
     assert!(err.contains("thread-safe"), "unexpected: {}", err);
+    // The rejection names the blocking shim so the fix is obvious (§3.4).
+    assert!(err.contains("@ruby"), "missing language: {}", err);
+    assert!(err.contains("threadsafe"), "missing hint: {}", err);
+    assert!(err.contains("class `none`"), "missing class: {}", err);
+}
+
+#[test]
+fn spawn_allows_serialized_shim_targets_under_d2() {
+    // §3.4 D2: `serialized` shims take their own per-call lock (audited:
+    // lua Mutex, node V8 Locker + init mutex, jvm/python/worker recursive
+    // mutex), so the compile-time gate must accept them — the lock lives in
+    // the shim, codegen just stops rejecting. Compile-only here; the
+    // parallel-call behaviour is proven end-to-end in shim_test (lua).
+    let ctx = Context::create();
+    let mut cg = Codegen::new(&ctx);
+    cg.compile_entry("def f(a) ( inc(a)@python )\nupdate t = spawn(f, 1)\njoin(t)\n")
+        .expect("serialized (@python) spawn target must compile under D2");
 }
 
 #[test]
@@ -338,9 +313,7 @@ fn hash_is_stable_and_content_sensitive() {
 #[test]
 fn update_in_loop_starts_from_its_binding() {
     assert_eq!(
-        run_compiled(
-            "let(n = 3; update i = n)\nloop (i < 6) ( update i = i + 1 )\ni\n"
-        ),
+        run_compiled("let(n = 3; update i = n)\nloop (i < 6) ( update i = i + 1 )\ni\n"),
         "Number(6)\n"
     );
 }
@@ -362,7 +335,13 @@ fn arithmetic_ir_has_no_heap_or_refcount_calls() {
         .lines()
         .filter(|line| line.contains("call ") && !line.trim_start().starts_with("declare"))
         .collect();
-    for forbidden in ["malloc", "press_alloc", "press_retain", "press_release", "free"] {
+    for forbidden in [
+        "malloc",
+        "press_alloc",
+        "press_retain",
+        "press_release",
+        "free",
+    ] {
         assert!(
             !calls.iter().any(|call| call.contains(forbidden)),
             "forbidden {} in calls: {:#?}",
@@ -386,15 +365,20 @@ fn numeric_functions_use_unboxed_f64_abi() {
     cg.compile_entry("def add1(x)(x + 1)\nadd1(41)\n")
         .expect("compile_entry failed:");
     let ir = cg.module().print_to_string().to_string();
-    assert!(ir.contains("define double @add1(double"), "{}", ir);
+    // `hidden` is the §18.2 visibility pass; the ABI point is `double`.
+    assert!(ir.contains("define hidden double @add1(double"), "{}", ir);
     let body = ir
-        .split("define double @add1")
+        .split("define hidden double @add1")
         .nth(1)
         .unwrap()
         .split("\n}\n")
         .next()
         .unwrap();
-    assert!(!body.contains("bitcast"), "unexpected boxing in add1: {}", body);
+    assert!(
+        !body.contains("bitcast"),
+        "unexpected boxing in add1: {}",
+        body
+    );
 }
 
 // ---- Native mutable state (Part 4) ----------------------------------------
@@ -427,7 +411,10 @@ fn native_array_prints_length() {
 #[test]
 fn native_array_zero_init() {
     // calloc zeroes the payload, and +0.0 is the specified fill value.
-    assert_eq!(run_compiled("update a = arr(3)\nget(a, 2)\n"), "Number(0)\n");
+    assert_eq!(
+        run_compiled("update a = arr(3)\nget(a, 2)\n"),
+        "Number(0)\n"
+    );
 }
 
 #[test]
@@ -436,22 +423,38 @@ fn foreign_calls_get_per_site_cache_slots() {
     // private cache global; repeat calls to the same target share one slot.
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
-    cg.compile_entry(
-        "steal( random @ py )\nrandom(1, 10)@py\nrandom(2, 3)@py\nother(4)@js\n",
-    )
-    .expect("compile_entry failed:");
+    cg.compile_entry("steal( random @ py )\nrandom(1, 10)@py\nrandom(2, 3)@py\nother(4)@js\n")
+        .expect("compile_entry failed:");
     let ir = cg.module().print_to_string().to_string();
     // Two distinct targets -> two cache globals.
-    assert!(ir.contains("@fcache_py_random_"), "missing py#random slot: {}", ir);
-    assert!(ir.contains("@fcache_js_other_"), "missing js#other slot: {}", ir);
+    assert!(
+        ir.contains("@fcache_py_random_"),
+        "missing py#random slot: {}",
+        ir
+    );
+    assert!(
+        ir.contains("@fcache_js_other_"),
+        "missing js#other slot: {}",
+        ir
+    );
     // Each call passes its slot to press_foreign (5 args now).
-    let foreign_calls: Vec<&str> = ir.lines().filter(|l| l.contains("call i64 @press_foreign")).collect();
+    let foreign_calls: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.contains("call i64 @press_foreign"))
+        .collect();
     assert_eq!(foreign_calls.len(), 3, "{:#?}", foreign_calls);
     for call in &foreign_calls {
-        assert!(call.contains("fcache_"), "call without cache slot: {}", call);
+        assert!(
+            call.contains("fcache_"),
+            "call without cache slot: {}",
+            call
+        );
     }
     // Repeat calls to one target share the slot: only 2 globals for 3 calls.
-    let slots: Vec<&str> = ir.lines().filter(|l| l.contains("@fcache_") && l.contains("= private global")).collect();
+    let slots: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.contains("@fcache_") && l.contains("= private global"))
+        .collect();
     assert_eq!(slots.len(), 2, "expected 2 cache slots, got {:#?}", slots);
 }
 
@@ -459,9 +462,24 @@ fn foreign_calls_get_per_site_cache_slots() {
 fn nested_if_in_else_branch_verifies() {
     // A nested if in the else arm ends in its own merge block; the outer
     // phi must name that block, not the else entry, or llc rejects the IR.
-    assert_eq!(run_compiled("def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(5, 0, 10)\n"), "Number(5)\n");
-    assert_eq!(run_compiled("def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(0 - 5, 0, 10)\n"), "Number(0)\n");
-    assert_eq!(run_compiled("def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(50, 0, 10)\n"), "Number(10)\n");
+    assert_eq!(
+        run_compiled(
+            "def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(5, 0, 10)\n"
+        ),
+        "Number(5)\n"
+    );
+    assert_eq!(
+        run_compiled(
+            "def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(0 - 5, 0, 10)\n"
+        ),
+        "Number(0)\n"
+    );
+    assert_eq!(
+        run_compiled(
+            "def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(50, 0, 10)\n"
+        ),
+        "Number(10)\n"
+    );
 }
 
 #[test]
@@ -479,4 +497,33 @@ fn recursive_numeric_call_is_tail_marked() {
         "missing tail marker: {}",
         ir
     );
+}
+
+/// Emit the LLVM IR for `source` through a fresh `Codegen`. Each instance
+/// seeds its own `HashMap`s, so repeated runs exercise iteration order.
+fn emit_ir(source: &str) -> String {
+    let ctx = Context::create();
+    let mut cg = Codegen::new(&ctx);
+    cg.compile_entry(source).expect("compile_entry failed:");
+    cg.module().print_to_string().to_string()
+}
+
+/// §3.2 gate, serial half: the same source must always lower to byte-identical
+/// IR. Parallel codegen (`--jobs N`) is only allowed once this holds, and its
+/// output must match this serial output.
+#[test]
+fn codegen_ir_is_deterministic_across_runs() {
+    let source = "def a(x)(x + 1)\n\
+                  def b(x)(if(x > 0)(a(x))else(\"neg\"))\n\
+                  def c(s)(let(t = \"p\"; t))\n\
+                  def d(n)(loop(n)(n))\n\
+                  b(3)\nc(\"q\")\nd(2)\n";
+    let first = emit_ir(source);
+    assert!(
+        first.contains("define "),
+        "IR should define the program functions"
+    );
+    for run in 1..8 {
+        assert_eq!(emit_ir(source), first, "IR differed on run {run}");
+    }
 }

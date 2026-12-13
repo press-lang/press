@@ -1,4 +1,4 @@
-# Cargo build output (unanchored: workspace root, pressui/, examples)
+# Cargo build output (unanchored: workspace root, src/backends/*/, src/press-rt/, examples)
 target/
 target_test/
 
@@ -10,8 +10,8 @@ target_test/
 /smoke/
 /smoke-ui/
 
-# Nested-crate lockfile (the root Cargo.lock is committed)
-/pressui/Cargo.lock
+# Nested backend crates under src/backends/*/ and src/press-rt/ carry their
+# own Cargo.lock files (committed with each crate, like the root lock).
 
 # Local rho store, only if PRESS_RHO_HOME is pointed inside the repo
 # (the default $HOME/.rho is outside the repo)
@@ -98,3 +98,7 @@ ehthumbs.db
 .fseventsd/
 .AppleDouble/
 .LSOverride
+
+# Licence-tree generator scratch (see license/README.md); the collected
+# texts themselves are tracked via license/.gitignore's negations
+/license/.gen-cache/

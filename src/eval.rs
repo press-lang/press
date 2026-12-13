@@ -127,7 +127,10 @@ impl Interp {
             Expr::Try { body, handler } => match self.eval(body) {
                 Ok(v) => Ok(v),
                 Err(msg) => {
-                    let prev = self.env.variables.insert("err".to_string(), Value::String(msg));
+                    let prev = self
+                        .env
+                        .variables
+                        .insert("err".to_string(), Value::String(msg));
                     let result = self.eval(handler);
                     match prev {
                         Some(v) => {
@@ -248,8 +251,9 @@ impl Interp {
                         continue;
                     }
                     if line.starts_with("def ") {
-                        crate::parser::parse_def(line, 0, &mut imported_env)
-                            .map_err(|e| format!("parse error in imported def '{}': {}", module, e))?;
+                        crate::parser::parse_def(line, 0, &mut imported_env).map_err(|e| {
+                            format!("parse error in imported def '{}': {}", module, e)
+                        })?;
                     } else {
                         let (expr, end) = crate::parser::parse_expr(line, 0)
                             .map_err(|e| format!("parse error in imported '{}': {}", module, e))?;
@@ -372,7 +376,7 @@ impl Interp {
                     Expr::Variable(n) => n.clone(),
                     _ => {
                         return Err(
-                            "spawn() expects a press function name as its first argument".into()
+                            "spawn() expects a press function name as its first argument".into(),
                         )
                     }
                 };
@@ -464,10 +468,9 @@ fn hash_value(v: &Value) -> f64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const MASK53: u64 = 0x001F_FFFF_FFFF_FFFF;
     let h = match v {
-        Value::String(s) => s
-            .as_bytes()
-            .iter()
-            .fold(OFFSET, |h, b| (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01B3)),
+        Value::String(s) => s.as_bytes().iter().fold(OFFSET, |h, b| {
+            (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01B3)
+        }),
         Value::Number(n) => hash_u64(OFFSET, n.to_bits()),
         Value::Boolean(b) => hash_u64(
             OFFSET,
@@ -509,8 +512,7 @@ impl Default for Interp {
 /// `import( utils )` → `utils.pressl`
 /// `import( std/math )` → `std/math.pressl`
 fn resolve_module_path(module: &str) -> Result<PathBuf, String> {
-    let project_root = std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."));
+    let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let path = project_root.join(format!("{}.pressl", module));
     if !path.exists() {
         return Err(format!(

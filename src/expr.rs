@@ -164,11 +164,9 @@ pub fn expr_to_string(expr: &Expr) -> String {
                 .join(", ");
             format!("{}({})", name, as_)
         }
-        Expr::Try { body, handler } => format!(
-            "try({})({})",
-            expr_to_string(body),
-            expr_to_string(handler)
-        ),
+        Expr::Try { body, handler } => {
+            format!("try({})({})", expr_to_string(body), expr_to_string(handler))
+        }
         Expr::IfCond(c, tb, fb) => {
             if let Some(fb) = fb.as_ref() {
                 format!(
@@ -202,10 +200,7 @@ pub fn expr_to_string(expr: &Expr) -> String {
             let base = if let Some(a) = alias {
                 format!("steal({}@{} as {})", library, language, a)
             } else if let Some(cmd) = command {
-                format!(
-                    "steal({}@{} \"{}\") (install-only)",
-                    library, language, cmd
-                )
+                format!("steal({}@{} \"{}\") (install-only)", library, language, cmd)
             } else {
                 format!("steal({}@{}) (install-only)", library, language)
             };

@@ -1,0 +1,473 @@
+use super::*;
+
+/// One plugin installed for this build, as codegen needs it: the tag it owns
+/// and the functions it declares. The executable path and timeouts are baked
+/// separately into the generated plugin-host config by `rho build`.
+#[derive(Debug, Clone)]
+pub struct PluginTarget {
+    pub tag: String,
+    pub functions: Vec<String>,
+}
+
+/// Whole-program analysis shared by every codegen unit (plan §19.3).
+///
+/// Computed once, before any unit is lowered: the steal/use rewrite, the
+/// function tables, and the representation inference the ABI of each
+/// function depends on. It contains no LLVM values, so it can be shared
+/// (by reference) across the per-unit threads — each unit lowers its own
+/// functions into its own `Context`/`Module` against these tables.
+#[derive(Debug, Clone)]
+pub struct Analysis {
+    /// Top-level `def`s, in source order (partition re-sorts by name).
+    pub fn_defs: Vec<(String, Vec<String>, Expr)>,
+    /// Top-level body expressions, in source order.
+    pub body_lines: Vec<Expr>,
+    pub function_bodies: HashMap<String, Expr>,
+    pub function_arity: HashMap<String, usize>,
+    pub(crate) param_kinds: HashMap<String, Vec<ReprKind>>,
+    pub(crate) function_returns: HashMap<String, ReprKind>,
+    /// Functions whose parameters and return are all numeric (f64 ABI).
+    pub numeric_functions: HashMap<String, bool>,
+    /// True when any body or top-level expression calls `free(...)`. The
+    /// owning codegen unit defines `press_arr_free` eagerly then; other
+    /// units only declare it (plan §19.3 option A).
+    pub uses_free: bool,
+    /// Sorted, deduplicated `spawn(f, ...)` targets. The owning unit builds
+    /// each `press_thread_<f>` trampoline once; other units declare them.
+    pub spawn_targets: Vec<String>,
+    /// ARC counting mode (§20.2): true (ATOMIC) when any `spawn` is
+    /// reachable, false (LOCAL) otherwise. A compile-time constant; the
+    /// generated code calls the matching retain/release pair with no
+    /// runtime branch. Meaningful only under `--arc`.
+    pub arc_atomic: bool,
+}
+
+impl Analysis {
+    /// Parse and analyse one program's source. This is steps 1-4 of the old
+    /// monolithic `compile_entry`, minus any LLVM work.
+    pub fn analyze(source: &str) -> Result<Analysis, String> {
+        let lines = crate::parser::logical_lines(source);
+        let mut body_lines: Vec<Expr> = Vec::new();
+        let mut fn_defs: Vec<(String, Vec<String>, Expr)> = Vec::new();
+        for line in &lines {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with("def ") {
+                let mut env = crate::parser::Environment {
+                    variables: HashMap::new(),
+                    functions: HashMap::new(),
+                };
+                let (expr, _) = crate::parser::parse_def(line, 0, &mut env)
+                    .map_err(|e| format!("parse error in def: {}", e))?;
+                if let Expr::FunctionDef(name, params, body) = expr {
+                    fn_defs.push((name, params, *body));
+                } else {
+                    return Err("expected FunctionDef".into());
+                }
+            } else {
+                let (expr, end) = crate::parser::parse_expr(line, 0)
+                    .map_err(|e| format!("parse error: {}", e))?;
+                if !line[end..].trim().is_empty() {
+                    return Err("trailing input after expression".into());
+                }
+                body_lines.push(expr);
+            }
+        }
+        // Part 7: resolve the ecosystem once, not per call. Bare `name(args)`
+        // calls that name a stolen library member (or alias) are rewritten to
+        // explicit `ForeignCall`s here, through the same `resolve` pass the
+        // interpreter uses. Explicit `f()@lang` is left untouched.
+        let all_exprs: Vec<Expr> = fn_defs
+            .iter()
+            .map(|(n, p, b)| Expr::FunctionDef(n.clone(), p.clone(), Box::new(b.clone())))
+            .chain(body_lines.iter().cloned())
+            .collect();
+        let scope = crate::resolve::build_scope(&all_exprs, None)
+            .map_err(|e| format!("resolve error: {}", e))?;
+        if !scope.steals.is_empty() || !scope.uses.is_empty() {
+            let mut press = crate::resolve::press_fn_names(&fn_defs);
+            for n in crate::resolve::toplevel_bound_names(&body_lines) {
+                press.insert(n);
+            }
+            let mut rewritten_defs = Vec::with_capacity(fn_defs.len());
+            for (name, params, body) in fn_defs {
+                let wrapped = Expr::FunctionDef(name, params, Box::new(body));
+                match crate::resolve::rewrite_expr(wrapped, &scope, &press)
+                    .map_err(|e| format!("resolve error: {}", e))?
+                {
+                    Expr::FunctionDef(n, p, b) => rewritten_defs.push((n, p, *b)),
+                    _ => unreachable!(),
+                }
+            }
+            fn_defs = rewritten_defs;
+            body_lines = body_lines
+                .into_iter()
+                .map(|e| crate::resolve::rewrite_expr(e, &scope, &press))
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("resolve error: {}", e))?;
+        }
+        let mut function_bodies: HashMap<String, Expr> = HashMap::new();
+        let mut function_arity: HashMap<String, usize> = HashMap::new();
+        for (name, params, body) in &fn_defs {
+            function_bodies.insert(name.clone(), body.clone());
+            function_arity.insert(name.clone(), params.len());
+        }
+        let param_kinds = infer_param_kinds(&fn_defs, &body_lines);
+        let mut function_returns: HashMap<String, ReprKind> = HashMap::new();
+        for (name, params, body) in &fn_defs {
+            let mut env = HashMap::new();
+            for (i, pname) in params.iter().enumerate() {
+                let kind = param_kinds
+                    .get(name)
+                    .and_then(|v| v.get(i))
+                    .copied()
+                    .unwrap_or(ReprKind::Num);
+                env.insert(pname.clone(), kind);
+            }
+            let kind = infer_kind(&function_returns, body, &env, &HashMap::new());
+            function_returns.insert(name.clone(), kind);
+        }
+        for (_, _, body) in &fn_defs {
+            validate_press_ui_runs(body, &fn_defs, &function_returns)?;
+        }
+        for expr in &body_lines {
+            validate_press_ui_runs(expr, &fn_defs, &function_returns)?;
+        }
+        // Numeric ABI per function, exactly as `declare_function` decided it.
+        let mut numeric_functions: HashMap<String, bool> = HashMap::new();
+        for (name, params, _) in &fn_defs {
+            let numeric = function_returns.get(name) == Some(&ReprKind::Num)
+                && params.iter().enumerate().all(|(i, _)| {
+                    param_kinds
+                        .get(name)
+                        .and_then(|v| v.get(i))
+                        .copied()
+                        .unwrap_or(ReprKind::Num)
+                        == ReprKind::Num
+                });
+            numeric_functions.insert(name.clone(), numeric);
+        }
+        fn calls_free(expr: &Expr) -> bool {
+            match expr {
+                Expr::FunctionCall(name, args) => name == "free" || args.iter().any(calls_free),
+                Expr::Number(_)
+                | Expr::String(_)
+                | Expr::Boolean(_)
+                | Expr::Null
+                | Expr::Variable(_)
+                | Expr::Steal { .. }
+                | Expr::Use { .. }
+                | Expr::Import { .. } => false,
+                Expr::Neg(e) | Expr::Return(e) | Expr::Update { value: e, .. } => calls_free(e),
+                Expr::BinaryOp { left, right, .. } => calls_free(left) || calls_free(right),
+                Expr::Let { bindings, body } => {
+                    bindings
+                        .iter()
+                        .filter_map(|b| b.default.as_ref())
+                        .any(calls_free)
+                        || calls_free(body)
+                }
+                Expr::IfCond(c, t, e) => {
+                    calls_free(c) || calls_free(t) || e.as_ref().is_some_and(|b| calls_free(b))
+                }
+                Expr::Loop { condition, body }
+                | Expr::Try {
+                    body,
+                    handler: condition,
+                } => calls_free(condition) || calls_free(body),
+                Expr::ForeignCall { args, .. } => args.iter().any(calls_free),
+                Expr::Block(exprs) => exprs.iter().any(calls_free),
+                Expr::FunctionDef(_, _, body) => calls_free(body),
+            }
+        }
+        fn collect_spawns(expr: &Expr, out: &mut std::collections::BTreeSet<String>) {
+            match expr {
+                Expr::FunctionCall(name, args) => {
+                    if name == "spawn" {
+                        if let Some(Expr::Variable(target)) = args.first() {
+                            out.insert(target.clone());
+                        }
+                    }
+                    for a in args {
+                        collect_spawns(a, out);
+                    }
+                }
+                Expr::Number(_)
+                | Expr::String(_)
+                | Expr::Boolean(_)
+                | Expr::Null
+                | Expr::Variable(_)
+                | Expr::Steal { .. }
+                | Expr::Use { .. }
+                | Expr::Import { .. } => {}
+                Expr::Neg(e) | Expr::Return(e) | Expr::Update { value: e, .. } => {
+                    collect_spawns(e, out)
+                }
+                Expr::BinaryOp { left, right, .. } => {
+                    collect_spawns(left, out);
+                    collect_spawns(right, out);
+                }
+                Expr::Let { bindings, body } => {
+                    for b in bindings {
+                        if let Some(d) = &b.default {
+                            collect_spawns(d, out);
+                        }
+                    }
+                    collect_spawns(body, out);
+                }
+                Expr::IfCond(c, t, e) => {
+                    collect_spawns(c, out);
+                    collect_spawns(t, out);
+                    if let Some(e) = e {
+                        collect_spawns(e, out);
+                    }
+                }
+                Expr::Loop { condition, body }
+                | Expr::Try {
+                    body,
+                    handler: condition,
+                } => {
+                    collect_spawns(condition, out);
+                    collect_spawns(body, out);
+                }
+                Expr::ForeignCall { args, .. } => {
+                    for a in args {
+                        collect_spawns(a, out);
+                    }
+                }
+                Expr::Block(exprs) => {
+                    for e in exprs {
+                        collect_spawns(e, out);
+                    }
+                }
+                Expr::FunctionDef(_, _, body) => collect_spawns(body, out),
+            }
+        }
+        let mut spawn_set = std::collections::BTreeSet::new();
+        for (_, _, b) in &fn_defs {
+            collect_spawns(b, &mut spawn_set);
+        }
+        for e in &body_lines {
+            collect_spawns(e, &mut spawn_set);
+        }
+        let spawn_targets: Vec<String> = spawn_set.into_iter().collect();
+        let uses_free =
+            fn_defs.iter().any(|(_, _, b)| calls_free(b)) || body_lines.iter().any(calls_free);
+        let arc_atomic = !spawn_targets.is_empty();
+        Ok(Analysis {
+            spawn_targets,
+            arc_atomic,
+            uses_free,
+            fn_defs,
+            body_lines,
+            function_bodies,
+            function_arity,
+            param_kinds,
+            function_returns,
+            numeric_functions,
+        })
+    }
+}
+
+/// Representation of an expression: numeric, boolean, or boxed press_val.
+/// Mirrors the old `Codegen::infer_kind`.
+pub(crate) fn infer_kind(
+    function_returns: &HashMap<String, ReprKind>,
+    expr: &Expr,
+    env: &HashMap<String, ReprKind>,
+    mutable_slots: &HashMap<String, ()>,
+) -> ReprKind {
+    match expr {
+        Expr::Number(_) | Expr::Neg(_) => ReprKind::Num,
+        Expr::Boolean(_) => ReprKind::Bool,
+        Expr::String(_)
+        | Expr::Null
+        | Expr::Steal { .. }
+        | Expr::Use { .. }
+        | Expr::Import { .. }
+        | Expr::Loop { .. }
+        | Expr::ForeignCall { .. }
+        | Expr::FunctionDef(..) => ReprKind::Boxed,
+        Expr::Variable(name) => {
+            if mutable_slots.contains_key(name) {
+                ReprKind::Boxed
+            } else {
+                env.get(name).copied().unwrap_or(ReprKind::Boxed)
+            }
+        }
+        Expr::BinaryOp { op, .. } => {
+            if Codegen::comparison_op(op).is_some() {
+                ReprKind::Bool
+            } else {
+                ReprKind::Num
+            }
+        }
+        Expr::FunctionCall(name, _) => match name.as_str() {
+            "len" => ReprKind::Num,
+            "arr" | "get" | "set" | "free" | "spawn" | "join" => ReprKind::Boxed,
+            _ => function_returns.get(name).copied().unwrap_or(ReprKind::Num),
+        },
+        Expr::Let { bindings, body } => {
+            let mut inner = env.clone();
+            for b in bindings {
+                let kind = b
+                    .default
+                    .as_ref()
+                    .map(|d| infer_kind(function_returns, d, &inner, mutable_slots))
+                    .unwrap_or(ReprKind::Boxed);
+                inner.insert(b.name.clone(), kind);
+            }
+            infer_kind(function_returns, body, &inner, mutable_slots)
+        }
+        Expr::Try { body, handler } => Codegen::join_kinds(
+            infer_kind(function_returns, body, env, mutable_slots),
+            infer_kind(function_returns, handler, env, mutable_slots),
+        ),
+        Expr::IfCond(_, then_b, else_b) => {
+            let t = infer_kind(function_returns, then_b, env, mutable_slots);
+            let e = else_b
+                .as_ref()
+                .map(|b| infer_kind(function_returns, b, env, mutable_slots))
+                .unwrap_or(ReprKind::Boxed);
+            Codegen::join_kinds(t, e)
+        }
+        Expr::Block(exprs) => exprs
+            .last()
+            .map(|e| infer_kind(function_returns, e, env, mutable_slots))
+            .unwrap_or(ReprKind::Boxed),
+        Expr::Update { value, .. } | Expr::Return(value) => {
+            infer_kind(function_returns, value, env, mutable_slots)
+        }
+    }
+}
+
+/// Walk call sites once to decide which parameters are known-numeric.
+/// A parameter used only with numeric arguments can enter as a raw f64.
+fn infer_param_kinds(
+    fn_defs: &[(String, Vec<String>, Expr)],
+    body_lines: &[Expr],
+) -> HashMap<String, Vec<ReprKind>> {
+    let mut kinds: HashMap<String, Vec<ReprKind>> = HashMap::new();
+    for (_name, params, body) in fn_defs {
+        let mut env = HashMap::new();
+        for p in params {
+            env.insert(p.clone(), ReprKind::Num);
+        }
+        visit_calls(body, &mut env, &mut kinds);
+    }
+    let mut env = HashMap::new();
+    for expr in body_lines {
+        visit_calls(expr, &mut env, &mut kinds);
+    }
+    kinds
+}
+
+/// Helper used by `infer_param_kinds` for nested expressions.
+fn visit_calls(
+    expr: &Expr,
+    env: &mut HashMap<String, ReprKind>,
+    kinds: &mut HashMap<String, Vec<ReprKind>>,
+) {
+    match expr {
+        Expr::FunctionCall(name, args) => {
+            for a in args {
+                visit_calls(a, env, kinds);
+            }
+            // Native array builtins are not user functions; don't pollute param inference.
+            if matches!(
+                name.as_str(),
+                "arr"
+                    | "len"
+                    | "get"
+                    | "set"
+                    | "free"
+                    | "band"
+                    | "bor"
+                    | "bxor"
+                    | "bnot"
+                    | "shl"
+                    | "shr"
+                    | "hash"
+                    | "spawn"
+                    | "join"
+            ) {
+                return;
+            }
+            let arg_kinds: Vec<_> = args
+                .iter()
+                .map(|a| infer_kind(&HashMap::new(), a, env, &HashMap::new()))
+                .collect();
+            let slot = kinds.entry(name.clone()).or_default();
+            for (i, kind) in arg_kinds.into_iter().enumerate() {
+                if slot.len() <= i {
+                    slot.resize(i + 1, ReprKind::Num);
+                }
+                if slot[i] != kind {
+                    slot[i] = ReprKind::Boxed;
+                }
+            }
+        }
+        Expr::Let { bindings, body } => {
+            let mut inner = env.clone();
+            for b in bindings {
+                let kind = b
+                    .default
+                    .as_ref()
+                    .map(|d| infer_kind(&HashMap::new(), d, &inner, &HashMap::new()))
+                    .unwrap_or(ReprKind::Boxed);
+                inner.insert(b.name.clone(), kind);
+            }
+            visit_calls(body, &mut inner, kinds);
+        }
+        Expr::Neg(e) | Expr::Return(e) => visit_calls(e, env, kinds),
+        Expr::BinaryOp { left, right, .. } => {
+            visit_calls(left, env, kinds);
+            visit_calls(right, env, kinds);
+        }
+        Expr::IfCond(c, t, e) => {
+            visit_calls(c, env, kinds);
+            visit_calls(t, env, kinds);
+            if let Some(e) = e {
+                visit_calls(e, env, kinds);
+            }
+        }
+        Expr::Loop { condition, body } => {
+            visit_calls(condition, env, kinds);
+            visit_calls(body, env, kinds);
+        }
+        Expr::Try { body, handler } => {
+            visit_calls(body, env, kinds);
+            let mut inner = env.clone();
+            inner.insert("err".to_string(), ReprKind::Boxed);
+            visit_calls(handler, &mut inner, kinds);
+        }
+        Expr::Block(exprs) => {
+            for e in exprs {
+                visit_calls(e, env, kinds);
+            }
+        }
+        Expr::Update { value, .. } => visit_calls(value, env, kinds),
+        Expr::FunctionDef(_, params, body) => {
+            let mut inner = env.clone();
+            for p in params {
+                inner.insert(p.clone(), ReprKind::Num);
+            }
+            visit_calls(body, &mut inner, kinds);
+        }
+        Expr::ForeignCall { args, .. } => {
+            for a in args {
+                visit_calls(a, env, kinds);
+            }
+        }
+        Expr::Variable(_)
+        | Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Boolean(_)
+        | Expr::Null
+        | Expr::Steal { .. }
+        | Expr::Use { .. }
+        | Expr::Import { .. } => {}
+    }
+}

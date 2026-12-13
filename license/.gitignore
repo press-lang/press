@@ -1,0 +1,4 @@
+# Licence texts are tracked even where root patterns ignore build artefacts.
+!*
+.gen-cache/
+__pycache__/

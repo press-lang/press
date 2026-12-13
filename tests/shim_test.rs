@@ -15,27 +15,23 @@ fn locate(cmd: &str) -> Option<PathBuf> {
         .collect();
     dirs.push(PathBuf::from("/usr/bin"));
     dirs.push(PathBuf::from("/usr/lib/llvm-21/bin"));
-    dirs.into_iter()
-        .map(|d| d.join(cmd))
-        .find(|p| p.is_file())
+    dirs.into_iter().map(|d| d.join(cmd)).find(|p| p.is_file())
+}
+
+/// The link stage: `rho build` links with `ld.lld` directly (plan §18.2
+/// stage 5; no C driver fallback remains at the §18 exit), and emits
+/// in-process (no `llc` on PATH either, §18.2 stage 4).
+fn link_available() -> bool {
+    press::linker::find_ld_lld().is_some()
 }
 
 fn node_available() -> bool {
-    let libnode = Command::new("gcc")
-        .arg("-print-file-name=libnode.so")
-        .output()
-        .ok()
-        .map(|o| {
-            let name = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            !name.is_empty() && Path::new(&name).exists()
-        })
-        .unwrap_or(false);
-    locate("llc").is_some()
-        && locate("gcc").is_some()
-        && locate("g++").is_some()
-        && locate("npm").is_some()
-        && Path::new("/usr/include/node/node.h").exists()
-        && libnode
+    // The node shim is a Rust staticlib hosting a `node` child
+    // (src/backends/node, §18.4): cargo builds it and the child needs a node
+    // binary, so no libnode headers or `g++`.
+    link_available()
+        && locate("cargo").is_some()
+        && (locate("node").is_some() || locate("nodejs").is_some())
 }
 
 fn valid_java_home(path: &Path) -> bool {
@@ -67,10 +63,10 @@ fn find_java_home() -> Option<PathBuf> {
 }
 
 fn jvm_available() -> bool {
-    locate("llc").is_some()
-        && locate("gcc").is_some()
-        && locate("g++").is_some()
-        && find_java_home().is_some()
+    // The jvm shim is a Rust staticlib declaring JNI by hand
+    // (src/backends/jvm, §18.4): cargo builds it, so no `g++` — but libjvm
+    // must still be linkable through ${JAVA_HOME}.
+    link_available() && locate("cargo").is_some() && find_java_home().is_some()
 }
 
 fn library_present(prefix: &str) -> bool {
@@ -113,9 +109,10 @@ fn header_dir_with(prefix: &str, file: &str) -> bool {
 }
 
 fn python_available() -> bool {
-    locate("llc").is_some()
-        && locate("gcc").is_some()
-        && locate("g++").is_some()
+    // The python shim is a Rust staticlib hosting a `python3` child
+    // (src/backends/python, §18.4): cargo builds it, so no `g++`.
+    link_available()
+        && locate("cargo").is_some()
         && locate("python3").is_some()
         // `rho` checks the same command before installing into the global
         // Python environment, so a Python without pip cannot build these tests.
@@ -139,34 +136,35 @@ fn env_include_override(var: &str) -> bool {
 }
 
 fn ruby_available() -> bool {
-    locate("llc").is_some()
-        && locate("gcc").is_some()
-        && locate("g++").is_some()
+    // The ruby shim is a Rust staticlib declaring the CRuby C API by hand
+    // (src/backends/ruby, §18.4): cargo builds it, so no `g++` and no Ruby
+    // headers — but libruby must still be linkable through ${RUBY_LDFLAGS}.
+    link_available()
+        && locate("cargo").is_some()
         && locate("ruby").is_some()
-        && (env_include_override("RUBY_CFLAGS")
-            || (header_dir_with("ruby-", "ruby.h") && library_present("libruby")))
+        && (env_include_override("RUBY_CFLAGS") || library_present("libruby"))
 }
 
 fn lua_available() -> bool {
-    locate("llc").is_some()
-        && locate("gcc").is_some()
-        && locate("g++").is_some()
+    // The lua shim is a Rust staticlib (src/backends/lua, §18.4): cargo builds
+    // it, so no `g++` — but the Lua C headers/library are still consumed.
+    link_available()
+        && locate("cargo").is_some()
         && (env_include_override("LUA_CFLAGS")
             || (header_dir_with("lua5.", "lua.h") && library_present("liblua5.")))
 }
 
 fn wasmtime_available() -> bool {
-    locate("llc").is_some()
-        && locate("gcc").is_some()
-        && locate("g++").is_some()
-        && (env_include_override("WASMTIME_CFLAGS")
-            || (header_dir_with("wasmtime", "wasmtime.h") && library_present("libwasmtime")))
+    // The wasm shim embeds the wasmtime engine as a Rust crate
+    // (src/backends/wasm, §18.4): cargo builds it, so no libwasmtime C
+    // library, headers or `g++`.
+    link_available() && locate("cargo").is_some()
 }
 
 fn worker_available() -> bool {
-    locate("llc").is_some()
-        && locate("gcc").is_some()
-        && locate("g++").is_some()
+    // The worker shim is a self-contained Rust staticlib (src/backends/worker,
+    // §18.4): cargo builds it, no `g++`.
+    link_available() && locate("cargo").is_some()
 }
 
 struct Project {
@@ -187,16 +185,9 @@ fn build_project_with_env(source: &str, vars: &[(&str, &str)]) -> Project {
     fs::create_dir_all(dir.join("pressSRC")).expect("create pressSRC");
     fs::write(dir.join("pressSRC/main.pressl"), source).expect("write main.pressl");
 
-    let mut path = std::env::var("PATH").unwrap_or_default();
-    if let Some(llc) = locate("llc") {
-        if let Some(parent) = llc.parent() {
-            path = format!("{}:{}", parent.display(), path);
-        }
-    }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rho"));
     cmd.arg("build")
         .current_dir(&dir)
-        .env("PATH", path)
         // Keep concurrent end-to-end tests from sharing global manifests or
         // compiled shim objects.
         .env("PRESS_RHO_HOME", dir.join(".rho"));
@@ -395,10 +386,64 @@ count(1000000, 0)
     );
 }
 
+/// §3.4 D2 gate: `spawn` fan-out whose workers call `@lua` must run truly
+/// concurrently — the Lua shim serializes on its `Mutex<Runtime>`, so
+/// parallel threads queue instead of racing the single `lua_State`.
+/// `spawn` takes ONE argument, so each thread gets a pair array
+/// `[shared, slot]`; 8 threads run concurrently (all spawned before any
+/// join), each doing 10k locked `inc` crossings into its own shared slot.
+/// The exact total 80000 proves no call was lost or torn.
+#[test]
+fn lua_spawn_fanout_serializes_on_shim_lock() {
+    if !lua_available() {
+        eprintln!("skipping: Lua development toolchain not available");
+        return;
+    }
+    let project = build_project(
+        r#"steal( lib @ lua "true" )
+def work(a)(if(get(get(a, 0), get(a, 1)) < 10000)(set(get(a, 0), get(a, 1), inc(get(get(a, 0), get(a, 1)))) + work(a))else(0))
+def fan(shared, pairs, threads, k)(
+  if(k < 1)(0)
+  else(set(get(pairs, k), 0, shared) + set(get(pairs, k), 1, k) + set(threads, k, spawn(work, get(pairs, k))) + fan(shared, pairs, threads, k - 1)))
+def joinall(threads, k)(
+  if(k < 1)(0)
+  else(join(get(threads, k)) + joinall(threads, k - 1)))
+def sum8(a)(get(a, 1) + get(a, 2) + get(a, 3) + get(a, 4) + get(a, 5) + get(a, 6) + get(a, 7) + get(a, 8))
+update shared = arr(9)
+update pairs = arr(9)
+update threads = arr(9)
+set(pairs, 1, arr(2))
+set(pairs, 2, arr(2))
+set(pairs, 3, arr(2))
+set(pairs, 4, arr(2))
+set(pairs, 5, arr(2))
+set(pairs, 6, arr(2))
+set(pairs, 7, arr(2))
+set(pairs, 8, arr(2))
+fan(shared, pairs, threads, 8)
+joinall(threads, 8)
+sum8(shared)
+"#,
+    );
+    let run = Command::new(&project.binary).output().expect("run press");
+    assert!(run.status.success(), "press exited with {:?}", run.status);
+    let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+    assert!(
+        stdout.contains("80000"),
+        "fan-out total wrong (lost/torn calls?): {}",
+        stdout.trim()
+    );
+    assert!(
+        run.stderr.is_empty(),
+        "shim lock panicked or logged: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
 #[test]
 fn missing_shim_is_an_error_not_a_crash() {
-    if locate("llc").is_none() || locate("gcc").is_none() {
-        eprintln!("skipping: llc/gcc not available");
+    if !link_available() {
+        eprintln!("skipping: no linker (ld.lld or gcc) available");
         return;
     }
     let (stdout, _) = run_final(r#"steal( lib @ custom "true" )"#, "foo(1)");
