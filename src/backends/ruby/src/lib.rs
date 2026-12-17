@@ -68,7 +68,6 @@ extern "C" {
     fn rb_float_new(d: f64) -> VALUE;
     fn rb_str_new_cstr(s: *const c_char) -> VALUE;
     fn rb_str_new(s: *const c_char, len: i64) -> VALUE;
-    fn rb_str_bytesize(str: VALUE) -> VALUE;
     fn rb_num2long(val: VALUE) -> i64;
     fn rb_string_value_ptr(v: *mut VALUE) -> *mut c_char;
     fn rb_string_value_cstr(v: *mut VALUE) -> *mut c_char;
@@ -197,7 +196,12 @@ fn from_ruby(rt: &mut Runtime, out: *mut press_val, value: VALUE) -> press_statu
         if ptr.is_null() {
             return PRESS_STATUS_ERR;
         }
-        let len = unsafe { rb_num2long(rb_str_bytesize(v)) };
+        // `rb_str_bytesize` is not a stable exported symbol across Ruby
+        // versions (static in several releases), so ask the object itself via
+        // the exported `bytesize` method instead.
+        let bytesize_id = unsafe { rb_intern(b"bytesize\0".as_ptr() as *const c_char) };
+        let len_val = unsafe { rb_funcallv(v, bytesize_id, 0, std::ptr::null()) };
+        let len = unsafe { rb_num2long(len_val) };
         let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len.max(0) as usize) };
         if !out.is_null() {
             unsafe { *out = press_string_value(bytes) };
