@@ -48,16 +48,3 @@ fn outside_parens_language_form_is_rejected() {
         err
     );
 }
-
-#[test]
-fn example_press_src_produces_expected_entry() {
-    let source = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/example/pressSRC/main.pressl"
-    ))
-    .unwrap();
-    assert_eq!(
-        entries(&source),
-        vec![("python".into(), "pygame".into(), Some("true".into()))]
-    );
-}

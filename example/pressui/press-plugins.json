@@ -1,8 +1,0 @@
-{
-  "plugins": {
-    "pressui": {
-      "version": "0.1.0",
-      "sha256": "e7dc5a8550991b6efe8f13593b24bca50dcc7db780d1acfc2fcf26c1ae8dc38e"
-    }
-  }
-}
