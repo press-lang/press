@@ -3,6 +3,46 @@ pub(super) fn project_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+/// Create the starter project layout in `root`: `pressSRC/main.pressl` and
+/// an empty `rho.list`. Refuses if any of the project files already exist.
+pub(super) fn init_project(root: &Path) -> Result<(), String> {
+    let src_dir = root.join("pressSRC");
+    let main_file = src_dir.join("main.pressl");
+    let rho_list = root.join("rho.list");
+    for path in [&src_dir, &root.join("main.pressl"), &rho_list] {
+        if path.exists() {
+            return Err(format!(
+                "refusing to initialise: {} already exists",
+                path.display()
+            ));
+        }
+    }
+    fs::create_dir(&src_dir)
+        .map_err(|e| format!("failed to create {}: {e}", src_dir.display()))?;
+    fs::write(&main_file, "print(\"hello, press\")\n")
+        .map_err(|e| format!("failed to write {}: {e}", main_file.display()))?;
+    let text = serde_json::to_string_pretty(&RhoList::new())
+        .map_err(|e| format!("failed to serialize rho.list: {e}"))?;
+    fs::write(&rho_list, text)
+        .map_err(|e| format!("failed to write {}: {e}", rho_list.display()))?;
+    Ok(())
+}
+
+pub(super) fn cmd_init() {
+    let root = project_root();
+    match init_project(&root) {
+        Ok(()) => {
+            println!("initialised press project in {}", root.display());
+            println!("  pressSRC/main.pressl");
+            println!("  rho.list");
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Scan every `.pressl` file anywhere under the project root for
 /// `steal{ lib @ lang ["custom"] }` forms and return a consolidated list.
 pub(super) fn scan_pressl_files(root: &Path) -> Result<Vec<RhoEntry>, String> {

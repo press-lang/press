@@ -46,6 +46,7 @@ fn dispatch(args: &[String]) {
     match args[0].as_str() {
         "help" | "--help" | "-h" => cmd_help(),
         "build" => cmd_build(&args[1..]),
+        "init" => cmd_init(),
         "code" => cmd_code(&args[1..]),
         "manage" => cmd_manage(&args[1..]),
         other => {
@@ -60,6 +61,12 @@ fn print_usage() {
     println!("rho - build and manage press projects");
     println!();
     println!("Usage:");
+    println!(
+        "  rho init            Create the project layout (pressSRC/main.pressl and rho.list)"
+    );
+    println!(
+        "                      in the current directory; refuses if they already exist"
+    );
     println!(
         "  rho build           Build the project in the current directory (pressSRC/main.pressl,"
     );
@@ -78,7 +85,7 @@ fn print_usage() {
     println!("                      in a terminal, type the prompt in a full-screen prompt view");
     println!("  rho help            Show this guide");
     println!("  rho manage          Manage plugins and language environments (interactive TUI, needs a terminal and the system password)");
-    println!("  rho                 (in a terminal) Choose build, manage, or help from a menu");
+    println!("  rho                 (in a terminal) Choose init, build, code, manage, or help from a menu");
     println!();
     println!("Manage:");
     println!(
@@ -165,6 +172,28 @@ mod tests {
             dir_entry.is_none(),
             "a directory lets the build find its entry"
         );
+
+        fs::remove_dir_all(root).expect("remove test project");
+    }
+
+    #[test]
+    fn init_creates_project_files_and_refuses_to_overwrite() {
+        let root = std::env::temp_dir().join(format!(
+            "press_rho_init_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).expect("create root");
+
+        init_project(&root).expect("first init");
+        assert!(root.join("pressSRC/main.pressl").is_file());
+        assert!(root.join("rho.list").is_file());
+
+        let err = init_project(&root).expect_err("second init must refuse");
+        assert!(err.contains("already exists"), "{err}");
 
         fs::remove_dir_all(root).expect("remove test project");
     }

@@ -9,7 +9,12 @@ pub(super) struct MenuCommand {
     description: &'static str,
 }
 
-pub(super) const COMMANDS: [MenuCommand; 4] = [
+pub(super) const COMMANDS: [MenuCommand; 5] = [
+    MenuCommand {
+        name: "init",
+        arg: None,
+        description: "Create the project layout (pressSRC/main.pressl and rho.list)",
+    },
     MenuCommand {
         name: "build",
         arg: None,

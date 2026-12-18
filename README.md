@@ -80,6 +80,7 @@ In a terminal, `rho build` shows a progress view: each stage has a spinner, then
 
 | Command | What it does |
 |---------|--------------|
+| `rho init` | Create the starter project layout in the current directory: `pressSRC/main.pressl` and an empty `rho.list`. Refuses to run if `pressSRC`, `main.pressl`, or `rho.list` already exists. |
 | `rho build [<path>] [--json]` | Build a project. `<path>` is its `main.pressl` or its directory; with no path, the current directory (`pressSRC/main.pressl`, or `main.pressl`). Failures print one JSON object to stderr. Scans `.pressl` files for `steal()`/`use()`, writes `rho.list` and `pressINDEX/`, installs or reuses the language libraries in the global store (`$HOME/.rho`, or `$PRESS_RHO_HOME`), compiles the needed shims/plugins, and links `./press` via LLVM. |
 | `rho code [<prompt>]` | Write Press code with a coding agent. In a terminal with no prompt argument, a prompt screen takes the request and lets you pick a detected agent (Tab). Rho writes `press-dictionary.md` (Press syntax, native builtins and the installed plugins) in the project root and starts the agent with a prompt that names that file. With a prompt argument, `RHO_AGENT` picks the agent and the first supported agent is used otherwise. |
 | `rho help` | Show the usage guide (`rho --help` / `rho -h` work too). |
