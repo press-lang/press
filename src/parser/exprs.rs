@@ -28,13 +28,18 @@ pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     }
     let inner = &after_open[..close];
     let segments: Vec<&str> = inner.split(';').collect();
-    if segments.len() < 2 {
-        return Err("Expected bindings and body in let".to_string());
-    }
-    let body_str = segments.last().unwrap().trim();
-    let (body_expr, _) = parse_expr(body_str, 0)?;
+    // `let( bindings )` with no body is a statement form: at top level it
+    // binds the names for the following statements. Inside other expressions
+    // it yields null.
+    let (body_expr, binding_segments) = if segments.len() < 2 {
+        (Expr::Null, &segments[..])
+    } else {
+        let body_str = segments.last().unwrap().trim();
+        let (body_expr, _) = parse_expr(body_str, 0)?;
+        (body_expr, &segments[..segments.len() - 1])
+    };
     let mut bindings = Vec::new();
-    for seg in segments[..segments.len() - 1].iter() {
+    for seg in binding_segments.iter() {
         let seg = seg.trim();
         if seg.is_empty() {
             continue;

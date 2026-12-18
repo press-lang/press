@@ -204,7 +204,7 @@ let( x = 3; x )
 let( a, b = 5; a )
 ```
 
-The form is `let( bindings; body )` where bindings are separated by `;` and the last expression is the body. A binding can be `name = default` or just `name`.
+The form is `let( bindings; body )` where bindings are separated by `;` and the last expression is the body. A binding can be `name = default` or just `name`. At top level, `let( bindings )` without a body binds the names for the statements that follow it.
 
 `update name = value` introduces a mutable variable, and a later `update` of the
 same name replaces its value:

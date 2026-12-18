@@ -78,6 +78,10 @@ impl Analysis {
                 body_lines.push(expr);
             }
         }
+        // A top-level `let(x = ...)` with no body is a statement binding:
+        // wrap the following top-level statements in its scope so `x` is
+        // visible to them.
+        body_lines = fold_top_level_lets(body_lines);
         // Part 7: resolve the ecosystem once, not per call. Bare `name(args)`
         // calls that name a stolen library member (or alias) are rewritten to
         // explicit `ForeignCall`s here, through the same `resolve` pass the
@@ -480,4 +484,41 @@ fn visit_calls(
         | Expr::Use { .. }
         | Expr::Import { .. } => {}
     }
+}
+
+/// Fold top-level bodyless `let(...)` statements so each one scopes the
+/// statements that follow it. `let(x = 10)` followed by `if(...)` becomes
+/// `let(x = 10; if(...))`.
+fn fold_top_level_lets(lines: Vec<Expr>) -> Vec<Expr> {
+    let mut out = Vec::new();
+    let mut iter = lines.into_iter();
+    while let Some(expr) = iter.next() {
+        if let Expr::Let { bindings, body } = expr {
+            if matches!(*body, Expr::Null) {
+                let rest: Vec<Expr> = iter.collect();
+                let body = if rest.is_empty() {
+                    Expr::Null
+                } else {
+                    let mut rest = fold_top_level_lets(rest);
+                    if rest.len() == 1 {
+                        rest.pop().unwrap()
+                    } else {
+                        Expr::Block(rest)
+                    }
+                };
+                out.push(Expr::Let {
+                    bindings,
+                    body: Box::new(body),
+                });
+                return out;
+            }
+            out.push(Expr::Let {
+                bindings,
+                body,
+            });
+        } else {
+            out.push(expr);
+        }
+    }
+    out
 }

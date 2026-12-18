@@ -74,7 +74,9 @@ let( a, b = 5; a )
 ```
 
 The form is `let( bindings; body )`: bindings are separated by `;` and the
-last expression is the body. A binding is `name = value` or just `name`.
+last expression is the body. A binding is `name = value` or just `name`. At
+top level, `let( bindings )` without a body binds the names for the
+following statements.
 
 Mutable state uses `update name = value`; a later `update` of the same name
 replaces the value.

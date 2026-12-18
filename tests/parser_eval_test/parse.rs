@@ -131,10 +131,17 @@ fn test_parse_let_binding_without_default() {
 }
 
 #[test]
-fn test_parse_let_empty_body_errors() {
-    let result = parse_let("let(x=3)", 0);
-    assert!(result.is_err());
-    assert!(result.unwrap_err().contains("bindings and body"));
+fn test_parse_let_without_body_is_statement_form() {
+    let (expr, _) = parse_let("let(x=3)", 0).expect("parse_let failed");
+    match expr {
+        Expr::Let { bindings, body } => {
+            assert_eq!(bindings.len(), 1);
+            assert_eq!(bindings[0].name, "x");
+            assert_eq!(bindings[0].default.as_ref().unwrap(), &Expr::Number(3.0));
+            assert_eq!(*body, Expr::Null);
+        }
+        _ => panic!("unexpected expr variant"),
+    }
 }
 
 #[test]
