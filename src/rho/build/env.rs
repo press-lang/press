@@ -250,6 +250,10 @@ pub(crate) fn locate_shim_source(root: &Path, relative: &str) -> Option<PathBuf>
     if let Ok(exe) = std::env::current_exe() {
         bases.extend(exe.ancestors().take(5).map(Path::to_path_buf));
     }
+    // The checkout the binary was built from. An installed binary (for
+    // example /usr/bin/rho) has no checkout above it, so this is the only
+    // place the registry shim sources can be found.
+    bases.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     bases
         .into_iter()
         .map(|base| base.join(rel))
@@ -267,6 +271,9 @@ pub(crate) fn locate_shim_dir(root: &Path, relative: &str) -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         bases.extend(exe.ancestors().take(6).map(Path::to_path_buf));
     }
+    // Same fallback as `locate_shim_source`: the checkout the binary was
+    // built from, for installed binaries with no checkout above them.
+    bases.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     bases
         .into_iter()
         .map(|base| base.join(rel))
