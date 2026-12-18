@@ -12,7 +12,7 @@ pub struct InstallSource {
     pub manifest_path: PathBuf,
 }
 
-/// What `rho manage plugins install` would write, computed without running anything.
+/// What installing a plugin would write, computed without running anything.
 #[derive(Debug, Clone)]
 pub struct InstallPlan {
     pub manifest: PluginManifest,
@@ -62,7 +62,7 @@ pub fn locate_manifest(path: &Path) -> Result<InstallSource, String> {
 }
 
 /// Read and validate a manifest and its payload. Nothing is written and nothing
-/// is run; this is also what `rho manage plugins install` reports.
+/// is run; this is also what the plugin manager reports.
 pub fn plan_install(store: &EnvironmentStore, path: &Path) -> Result<InstallPlan, String> {
     let source = locate_manifest(path)?;
     let text = fs::read_to_string(&source.manifest_path)
@@ -144,7 +144,7 @@ pub fn describe_install(plan: &InstallPlan) -> String {
     out.push_str(&format!(
         "\nInstalling means rho will run this executable to check it, and every Press\n\
          program that calls @{tag} will run it as a child process. It is not sandboxed.\n\
-         Install it from the `rho manage plugins` manager, which asks before running anything.\n",
+         Install it from the `rho manage` plugin manager, which asks before running anything.\n",
         tag = plan.manifest.tag
     ));
     out
@@ -168,7 +168,7 @@ pub fn install(
     }
     if plan.replaces && !force {
         return Err(format!(
-            "plugin {} {} is already installed at {}; replace it from `rho manage plugins`",
+            "plugin {} {} is already installed at {}; replace it from `rho manage`",
             plan.manifest.tag,
             plan.manifest.version,
             display(&plan.target_dir)
@@ -233,7 +233,7 @@ pub(super) fn install_staged(plan: &InstallPlan, staging: &Path) -> Result<Insta
         .map_err(|e| format!("plugin {tag}: failed to copy the executable: {e}"))?;
     set_executable_bit(&staged_exe, tag)?;
     // The staged manifest is the validated model, not the author's text: it is
-    // what later builds and `rho manage plugins inspect` read.
+    // what later builds and the plugin manager read.
     fs::write(staging.join(MANIFEST_FILE), plan.manifest.to_json())
         .map_err(|e| format!("plugin {tag}: failed to write the staged manifest: {e}"))?;
 

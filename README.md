@@ -133,9 +133,8 @@ layout and `egui-wgpu` for the crystal surface shader. Canonical source is the
 (D4 plugin-only decision, confirmed rev 15; the deprecated built-in
 `press/pressui/` crate was deleted in rev 16 — no duplicate remains).
 Install with
-`rho manage plugins` (the install happens in the interactive manager; the CLI
-`rho manage plugins install <dir>` only prints the install plan), then pinned
-with `rho manage plugins pin pressui 0.1.0`; see
+`rho manage` in a terminal (the plugin manager asks before installing), then
+pin pressui in `press-plugins.json`; see
 [`example/pressui/`](example/pressui/) for the build flow.
 
 A UI is a zero-argument view function. The function is declarative: it
@@ -309,8 +308,7 @@ inc(41)@python   // explicit override; requires steal(... @ python) above
 - Foreign names are resolved once per module by `src/resolve.rs`, shared by codegen and the interpreter, so a call is bound at compile time instead of carrying an `@language` annotation to every site.
 - `rho build` also writes `pressINDEX/<language>/<library>.json` member lists (there is no separate index command); the resolver uses them for `use()` members and "did you mean" errors.
 - `rho build` generates `rho.list` from `.pressl` files, installs missing libraries into the global sandbox under `$HOME/.rho/<language>/`, reuses libraries already installed there, compiles the required shims, and builds the project through LLVM. It returns the executable path on success, or an error on failure.
-- `rho manage env path <language>` prints a language's global environment directory.
-- `rho manage` (in a terminal) opens a chooser for plug-ins and language environments. The environment manager can inspect installed languages, clear one language, or clear every language environment. Move with `↑`/`↓`, press `d` to clear the selected language, `a` to clear all, `r` to refresh, and `q` to quit; clearing asks for confirmation. Non-interactive equivalents are `rho manage env list`, `rho manage env clear <language>|--all`, and `rho manage env path <language>`. Plug-ins are managed the same way: `rho manage plugins list|inspect|remove|pin|unpin`, and `rho manage plugins install <dir>` shows the install plan (installation itself happens only in the interactive manager).
+- `rho manage` (in a terminal) opens a chooser for plug-ins and language environments. The environment manager can inspect installed languages, clear one language, or clear every language environment. Move with `↑`/`↓`, press `d` to clear the selected language, `a` to clear all, `r` to refresh, and `q` to quit; clearing asks for confirmation. It is interactive only and takes no arguments; there are no non-interactive subcommands.
 
 ## Project layout
 
@@ -378,7 +376,7 @@ never reaches the host as a crash.
 
 - `src/main.rs` — presslang REPL (expression subset)
 - `src/rho.rs` — `rho` binary (`build`, `help`, `manage`, and the no-argument chooser)
-- `src/rho_plugin.rs` — `rho manage plugins` subcommands (`install`, `list`, `inspect`, `remove`, `pin`, `unpin`)
+- `src/rho_plugin.rs` — pin hint shown by the interactive plugin manager
 - `src/rho_ui.rs` — ratatui views for `rho`: the build progress log, the build/manage/help chooser, the manage chooser, and the plugin/environment managers
 - `src/plugins.rs` — plugin discovery, install plans, pinning, and the installed-plugin store
 - `src/codegen.rs` — LLVM codegen: NaN-boxed values, unboxed locals, native arrays, foreign calls
@@ -503,8 +501,6 @@ Test files:
 - `tests/rho_test.rs` — `rho` scanner and `rho.list` output
 - `tests/shim_test.rs` — one backend per shim: numeric call, string call, exception-to-error, and a 10⁶-crossing loop; tests skip when a runtime's development files are absent. Point `LUA_CFLAGS`, `RUBY_CFLAGS` or `WASMTIME_CFLAGS` at a non-system prefix (the value must contain an `-I`) and the matching tests   run against those files instead.
 - `tests/import_all_languages_test.rs` — imports every language in `ecosystems/`: checks the compiled registry matches the on-disk TOML files exactly, then parses, resolves, `rho`-scans and LLVM-compiles `steal( lib @ <language> )` for each primary key, alias and `use()` spelling. Adding a language file without embedding it in `environment_languages()` fails this test.
-- `tests/plugin_test.rs` — plugin install plans, pinning (`press-plugins.json`), and the `rho manage plugins` / `rho manage env` CLI surface.
-- `tests/environment_cli_test.rs` — `rho manage env list|clear|path` against a temporary `PRESS_RHO_HOME`.
 - `tests/wasm_lower_test.rs` — the WASM→LLVM lane (§4): differential vs Node on hand-written fixtures, WASI capability gate, multi-result ABI stub, and the §21.5 `wasm-smith` fuzz gate; skips when `wat2wasm`/`node`/`rustc` are absent.
 - `tests/arc_test.rs` — `--arc` retain/release behaviour, immortal literals, ATOMIC selection under `spawn`, bounded RSS.
 

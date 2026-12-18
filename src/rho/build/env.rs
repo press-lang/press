@@ -169,12 +169,13 @@ pub(crate) fn resolve_plugins(
         let lowered = tag.to_ascii_lowercase();
         if installed_tags.contains_key(&lowered) && lock.pinned(&lowered).is_none() {
             return Err(format!(
-                "plugin `{tag}` (version {}) is installed but not pinned in {}; run `rho manage plugins \
-                 pin {} {}`",
+                "plugin `{tag}` (version {}) is installed but not pinned in {}; \
+                 pin {} {} in {}",
                 installed_tags[&lowered],
                 press::plugins::LOCK_FILE,
                 tag,
-                installed_tags[&lowered]
+                installed_tags[&lowered],
+                press::plugins::LOCK_FILE
             ));
         }
     }

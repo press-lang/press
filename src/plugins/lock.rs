@@ -179,15 +179,15 @@ impl PluginLock {
         let lowered = tag.to_ascii_lowercase();
         let pin = self.plugins.get(&lowered).ok_or_else(|| {
             format!(
-                "plugin `{tag}` is used by this project but not pinned in {LOCK_FILE}; run `rho \
-                 plugin pin {tag} <version>`"
+                "plugin `{tag}` is used by this project but not pinned in {LOCK_FILE}; \
+                 pin it in {LOCK_FILE}"
             )
         })?;
         let plugin = find(store, tag, Some(&pin.version))?;
         if !pin.sha256.is_empty() && plugin.sha256 != pin.sha256 {
             return Err(format!(
                 "plugin {tag}: pinned digest {} does not match the installed executable ({}); \
-                 install the intended build and re-run `rho manage plugins pin {tag} {}`",
+                 install the intended build and update the pin in {LOCK_FILE} to {}",
                 pin.sha256, plugin.sha256, pin.version
             ));
         }

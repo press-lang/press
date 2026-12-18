@@ -92,7 +92,7 @@ pub fn find(
         }
         found.ok_or_else(|| {
             format!(
-                "plugin `{tag}` is not installed in {}; install it with `rho manage plugins`",
+                "plugin `{tag}` is not installed in {}; install it with `rho manage`",
                 display(&store.plugins_dir())
             )
         })?
@@ -106,7 +106,7 @@ pub fn find(
     };
     if versions.is_empty() {
         return Err(format!(
-            "plugin `{tag}` is not installed in {}; install it with `rho manage plugins`",
+            "plugin `{tag}` is not installed in {}; install it with `rho manage`",
             display(&store.plugins_dir())
         ));
     }
@@ -115,7 +115,7 @@ pub fn find(
         let dir = plugin_dir(store, &actual_tag, v);
         if !dir.is_dir() {
             return Err(format!(
-                "plugin `{tag}` version {v} is not installed in {} (install it with `rho manage plugins`)",
+                "plugin `{tag}` version {v} is not installed in {} (install it with `rho manage`)",
                 display(&dir)
             ));
         }
@@ -125,8 +125,7 @@ pub fn find(
         return Ok(found.pop().expect("length 1"));
     }
     Err(format!(
-        "plugin `{tag}` has several installed versions ({}); pin one with `rho manage plugins pin {tag} \
-         <version>`",
+        "plugin `{tag}` has several installed versions ({}); pin one in {LOCK_FILE}",
         versions.join(", ")
     ))
 }
@@ -167,7 +166,7 @@ pub fn remove(
         fs::remove_dir_all(&dir).map_err(|e| format!("failed to remove {}: {e}", display(&dir)))?;
         removed.push(dir);
     }
-    // Leave no empty tag directory behind, or `rho manage plugins list` would show a tag
+    // Leave no empty tag directory behind, or the plugin list would show a tag
     // with no versions.
     let dir = tag_dir(store, tag);
     if fs::read_dir(&dir)

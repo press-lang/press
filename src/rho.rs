@@ -96,8 +96,7 @@ fn print_usage() {
     println!();
     println!("Examples:");
     println!("  rho build");
-    println!("  rho manage plugins list");
-    println!("  rho manage env clear python");
+    println!("  rho manage");
 }
 
 

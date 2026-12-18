@@ -138,7 +138,7 @@ pub(super) fn check_hello_reply(payload: &[u8], manifest: &PluginManifest) -> Re
 }
 
 /// Read one frame on a worker thread: a plugin that never answers must not
-/// wedge `rho manage plugins install`. On timeout the thread is left holding the pipe
+/// wedge the plugin manager install. On timeout the thread is left holding the pipe
 /// and finishes when the killed child closes it.
 pub(super) fn read_frame_with_timeout(
     stdout: std::process::ChildStdout,
