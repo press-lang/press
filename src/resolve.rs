@@ -59,6 +59,12 @@ const BUILTINS: [&str; 14] = [
     "spawn", "join",
 ];
 
+/// Native press builtins, in declaration order. Public so agent-facing
+/// documentation stays in sync with codegen's builtin dispatch.
+pub fn builtin_names() -> &'static [&'static str] {
+    &BUILTINS
+}
+
 /// Collect every `Steal`/`Use` node in `exprs` (including ones nested in
 /// `def`/`let`/`if`/`loop`/block bodies) and build the module [`Scope`].
 /// `index_dir` is the optional `pressINDEX` root; absent files are ignored.

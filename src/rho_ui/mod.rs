@@ -32,6 +32,7 @@ mod menu;
 mod pager;
 mod plugin_manager;
 mod progress;
+mod prompt;
 
 pub use agent_browser::*;
 pub use environment::*;
@@ -40,6 +41,7 @@ pub use menu::*;
 pub use pager::*;
 pub use plugin_manager::*;
 pub use progress::*;
+pub use prompt::*;
 
 #[cfg(test)]
 mod tests {

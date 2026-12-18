@@ -4,6 +4,7 @@ use press::rho_scan::{collect_foreign_targets_from_files, collect_steals_from_te
 use rayon::prelude::*;
 mod rho_agent;
 mod rho_bridge;
+mod rho_dictionary;
 mod rho_permissions;
 mod rho_plugin;
 mod rho_ui;
@@ -45,6 +46,7 @@ fn dispatch(args: &[String]) {
     match args[0].as_str() {
         "help" | "--help" | "-h" => cmd_help(),
         "build" => cmd_build(&args[1..]),
+        "code" => cmd_code(&args[1..]),
         "manage" => cmd_manage(&args[1..]),
         other => {
             eprintln!("Unknown command: {other}");
@@ -71,6 +73,9 @@ fn print_usage() {
     println!(
         "                      compiles the needed shims/plugins, and links ./press via LLVM."
     );
+    println!("  rho code [<prompt>] Write Press code with a coding agent that reads the Press");
+    println!("                      dictionary (language plus installed plugins); with no prompt");
+    println!("                      in a terminal, type the prompt in a full-screen prompt view");
     println!("  rho help            Show this guide");
     println!("  rho manage          Manage plugins and language environments (interactive TUI, needs a terminal and the system password)");
     println!("  rho                 (in a terminal) Choose build, manage, or help from a menu");
@@ -93,6 +98,8 @@ fn print_usage() {
 mod agent;
 #[path = "rho/build/mod.rs"]
 mod build;
+#[path = "rho/code.rs"]
+mod code;
 #[path = "rho/manage.rs"]
 mod manage;
 #[path = "rho/project.rs"]
@@ -102,6 +109,7 @@ mod toolchains;
 
 use agent::*;
 use build::*;
+use code::*;
 use manage::*;
 use project::*;
 use toolchains::*;

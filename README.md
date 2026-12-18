@@ -1,13 +1,13 @@
 # press
 
-press is a small LLVM-compiled language with a package tool (`rho`) for recording and installing dependencies from other language ecosystems into global language sandboxes. `rho` has just three commands — `rho build`, `rho help`, and `rho manage` (plugins and language environments) — and a chooser menu when run with no arguments. A REPL (`presslang`) is also available for ad-hoc evaluation of the expression subset.
+press is a small LLVM-compiled language with a package tool (`rho`) for recording and installing dependencies from other language ecosystems into global language sandboxes. `rho` has four commands — `rho build`, `rho code` (write Press code with a coding agent), `rho help`, and `rho manage` (plugins and language environments) — and a chooser menu when run with no arguments. A REPL (`presslang`) is also available for ad-hoc evaluation of the expression subset.
 
 ## Binaries
 
 | Binary | Purpose |
 |--------|---------|
 | `presslang` | REPL for ad-hoc evaluation of the press expression subset (interpreter) |
-| `rho` | Package tool with three commands: `rho build`, `rho help`, `rho manage`; run with no arguments for a chooser menu |
+| `rho` | Package tool with four commands: `rho build`, `rho code`, `rho help`, `rho manage`; run with no arguments for a chooser menu |
 | `press_bench` | Benchmark harness used by `bench/run.sh` |
 
 All three binaries are built from this workspace.
@@ -70,21 +70,37 @@ this repo's is [`license/INDEX.md`](license/INDEX.md). The ecosystem
 roadmap and open decisions (D1–D12) are in
 `press-optimisation-and-improvement-plan.md`.
 
-Running `rho` with no arguments in a terminal opens a chooser with just three options — `build`, `manage`, and `help`. Press `/` in the chooser to search your home directory for projects (directories containing `.pressl` files or a `rho.list`), filter the list as you type, and press Enter to run the chosen command inside that project. Choosing `build` searches the whole file system for projects with a `main.pressl`; filter the list and press Enter to build the selected project. Choosing `manage` opens a second chooser for plugins and language environments; the plugin manager searches for plugin directories (ones containing `plugin.json`), Enter shows the install plan and `y` installs it. Outside a terminal, `rho` prints its usage and exits.
+Running `rho` with no arguments in a terminal opens a chooser with just four options — `build`, `code`, `manage`, and `help`. Press `/` in the chooser to search your home directory for projects (directories containing `.pressl` files or a `rho.list`), filter the list as you type, and press Enter to run the chosen command inside that project. Choosing `build` searches the whole file system for projects with a `main.pressl`; filter the list and press Enter to build the selected project. Choosing `manage` opens a second chooser for plugins and language environments; the plugin manager searches for plugin directories (ones containing `plugin.json`), Enter shows the install plan and `y` installs it. Outside a terminal, `rho` prints its usage and exits.
 
 In a terminal, `rho build` shows a progress view: each stage has a spinner, then a ✔ or ✘ with its duration, and the output of the running install or compile command streams into a log pane. Non-terminal runs (such as CI) print the same stages as plain text.
 
 ## Commands
 
-`rho` has exactly three top-level commands:
+`rho` has exactly four top-level commands:
 
 | Command | What it does |
 |---------|--------------|
 | `rho build [<path>] [--json]` | Build a project. `<path>` is its `main.pressl` or its directory; with no path, the current directory (`pressSRC/main.pressl`, or `main.pressl`). Failures print one JSON object to stderr. Scans `.pressl` files for `steal()`/`use()`, writes `rho.list` and `pressINDEX/`, installs or reuses the language libraries in the global store (`$HOME/.rho`, or `$PRESS_RHO_HOME`), compiles the needed shims/plugins, and links `./press` via LLVM. |
+| `rho code [<prompt>]` | Write Press code with a coding agent. In a terminal with no prompt argument, a prompt screen takes the request and lets you pick a detected agent (Tab). Rho writes `press-dictionary.md` (Press syntax, native builtins and the installed plugins) in the project root and starts the agent with a prompt that names that file. With a prompt argument, `RHO_AGENT` picks the agent and the first supported agent is used otherwise. |
 | `rho help` | Show the usage guide (`rho --help` / `rho -h` work too). |
 | `rho manage` | Manage plugins and language environments (details below). |
 
 With no arguments in a terminal, `rho` opens the chooser shown above; outside a terminal it prints the usage guide.
+
+### `rho code`
+
+`rho code` writes Press code with a coding agent. In a terminal, run `rho code`
+with no arguments to open the prompt screen: type the request on the left, read
+the Press dictionary on the right (`↑`/`↓`, `PgUp`/`PgDn` scroll), pick an agent
+with `Tab`, press `Enter` to send, or `Esc` to cancel.
+
+The dictionary lists the Press syntax, the native builtins, and the functions of
+every installed plugin. It is written to `press-dictionary.md` in the project
+root each time, so it changes after a plugin install or removal. Rho then
+starts the agent in the project directory with your request and a rule to read
+that file and check its work with `rho build`. Supported agents are `claude`,
+`codex`, `opencode`, `gemini`, and `aider`; `rho code <prompt>` skips the prompt
+screen and uses `RHO_AGENT` when set.
 
 ### `rho manage`
 
@@ -297,6 +313,7 @@ inc(41)@python   // explicit override
 - `rho.list` — project dependency record, committed to version control like `go.mod` or `Cargo.toml`. `rho build` regenerates it from the `steal()` forms. Each entry is `{"language": "...", "library": "...", "command": null or "..."}`, grouped by language.
 - `pressINDEX/<language>/<library>.json` — member lists written by `rho build` for the resolver (hand-curated files are never overwritten). Generated, and git-ignored.
 - `press`, `press.ll`, `press.o`, and (for plugin projects) `press_plugins_gen.c` — generated by `rho build` in the project root. Git-ignored; `rho.list` and `press-plugins.json` are the committed records.
+- `press-dictionary.md` — the Press language and installed-plugin dictionary written by `rho code`. Generated, and git-ignored.
 
 Language packages are not project files. They live in the global `$HOME/.rho/<language>/` sandbox (or `PRESS_RHO_HOME`), with a per-language manifest recording successful installations.
 

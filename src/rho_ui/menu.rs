@@ -9,11 +9,16 @@ pub(super) struct MenuCommand {
     description: &'static str,
 }
 
-pub(super) const COMMANDS: [MenuCommand; 3] = [
+pub(super) const COMMANDS: [MenuCommand; 4] = [
     MenuCommand {
         name: "build",
         arg: None,
         description: "Find a main.pressl anywhere on the disk, then build it",
+    },
+    MenuCommand {
+        name: "code",
+        arg: None,
+        description: "Type a prompt and have an agent write Press code",
     },
     MenuCommand {
         name: "manage",
