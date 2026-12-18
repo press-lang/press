@@ -73,13 +73,14 @@ pub unsafe extern "C" fn press_shim_python() -> *mut press_shim {
             entry(b"concat\0", entry!(|a: *const press_val, n: u32, o: *mut press_val| call_entry("concat", a, n, o))),
             entry(b"eval\0", entry!(|a: *const press_val, n: u32, o: *mut press_val| call_entry("eval", a, n, o))),
             entry(b"inc\0", entry!(|a: *const press_val, n: u32, o: *mut press_val| call_entry("inc", a, n, o))),
+            entry(b"print\0", entry!(|a: *const press_val, n: u32, o: *mut press_val| call_entry("print", a, n, o))),
             entry(b"raise\0", entry!(|a: *const press_val, n: u32, o: *mut press_val| call_entry("raise", a, n, o))),
             entry(b"release\0", entry!(|a: *const press_val, n: u32, o: *mut press_val| call_entry("release", a, n, o))),
         ]
     };
     static mut DESCRIPTOR: press_shim = press_shim {
         language: b"python\0".as_ptr() as *const c_char,
-        nfns: 6,
+        nfns: 7,
         fns: FUNCTIONS.as_ptr(),
         init: Some(shim_init),
         fini: Some(shim_fini),

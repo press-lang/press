@@ -172,6 +172,20 @@ impl<'ctx> Codegen<'ctx> {
                 self.call_press_plugin(lang_ptr, func_ptr, args_ptr, argc),
             ));
         }
+        // A shim-backed language must be declared with `steal(... @ lang)`
+        // before any of its functions may be called.
+        if crate::ecosystem::resolve_language(language)
+            .map(|def| def.shim.is_some())
+            .unwrap_or(false)
+            && !self
+                .stolen_languages
+                .contains(&crate::resolve::language_key(language))
+        {
+            return Err(format!(
+                "foreign call `{}()@{}` requires a steal first: add `steal( lib @ {} )` before use",
+                function, language, language
+            ));
+        }
         let cache_key = format!("{}#{}", language, function);
         Ok(Repr::Boxed(self.call_press_foreign(
             func_ptr, lang_ptr, args_ptr, argc, &cache_key,

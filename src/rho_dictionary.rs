@@ -126,7 +126,8 @@ use( requests @ python )
   language environment directory). Commands run with `sh -c`.
 - An alias (`as np`) binds the library under another name.
 - A bare call is resolved once per module from the steals and uses in scope.
-  An explicit suffix still wins: `inc(41)@python`.
+  An explicit suffix still wins, but its language must be stolen first:
+  add `steal( lib @ python )` before calling `inc(41)@python`.
 
 ## Plugin calls
 

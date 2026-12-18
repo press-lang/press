@@ -259,7 +259,7 @@ fn spawn_rejects_thread_targets_that_reach_foreign_calls() {
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
     let err = cg
-        .compile_entry("def f(a) ( inc(a)@ruby )\nupdate t = spawn(f, 1)\njoin(t)\n")
+        .compile_entry("steal( lib @ ruby )\ndef f(a) ( inc(a)@ruby )\nupdate t = spawn(f, 1)\njoin(t)\n")
         .expect_err("foreign target must be rejected");
     assert!(err.contains("thread-safe"), "unexpected: {}", err);
     // The rejection names the blocking shim so the fix is obvious (§3.4).
@@ -277,7 +277,7 @@ fn spawn_allows_serialized_shim_targets_under_d2() {
     // parallel-call behaviour is proven end-to-end in shim_test (lua).
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
-    cg.compile_entry("def f(a) ( inc(a)@python )\nupdate t = spawn(f, 1)\njoin(t)\n")
+    cg.compile_entry("steal( lib @ python )\ndef f(a) ( inc(a)@python )\nupdate t = spawn(f, 1)\njoin(t)\n")
         .expect("serialized (@python) spawn target must compile under D2");
 }
 
@@ -423,7 +423,7 @@ fn foreign_calls_get_per_site_cache_slots() {
     // private cache global; repeat calls to the same target share one slot.
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
-    cg.compile_entry("steal( random @ py )\nrandom(1, 10)@py\nrandom(2, 3)@py\nother(4)@js\n")
+    cg.compile_entry("steal( random @ py )\nsteal( other @ js )\nrandom(1, 10)@py\nrandom(2, 3)@py\nother(4)@js\n")
         .expect("compile_entry failed:");
     let ir = cg.module().print_to_string().to_string();
     // Two distinct targets -> two cache globals.

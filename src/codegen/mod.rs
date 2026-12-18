@@ -112,6 +112,8 @@ pub struct Codegen<'ctx> {
     function_returns: HashMap<String, ReprKind>,
     /// Functions whose parameters and return are all numeric use an f64 ABI.
     numeric_functions: HashMap<String, bool>,
+    /// Canonical language keys declared by `steal()`/`use()` in this module.
+    stolen_languages: BTreeSet<String>,
     /// Function currently being compiled, for `return` lowering.
     current_fn: Option<String>,
     /// Stack of module paths currently being imported, for cycle detection.

@@ -21,6 +21,14 @@
 use crate::expr::Expr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+/// Canonical, case-folded key for a language tag (`py` -> `python`).
+/// Unknown custom tags keep their lowercased spelling.
+pub fn language_key(language: &str) -> String {
+    crate::ecosystem::resolve_language(language)
+        .map(|def| def.key.to_ascii_lowercase())
+        .unwrap_or_else(|_| language.to_ascii_lowercase())
+}
+
 /// Where a resolved name points.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {

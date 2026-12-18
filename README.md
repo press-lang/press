@@ -296,11 +296,11 @@ use( requests @ python )        // bring a library's members into scope
 
 A bare call is resolved once per module against the steals and uses in scope;
 the ecosystem is no longer repeated on every call. An explicit suffix still
-wins when inference would be ambiguous:
+wins when inference would be ambiguous, but the language must be stolen first:
 
 ```
 inc(41)          // resolved from the module's steal/use scope
-inc(41)@python   // explicit override
+inc(41)@python   // explicit override; requires steal(... @ python) above
 ```
 
 ## What it does

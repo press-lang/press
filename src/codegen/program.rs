@@ -6,6 +6,7 @@ impl<'ctx> Codegen<'ctx> {
         self.param_kinds = analysis.param_kinds.clone();
         self.function_returns = analysis.function_returns.clone();
         self.numeric_functions = analysis.numeric_functions.clone();
+        self.stolen_languages = analysis.stolen_languages.clone();
         self.arc_atomic = analysis.arc_atomic;
         self.analysis = Some(analysis);
         // Retain/release and array alloc/set bodies depend on the ARC flag

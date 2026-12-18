@@ -28,6 +28,9 @@ pub struct Analysis {
     pub(crate) function_returns: HashMap<String, ReprKind>,
     /// Functions whose parameters and return are all numeric (f64 ABI).
     pub numeric_functions: HashMap<String, bool>,
+    /// Canonical language keys declared by `steal()`/`use()` in this module.
+    /// Foreign calls into a shim-backed language require an entry here.
+    pub stolen_languages: BTreeSet<String>,
     /// True when any body or top-level expression calls `free(...)`. The
     /// owning codegen unit defines `press_arr_free` eagerly then; other
     /// units only declare it (plan §19.3 option A).
@@ -86,6 +89,12 @@ impl Analysis {
             .collect();
         let scope = crate::resolve::build_scope(&all_exprs, None)
             .map_err(|e| format!("resolve error: {}", e))?;
+        let stolen_languages: BTreeSet<String> = scope
+            .steals
+            .iter()
+            .chain(scope.uses.iter())
+            .map(|s| crate::resolve::language_key(&s.language))
+            .collect();
         if !scope.steals.is_empty() || !scope.uses.is_empty() {
             let mut press = crate::resolve::press_fn_names(&fn_defs);
             for n in crate::resolve::toplevel_bound_names(&body_lines) {
@@ -267,6 +276,7 @@ impl Analysis {
             param_kinds,
             function_returns,
             numeric_functions,
+            stolen_languages,
         })
     }
 }
