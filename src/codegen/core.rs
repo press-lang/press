@@ -44,8 +44,6 @@ impl<'ctx> Codegen<'ctx> {
         // blocks before generated code may refcount them.
         let arc_copy_ty = i8_ptr.fn_type(&[i8_ptr.into(), i32.into()], false);
         let press_arc_copy_cstr = module.add_function("press_arc_copy_cstr", arc_copy_ty, None);
-        let print_ty = void.fn_type(&[i64.into()], false);
-        let press_print = module.add_function("press_print", print_ty, None);
         let truthy_ty = i1.fn_type(&[i64.into()], false);
         let press_truthy = module.add_function("press_truthy", truthy_ty, None);
         let steal_ty = i64.fn_type(
@@ -195,7 +193,6 @@ impl<'ctx> Codegen<'ctx> {
             press_release_local,
             press_release_atomic,
             press_arc_copy_cstr,
-            press_print,
             press_truthy,
             press_steal,
             press_foreign,
@@ -244,7 +241,6 @@ impl<'ctx> Codegen<'ctx> {
         if owns_runtime {
             // press_retain/press_release bodies are built in apply_analysis,
             // once the --arc flag is known (no-op vs real, §20).
-            cg.build_press_print_body();
             cg.build_press_hash_body();
             cg.build_press_truthy_body();
             cg.build_press_steal_body();

@@ -193,12 +193,12 @@ fn test_update_rebinds_existing_variable() {
 }
 
 #[test]
-fn test_print_is_not_a_keyword() {
-    // print() was removed from the language; output comes only from stolen languages.
-    let output = run_repl("print(42)\n");
+fn test_unknown_call_does_not_produce_a_number() {
+    // Output comes only from stolen languages; an unknown call has no special form.
+    let output = run_repl("not_defined(42)\n");
     assert!(
         !output.contains("Number(42"),
-        "print(42) must not produce Number(42), got:\n{}",
+        "not_defined(42) must not produce Number(42), got:\n{}\n",
         output
     );
 }

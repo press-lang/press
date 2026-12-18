@@ -181,12 +181,6 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    pub(super) fn call_press_print(&self, val: IntValue<'ctx>) {
-        self.builder
-            .build_call(self.press_print, &[val.into()], "print")
-            .unwrap();
-    }
-
     pub(super) fn call_press_steal(
         &self,
         lib: PointerValue<'ctx>,

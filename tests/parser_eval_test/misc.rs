@@ -1,12 +1,12 @@
 use super::helpers::*;
 
 #[test]
-fn test_print_is_an_ordinary_call_not_a_keyword() {
-    // `print` has no special syntax; it parses as a plain function call.
-    let (expr, _) = press::parse_expr("print(42)", 0).expect("parse_expr failed");
+fn test_call_is_an_ordinary_expression() {
+    // A call has no special syntax; it parses as a plain function call.
+    let (expr, _) = press::parse_expr("foo(42)", 0).expect("parse_expr failed");
     match expr {
         Expr::FunctionCall(name, args) => {
-            assert_eq!(name, "print");
+            assert_eq!(name, "foo");
             assert_eq!(args, vec![Expr::Number(42.0)]);
         }
         other => panic!("expected FunctionCall, got {:?}", other),

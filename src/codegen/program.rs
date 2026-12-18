@@ -98,15 +98,11 @@ impl<'ctx> Codegen<'ctx> {
             .unwrap_or_default();
         self.builder.position_at_end(main_entry);
         if !body_lines.is_empty() {
-            // The program's final value is its only implicit output; all other
-            // output comes from stolen languages.
-            let mut last = None;
+            // Top-level expressions run for their effects; output comes only
+            // from stolen languages.
             for expr in body_lines.iter() {
-                last = Some(self.compile_expr(expr)?);
+                self.compile_expr(expr)?;
             }
-            let last = last.unwrap();
-            let v = self.as_boxed(last);
-            self.call_press_print(v);
         }
         let mainexit = self.ctx.append_basic_block(main.clone(), "mainexit");
         self.builder.build_unconditional_branch(mainexit).unwrap();

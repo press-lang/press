@@ -19,7 +19,7 @@ pub(super) fn init_project(root: &Path) -> Result<(), String> {
     }
     fs::create_dir(&src_dir)
         .map_err(|e| format!("failed to create {}: {e}", src_dir.display()))?;
-    fs::write(&main_file, "print(\"hello, press\")\n")
+    fs::write(&main_file, "print(\"hello world\")@python\n")
         .map_err(|e| format!("failed to write {}: {e}", main_file.display()))?;
     let text = serde_json::to_string_pretty(&RhoList::new())
         .map_err(|e| format!("failed to serialize rho.list: {e}"))?;

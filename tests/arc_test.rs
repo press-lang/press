@@ -63,7 +63,7 @@ fn arc_and_flag_off_agree_on_array_loop() {
     let dir = temp_project("loop", LOOP_PROGRAM);
     let off = build(&dir, false);
     let on = build(&dir, true);
-    assert_eq!(off, "Number(2.00001e+10)", "flag-off sum");
+    assert_eq!(off, "", "flag-off program must produce no output");
     assert_eq!(on, off, "--arc must not change results");
 
     // Flag off: no ARC allocation calls in the emitted IR. (Declarations of
@@ -154,8 +154,8 @@ fn arc_debug_reports_leaks() {
     assert!(run.status.success(), "the program itself must still succeed");
     let stdout = String::from_utf8_lossy(&run.stdout).trim().to_string();
     assert!(
-        stdout.starts_with("Array(len 1"),
-        "the escaped array must still be intact, got: {stdout}"
+        stdout.is_empty(),
+        "the program must produce no output, got: {stdout}"
     );
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
@@ -189,7 +189,7 @@ spin(2000, 0)\n";
         .output()
         .expect("run built binary");
     assert!(run.status.success());
-    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "Number(2.001e+06)");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "");
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
         !stderr.contains("press arc leak check"),
@@ -217,11 +217,7 @@ fn arc_debug_escaping_let_value_is_not_freed() {
         .output()
         .expect("run built binary");
     assert!(run.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&run.stdout).trim(),
-        "Array(len 2)",
-        "the escaped array must not be poisoned before it is printed"
-    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "");
 }
 
 /// Bounded growth (§20.6): peak RSS of the loop fixture at N and at 10x N

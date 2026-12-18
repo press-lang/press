@@ -135,8 +135,8 @@ fn parallel_codegen_objects_are_job_count_invariant() {
     assert!(run_a.status.success(), "jobs=1 program failed to run");
     assert_eq!(
         String::from_utf8_lossy(&run_a.stdout).trim(),
-        "Number(42)",
-        "parallel-codegen program output wrong"
+        "",
+        "parallel-codegen program must produce no output"
     );
 
     let b = project("jobs4");

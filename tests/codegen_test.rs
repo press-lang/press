@@ -46,91 +46,91 @@ fn run_compiled(source: &str) -> String {
 #[test]
 fn codegen_number_literal() {
     let out = run_compiled("42\n");
-    assert_eq!(out, "Number(42)\n");
+    assert_eq!(out, "");
 }
 
 #[test]
 fn codegen_function_call() {
     let out = run_compiled("def f(x)(x)\nf(5)\n");
-    assert_eq!(out, "Number(5)\n");
+    assert_eq!(out, "");
 }
 
 #[test]
 fn codegen_if_then_else() {
     let out = run_compiled("if(1)(42)else(7)\n");
-    assert_eq!(out, "Number(42)\n");
+    assert_eq!(out, "");
     let out = run_compiled("if(0)(42)else(7)\n");
-    assert_eq!(out, "Number(7)\n");
+    assert_eq!(out, "");
 }
 
 #[test]
 fn codegen_let_binding() {
     let out = run_compiled("let(x = 3; x)\n");
-    assert_eq!(out, "Number(3)\n");
+    assert_eq!(out, "");
 }
 
 #[test]
 fn codegen_loop() {
     let out = run_compiled("loop(0)(42)\n");
-    assert_eq!(out, "Null\n");
+    assert_eq!(out, "");
 }
 
 #[test]
 fn codegen_arithmetic() {
-    assert_eq!(run_compiled("3 + 4\n"), "Number(7)\n");
-    assert_eq!(run_compiled("(2 + 3) * 4\n"), "Number(20)\n");
-    assert_eq!(run_compiled("10 / 4\n"), "Number(2.5)\n");
+    assert_eq!(run_compiled("3 + 4\n"), "");
+    assert_eq!(run_compiled("(2 + 3) * 4\n"), "");
+    assert_eq!(run_compiled("10 / 4\n"), "");
 }
 
 #[test]
 fn codegen_string_literal() {
-    assert_eq!(run_compiled("\"hello\"\n"), "String(\"hello\")\n");
+    assert_eq!(run_compiled("\"hello\"\n"), "");
 }
 
 #[test]
 fn codegen_boolean_and_null() {
-    assert_eq!(run_compiled("true\n"), "Boolean(true)\n");
-    assert_eq!(run_compiled("false\n"), "Boolean(false)\n");
-    assert_eq!(run_compiled("null\n"), "Null\n");
+    assert_eq!(run_compiled("true\n"), "");
+    assert_eq!(run_compiled("false\n"), "");
+    assert_eq!(run_compiled("null\n"), "");
 }
 
 #[test]
 fn codegen_all_main_lines_expression() {
-    // Every top-level expression is evaluated; only the last result is printed.
-    assert_eq!(run_compiled("1 + 1\n2\n"), "Number(2)\n");
+    // Every top-level expression is evaluated; nothing is printed.
+    assert_eq!(run_compiled("1 + 1\n2\n"), "");
 }
 
 #[test]
 fn codegen_function_with_local_let() {
     assert_eq!(
         run_compiled("def f(x)(let(y  = x; y))\nf(9)\n"),
-        "Number(9)\n"
+        ""
     );
 }
 
 #[test]
 fn codegen_negation_of_literal() {
-    assert_eq!(run_compiled("-3\n"), "Number(-3)\n");
+    assert_eq!(run_compiled("-3\n"), "");
 }
 
 #[test]
 fn codegen_negation_of_variable() {
-    assert_eq!(run_compiled("update x = 5\n-x\n"), "Number(-5)\n");
+    assert_eq!(run_compiled("update x = 5\n-x\n"), "");
 }
 
 #[test]
 fn codegen_negation_in_expression() {
-    assert_eq!(run_compiled("-1 + 2\n"), "Number(1)\n");
+    assert_eq!(run_compiled("-1 + 2\n"), "");
 }
 
 #[test]
 fn codegen_double_negation() {
-    assert_eq!(run_compiled("--3\n"), "Number(3)\n");
+    assert_eq!(run_compiled("--3\n"), "");
 }
 
 #[test]
 fn codegen_update_binds_variable() {
-    assert_eq!(run_compiled("update x = 7\nx\n"), "Number(7)\n");
+    assert_eq!(run_compiled("update x = 7\nx\n"), "");
 }
 
 #[test]
@@ -151,11 +151,11 @@ fn codegen_nested_if_in_else() {
     // module fails LLVM verification.
     assert_eq!(
         run_compiled("def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(5,0,10)\n"),
-        "Number(5)\n"
+        ""
     );
     assert_eq!(
         run_compiled("def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(-1,0,10)\n"),
-        "Number(0)\n"
+        ""
     );
 }
 
@@ -163,9 +163,9 @@ fn codegen_nested_if_in_else() {
 fn codegen_if_without_else_nested() {
     assert_eq!(
         run_compiled("if(1)(if(0)(1)else(2))else(3)\n"),
-        "Number(2)\n"
+        ""
     );
-    assert_eq!(run_compiled("if(0)(42)\n"), "Null\n");
+    assert_eq!(run_compiled("if(0)(42)\n"), "");
 }
 
 // ---- ARC-specific cases ---------------------------------------------------
@@ -178,7 +178,7 @@ fn codegen_if_without_else_nested() {
 fn arc_string_returned_from_function() {
     assert_eq!(
         run_compiled("def greet()( \"hi\" )\ngreet()\n"),
-        "String(\"hi\")\n"
+        ""
     );
 }
 
@@ -186,10 +186,10 @@ fn arc_string_returned_from_function() {
 fn arc_string_bound_and_used_twice() {
     // The same binding is read twice; each read retains, the binding releases
     // once at scope exit. A double release here would abort.
-    assert_eq!(run_compiled("let( s = \"abc\"; s )\n"), "String(\"abc\")\n");
+    assert_eq!(run_compiled("let( s = \"abc\"; s )\n"), "");
     assert_eq!(
         run_compiled("def echo(x)( x )\nlet( s = \"xy\"; echo(s) )\n"),
-        "String(\"xy\")\n"
+        ""
     );
 }
 
@@ -198,7 +198,7 @@ fn arc_recursion_with_string_result() {
     // Recursive calls return fresh heap values that must be released exactly once.
     assert_eq!(
         run_compiled("def down(n)(if(n>0)(down(n-1))else(\"done\"))\ndown(8)\n"),
-        "String(\"done\")\n"
+        ""
     );
 }
 
@@ -207,7 +207,7 @@ fn arc_many_temporaries_do_not_crash() {
     // Deeply nested arithmetic allocates and releases many short-lived objects.
     assert_eq!(
         run_compiled("1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10\n"),
-        "Number(55)\n"
+        ""
     );
 }
 
@@ -216,7 +216,7 @@ fn arc_update_rebind_releases_old() {
     // Rebinding a variable drops the previous value's reference.
     assert_eq!(
         run_compiled("update x = 1\nupdate x = 2\nx\n"),
-        "Number(2)\n"
+        ""
     );
 }
 
@@ -225,7 +225,7 @@ fn update_is_carried_across_loop_iterations() {
     // The loop condition must read the value the body wrote last iteration.
     assert_eq!(
         run_compiled("update i = 0\nloop (i < 5) ( update i = i + 1 )\ni\n"),
-        "Number(5)\n"
+        ""
     );
 }
 
@@ -233,12 +233,12 @@ fn update_is_carried_across_loop_iterations() {
 fn update_survives_branches() {
     assert_eq!(
         run_compiled("update x = 0\nif (1) ( update x = 5 ) else ( update x = 9 )\nx\n"),
-        "Number(5)\n"
+        ""
     );
     // A write in one arm must be visible to the loop header after the merge.
     assert_eq!(
         run_compiled("update i = 0\nloop (i < 5) ( if (1) ( update i = i + 1 ) else ( i ) )\ni\n"),
-        "Number(5)\n"
+        ""
     );
 }
 
@@ -249,7 +249,7 @@ fn spawn_and_join_share_state_through_an_array() {
                update t = spawn(work, a)\n\
                join(t)\n\
                get(a, 0)\n";
-    assert_eq!(run_compiled(src), "Number(42)\n");
+    assert_eq!(run_compiled(src), "");
 }
 
 #[test]
@@ -283,30 +283,30 @@ fn spawn_allows_serialized_shim_targets_under_d2() {
 
 #[test]
 fn free_releases_arrays_and_ignores_other_values() {
-    assert_eq!(run_compiled("free(arr(4))\n"), "Null\n");
-    assert_eq!(run_compiled("free(42)\n"), "Null\n");
-    assert_eq!(run_compiled("free(\"not an array\")\n"), "Null\n");
+    assert_eq!(run_compiled("free(arr(4))\n"), "");
+    assert_eq!(run_compiled("free(42)\n"), "");
+    assert_eq!(run_compiled("free(\"not an array\")\n"), "");
 }
 
 #[test]
 fn bit_builtins_lower_inline() {
-    assert_eq!(run_compiled("band(12, 10)\n"), "Number(8)\n");
-    assert_eq!(run_compiled("bor(12, 10)\n"), "Number(14)\n");
-    assert_eq!(run_compiled("bxor(12, 10)\n"), "Number(6)\n");
-    assert_eq!(run_compiled("bnot(0)\n"), "Number(-1)\n");
-    assert_eq!(run_compiled("shl(1, 4)\n"), "Number(16)\n");
-    assert_eq!(run_compiled("shr(-8, 1)\n"), "Number(-4)\n");
+    assert_eq!(run_compiled("band(12, 10)\n"), "");
+    assert_eq!(run_compiled("bor(12, 10)\n"), "");
+    assert_eq!(run_compiled("bxor(12, 10)\n"), "");
+    assert_eq!(run_compiled("bnot(0)\n"), "");
+    assert_eq!(run_compiled("shl(1, 4)\n"), "");
+    assert_eq!(run_compiled("shr(-8, 1)\n"), "");
 }
 
 #[test]
 fn hash_is_stable_and_content_sensitive() {
     assert_eq!(
         run_compiled("hash(\"abc\") == hash(\"abc\")\n"),
-        "Boolean(true)\n"
+        ""
     );
     assert_eq!(
         run_compiled("hash(\"abc\") != hash(\"abd\")\n"),
-        "Boolean(true)\n"
+        ""
     );
 }
 
@@ -314,7 +314,7 @@ fn hash_is_stable_and_content_sensitive() {
 fn update_in_loop_starts_from_its_binding() {
     assert_eq!(
         run_compiled("let(n = 3; update i = n)\nloop (i < 6) ( update i = i + 1 )\ni\n"),
-        "Number(6)\n"
+        ""
     );
 }
 
@@ -385,27 +385,27 @@ fn numeric_functions_use_unboxed_f64_abi() {
 
 #[test]
 fn native_array_alloc_len_get_set() {
-    assert_eq!(run_compiled("update a = arr(5)\nlen(a)\n"), "Number(5)\n");
+    assert_eq!(run_compiled("update a = arr(5)\nlen(a)\n"), "");
     assert_eq!(
         run_compiled("update a = arr(5)\nset(a, 0, 10)\nget(a, 0)\n"),
-        "Number(10)\n"
+        ""
     );
     assert_eq!(
         run_compiled(
             "update a = arr(5)\nset(a, 0, 10)\nset(a, 1, 20)\nget(a, 0) + get(a, 1) + len(a)\n"
         ),
-        "Number(35)\n"
+        ""
     );
 }
 
 #[test]
 fn native_array_oob_get_returns_null() {
-    assert_eq!(run_compiled("update a = arr(2)\nget(a, 99)\n"), "Null\n");
+    assert_eq!(run_compiled("update a = arr(2)\nget(a, 99)\n"), "");
 }
 
 #[test]
-fn native_array_prints_length() {
-    assert_eq!(run_compiled("update a = arr(4)\na\n"), "Array(len 4)\n");
+fn native_array_final_value_produces_no_output() {
+    assert_eq!(run_compiled("update a = arr(4)\na\n"), "");
 }
 
 #[test]
@@ -413,7 +413,7 @@ fn native_array_zero_init() {
     // calloc zeroes the payload, and +0.0 is the specified fill value.
     assert_eq!(
         run_compiled("update a = arr(3)\nget(a, 2)\n"),
-        "Number(0)\n"
+        ""
     );
 }
 
@@ -466,19 +466,19 @@ fn nested_if_in_else_branch_verifies() {
         run_compiled(
             "def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(5, 0, 10)\n"
         ),
-        "Number(5)\n"
+        ""
     );
     assert_eq!(
         run_compiled(
             "def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(0 - 5, 0, 10)\n"
         ),
-        "Number(0)\n"
+        ""
     );
     assert_eq!(
         run_compiled(
             "def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(50, 0, 10)\n"
         ),
-        "Number(10)\n"
+        ""
     );
 }
 

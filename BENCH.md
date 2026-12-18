@@ -27,7 +27,7 @@ cite a delta against this table. The current plan is
 | nbody (100 float steps) | 1,023 | 910 | 1.1x |
 | seq (10^5 recursive sums) | 20,619 | 898 | 23.0x |
 | fannkuch-style count (10^5 steps) | 19,919 | 798 | 25.0x |
-| startup (trivial print) | 804 | 815 | 1.0x |
+| startup (trivial program) | 804 | 815 | 1.0x |
 
 Binary size (compiled `inc` fixture): 16,376 bytes.
 RSS (compiled `inc` fixture): 19,076 KB.
@@ -70,7 +70,7 @@ calls. Date: 2026-11-30T06:38:46+00:00.
 | nbody (100 float steps) | 810 | 788 | 1.03x | 1.26x faster |
 | seq (10^5 recursive sums) | 956 | 834 | 1.15x | 21.56x faster |
 | fannkuch-style count (10^5 steps) | 948 | 817 | 1.16x | 21.01x faster |
-| startup (trivial print) | 821 | 827 | 0.99x | ~same (noise) |
+| startup (trivial program) | 821 | 827 | 0.99x | ~same (noise) |
 
 ## After Parts 4–8 — native arrays, resolver, registry as data
 
@@ -86,7 +86,7 @@ calls) vs `bench/c/seq_arr.c`.
 | seq (10^5 recursive sums) | 896 | 830 | 1.07x |
 | seq_arr (10^5 fill + sum, native arrays) | 1957 | 1611 | **1.21x** |
 | fannkuch-style count (10^5 steps) | 935 | 852 | 1.09x |
-| startup (trivial print) | 830 | 860 | 0.96x |
+| startup (trivial program) | 830 | 860 | 0.96x |
 
 - Part 4 acceptance: `seq_arr` 1.21x C (≤1.3x required), zero foreign calls
   on the array path (no `ForeignCall` nodes; `press_foreign_calls` counter

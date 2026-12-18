@@ -108,7 +108,7 @@ jobs:
           cat > smoke/pressSRC/main.pressl <<'EOF'
           steal( math @ python "true" )
           def add(a, b)(a + b)
-          print(add(2, 3))
+          add(2, 3)
           EOF
           ( cd smoke && ../target/release/rho build )
           test -x smoke/press

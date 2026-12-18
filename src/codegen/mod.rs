@@ -44,7 +44,6 @@ pub struct Codegen<'ctx> {
     press_release_local: FunctionValue<'ctx>,
     press_release_atomic: FunctionValue<'ctx>,
     press_arc_copy_cstr: FunctionValue<'ctx>,
-    press_print: FunctionValue<'ctx>,
     press_truthy: FunctionValue<'ctx>,
     press_steal: FunctionValue<'ctx>,
     press_foreign: FunctionValue<'ctx>,
