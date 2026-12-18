@@ -144,7 +144,7 @@ pub fn describe_install(plan: &InstallPlan) -> String {
     out.push_str(&format!(
         "\nInstalling means rho will run this executable to check it, and every Press\n\
          program that calls @{tag} will run it as a child process. It is not sandboxed.\n\
-         Install it from the `rho manage` plugin manager, which asks before running anything.\n",
+         Install it from the interactive `manage` menu, which asks before running anything.\n",
         tag = plan.manifest.tag
     ));
     out
@@ -168,7 +168,7 @@ pub fn install(
     }
     if plan.replaces && !force {
         return Err(format!(
-            "plugin {} {} is already installed at {}; replace it from `rho manage`",
+            "plugin {} {} is already installed at {}; replace it from the interactive `manage` menu",
             plan.manifest.tag,
             plan.manifest.version,
             display(&plan.target_dir)

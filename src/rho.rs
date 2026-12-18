@@ -30,7 +30,13 @@ fn main() {
     }
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         match rho_ui::run_menu() {
-            Ok(Some(argv)) => dispatch(&argv),
+            Ok(Some(argv)) => {
+                if argv.first().map(String::as_str) == Some("manage") {
+                    cmd_manage();
+                } else {
+                    dispatch(&argv);
+                }
+            }
             Ok(None) => {}
             Err(e) => {
                 eprintln!("Error: {}", e);
@@ -48,7 +54,6 @@ fn dispatch(args: &[String]) {
         "build" => cmd_build(&args[1..]),
         "init" => cmd_init(),
         "code" => cmd_code(&args[1..]),
-        "manage" => cmd_manage(&args[1..]),
         other => {
             eprintln!("Unknown command: {other}");
             print_usage();
@@ -84,19 +89,13 @@ fn print_usage() {
     println!("                      dictionary (language plus installed plugins); with no prompt");
     println!("                      in a terminal, type the prompt in a full-screen prompt view");
     println!("  rho help            Show this guide");
-    println!("  rho manage          Manage plugins and language environments (interactive TUI, needs a terminal and the system password)");
     println!("  rho                 (in a terminal) Choose init, build, code, manage, or help from a menu");
-    println!();
-    println!("Manage:");
-    println!(
-        "  rho manage                          Interactive TUI only: needs a terminal and the"
-    );
-    println!("                                      system password. Manages plugins and language");
-    println!("                                      environments. Takes no arguments.");
+    println!("                      Plugins and language environments are managed only from the");
+    println!("                      interactive menu; there is no `rho manage` command.");
     println!();
     println!("Examples:");
     println!("  rho build");
-    println!("  rho manage");
+    println!("  rho");
 }
 
 

@@ -6,8 +6,9 @@ use super::*;
 /// Find a plugin on disk, review exactly what installing it runs, and install
 /// it only after the user confirms. This is the only place plugins are
 /// installed: the command line refuses to install.
-/// `rho manage` in a terminal: choose plugins or language environments.
-/// The chosen manager then runs; Esc/q there returns to the shell.
+/// The `manage` view, opened only from the no-argument menu: choose plugins
+/// or language environments. The chosen manager then runs; Esc/q there
+/// returns to the shell.
 pub fn run_manage() -> io::Result<()> {
     let mut terminal = ratatui::init();
     let choice = manage_loop(&mut terminal);

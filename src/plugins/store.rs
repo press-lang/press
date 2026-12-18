@@ -92,7 +92,7 @@ pub fn find(
         }
         found.ok_or_else(|| {
             format!(
-                "plugin `{tag}` is not installed in {}; install it with `rho manage`",
+                "plugin `{tag}` is not installed in {}; install it from the interactive `manage` menu",
                 display(&store.plugins_dir())
             )
         })?
@@ -106,7 +106,7 @@ pub fn find(
     };
     if versions.is_empty() {
         return Err(format!(
-            "plugin `{tag}` is not installed in {}; install it with `rho manage`",
+            "plugin `{tag}` is not installed in {}; install it from the interactive `manage` menu",
             display(&store.plugins_dir())
         ));
     }
@@ -115,7 +115,7 @@ pub fn find(
         let dir = plugin_dir(store, &actual_tag, v);
         if !dir.is_dir() {
             return Err(format!(
-                "plugin `{tag}` version {v} is not installed in {} (install it with `rho manage`)",
+                "plugin `{tag}` version {v} is not installed in {} (install it from the interactive `manage` menu)",
                 display(&dir)
             ));
         }

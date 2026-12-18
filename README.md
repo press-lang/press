@@ -1,13 +1,13 @@
 # press
 
-press is a small LLVM-compiled language with a package tool (`rho`) for recording and installing dependencies from other language ecosystems into global language sandboxes. `rho` has four commands — `rho build`, `rho code` (write Press code with a coding agent), `rho help`, and `rho manage` (plugins and language environments) — and a chooser menu when run with no arguments. A REPL (`presslang`) is also available for ad-hoc evaluation of the expression subset.
+press is a small LLVM-compiled language with a package tool (`rho`) for recording and installing dependencies from other language ecosystems into global language sandboxes. `rho` has four commands — `rho init`, `rho build`, `rho code` (write Press code with a coding agent), and `rho help` — plus a chooser menu when run with no arguments. The menu also opens the `manage` view for plugins and language environments; there is no `rho manage` command. A REPL (`presslang`) is also available for ad-hoc evaluation of the expression subset.
 
 ## Binaries
 
 | Binary | Purpose |
 |--------|---------|
 | `presslang` | REPL for ad-hoc evaluation of the press expression subset (interpreter) |
-| `rho` | Package tool with four commands: `rho build`, `rho code`, `rho help`, `rho manage`; run with no arguments for a chooser menu |
+| `rho` | Package tool with `rho init`, `rho build`, `rho code`, `rho help`; run with no arguments for a chooser menu (which also opens `manage`) |
 | `press_bench` | Benchmark harness used by `bench/run.sh` |
 
 All three binaries are built from this workspace.
@@ -47,7 +47,7 @@ EOF
 
 `rho build` scans every `.pressl` file in the project, generates `rho.list` and `pressINDEX/` from the `steal()`/`use()` forms it finds, and installs missing language libraries into the global sandbox under `$HOME/.rho`. Libraries already installed there are reused, so projects can share multiple language environments without leaving package directories in the project tree. The project is then built through LLVM. `rho build` takes an optional path: the project's `main.pressl` file, or the project directory. With no path it builds the current directory. On success it prints the executable path. On failure it prints one JSON object to stderr, with `error` and the failed `stage`, and exits non-zero, so a script never blocks on an error. Add `--json` (or set `RHO_JSON=1`) to get the success result as JSON too. A path inside `pressSRC/` builds the project above it.
 
-`rho help` prints this command guide (also available as `rho --help` / `rho -h`). Anything that is not `build`, `help`, or `manage` is an error: the old `rho index`, `rho sandbox`, `rho env`, and `rho plugin` commands are gone — indexing now happens as part of `rho build`, and the rest lives under `rho manage`.
+`rho help` prints this command guide (also available as `rho --help` / `rho -h`). Anything that is not `init`, `build`, `code`, or `help` is an error: the old `rho index`, `rho sandbox`, `rho env`, `rho plugin`, and `rho manage` commands are gone — indexing now happens as part of `rho build`, and plugins and language environments live in the interactive `manage` view of the no-argument menu.
 
 Set `PRESS_RHO_HOME` to use a different global store (useful for isolated installations and tests). The store used at build time is baked into the compiled shims, so a produced binary still finds its libraries when it is run without `PRESS_RHO_HOME` exported; setting it at run time overrides the baked path.
 
@@ -84,7 +84,6 @@ In a terminal, `rho build` shows a progress view: each stage has a spinner, then
 | `rho build [<path>] [--json]` | Build a project. `<path>` is its `main.pressl` or its directory; with no path, the current directory (`pressSRC/main.pressl`, or `main.pressl`). Failures print one JSON object to stderr. Scans `.pressl` files for `steal()`/`use()`, writes `rho.list` and `pressINDEX/`, installs or reuses the language libraries in the global store (`$HOME/.rho`, or `$PRESS_RHO_HOME`), compiles the needed shims/plugins, and links `./press` via LLVM. |
 | `rho code [<prompt>]` | Write Press code with a coding agent. In a terminal with no prompt argument, a prompt screen takes the request and lets you pick a detected agent (Tab). Rho writes `press-dictionary.md` (Press syntax, native builtins and the installed plugins) in the project root and starts the agent with a prompt that names that file. With a prompt argument, `RHO_AGENT` picks the agent and the first supported agent is used otherwise. |
 | `rho help` | Show the usage guide (`rho --help` / `rho -h` work too). |
-| `rho manage` | Manage plugins and language environments (details below). |
 
 With no arguments in a terminal, `rho` opens the chooser shown above; outside a terminal it prints the usage guide.
 
@@ -108,20 +107,17 @@ detects all known MCP+ACP agents (`kimi`, `crush`, `amp`, `grok`, `pi`,
 prompt are detected but not offered by `rho code`. `rho code <prompt>` skips
 the prompt screen and uses `RHO_AGENT` when set.
 
-### `rho manage`
+### `manage` (from the chooser menu only)
 
-Plugins and language environments are both managed through `rho manage`:
+Plugins and language environments are managed through the `manage` entry in
+the no-argument chooser menu (run `rho` in a terminal). There is no `rho manage`
+command: typing `rho manage` is an unknown-command error.
 
-```bash
-rho manage                          # interactive TUI only; needs a terminal and the system password
-```
-
-`rho manage` is an interactive TUI only: it requires a terminal and verifies
-the system (sudo) password before opening. There are no non-interactive
-subcommands; plugins and language environments are managed inside the TUI,
-where you search for a plugin directory (one containing `plugin.json`), press
-Enter to see the install plan, and `y` to install it, and use ↑/↓, d, a, r
-and q in the environment manager.
+The `manage` view requires a terminal and verifies the system (sudo) password
+before opening. There are no non-interactive subcommands; plugins and language
+environments are managed inside the TUI, where you search for a plugin
+directory (one containing `plugin.json`), press Enter to see the install plan,
+and `y` to install it, and use ↑/↓, d, a, r and q in the environment manager.
 
 In the environment manager, move with `↑`/`↓`, press `d` to clear the selected language, `a` to clear all, `r` to refresh, and `q` to quit; clearing always asks for confirmation.
 
@@ -132,8 +128,8 @@ layout and `egui-wgpu` for the crystal surface shader. Canonical source is the
 [`pressUI/`](https://github.com/press-lang/pressUI) plugin executable
 (D4 plugin-only decision, confirmed rev 15; the deprecated built-in
 `press/pressui/` crate was deleted in rev 16 — no duplicate remains).
-Install with
-`rho manage` in a terminal (the plugin manager asks before installing), then
+Install from
+the `manage` entry of the `rho` chooser menu in a terminal (the plugin manager asks before installing), then
 pin pressui in `press-plugins.json`; see
 [`example/pressui/`](example/pressui/) for the build flow.
 
@@ -308,7 +304,7 @@ inc(41)@python   // explicit override; requires steal(... @ python) above
 - Foreign names are resolved once per module by `src/resolve.rs`, shared by codegen and the interpreter, so a call is bound at compile time instead of carrying an `@language` annotation to every site.
 - `rho build` also writes `pressINDEX/<language>/<library>.json` member lists (there is no separate index command); the resolver uses them for `use()` members and "did you mean" errors.
 - `rho build` generates `rho.list` from `.pressl` files, installs missing libraries into the global sandbox under `$HOME/.rho/<language>/`, reuses libraries already installed there, compiles the required shims, and builds the project through LLVM. It returns the executable path on success, or an error on failure.
-- `rho manage` (in a terminal) opens a chooser for plug-ins and language environments. The environment manager can inspect installed languages, clear one language, or clear every language environment. Move with `↑`/`↓`, press `d` to clear the selected language, `a` to clear all, `r` to refresh, and `q` to quit; clearing asks for confirmation. It is interactive only and takes no arguments; there are no non-interactive subcommands.
+- The chooser menu's `manage` entry (run `rho` with no arguments in a terminal) opens a chooser for plug-ins and language environments. The environment manager can inspect installed languages, clear one language, or clear every language environment. Move with `↑`/`↓`, press `d` to clear the selected language, `a` to clear all, `r` to refresh, and `q` to quit; clearing asks for confirmation. There is no `rho manage` command and no non-interactive subcommand.
 
 ## Project layout
 
@@ -375,7 +371,7 @@ never reaches the host as a crash.
 ## Source layout
 
 - `src/main.rs` — presslang REPL (expression subset)
-- `src/rho.rs` — `rho` binary (`build`, `help`, `manage`, and the no-argument chooser)
+- `src/rho.rs` — `rho` binary (`init`, `build`, `code`, `help`, and the no-argument chooser)
 - `src/rho_plugin.rs` — pin hint shown by the interactive plugin manager
 - `src/rho_ui.rs` — ratatui views for `rho`: the build progress log, the build/manage/help chooser, the manage chooser, and the plugin/environment managers
 - `src/plugins.rs` — plugin discovery, install plans, pinning, and the installed-plugin store
