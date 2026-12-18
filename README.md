@@ -98,9 +98,14 @@ The dictionary lists the Press syntax, the native builtins, and the functions of
 every installed plugin. It is written to `press-dictionary.md` in the project
 root each time, so it changes after a plugin install or removal. Rho then
 starts the agent in the project directory with your request and a rule to read
-that file and check its work with `rho build`. Supported agents are `claude`,
-`codex`, `opencode`, `gemini`, and `aider`; `rho code <prompt>` skips the prompt
-screen and uses `RHO_AGENT` when set.
+that file and check its work with `rho build`. Only agents that support both
+MCP and ACP are listed. Supported agents include `claude`, `codex`, `opencode`,
+`gemini`, `cursor`, `cline`, `qwen`, `kilo`, `kiro`, `copilot`, `droid`, `vibe`,
+`auggie`, `devin`, `agy`, `junie`, and `goose`. `rho --agent agents scan`
+detects all known MCP+ACP agents (`kimi`, `crush`, `amp`, `grok`, `pi`,
+`openclaw`, `nanocoder`, and others); agents without a documented interactive
+prompt are detected but not offered by `rho code`. `rho code <prompt>` skips
+the prompt screen and uses `RHO_AGENT` when set.
 
 ### `rho manage`
 

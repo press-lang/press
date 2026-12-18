@@ -16,53 +16,268 @@ pub const AGENTS_SCHEMA: u32 = 1;
 struct KnownAgent {
     id: &'static str,
     name: &'static str,
-    binary: &'static str,
+    /// Executable names to look for on `PATH`, in preference order.
+    binaries: &'static [&'static str],
     /// Config directory relative to the home directory.
     config_dir: &'static str,
 }
 
-const KNOWN_AGENTS: [KnownAgent; 7] = [
+/// Coding agents that speak both MCP (Model Context Protocol) and ACP (Agent
+/// Client Protocol). Agents that support only one of the two are not listed.
+/// An agent is detected when one of its binaries is on `PATH` or its config
+/// directory exists.
+const KNOWN_AGENTS: &[KnownAgent] = &[
     KnownAgent {
         id: "claude",
         name: "Claude Code",
-        binary: "claude",
+        binaries: &["claude"],
         config_dir: ".claude",
     },
     KnownAgent {
         id: "codex",
         name: "Codex CLI",
-        binary: "codex",
+        binaries: &["codex"],
         config_dir: ".codex",
     },
     KnownAgent {
         id: "cursor",
         name: "Cursor",
-        binary: "cursor",
+        binaries: &["cursor-agent", "cursor"],
         config_dir: ".cursor",
     },
     KnownAgent {
         id: "cline",
         name: "Cline",
-        binary: "cline",
+        binaries: &["cline"],
         config_dir: ".cline",
-    },
-    KnownAgent {
-        id: "aider",
-        name: "Aider",
-        binary: "aider",
-        config_dir: ".aider",
     },
     KnownAgent {
         id: "gemini",
         name: "Gemini CLI",
-        binary: "gemini",
+        binaries: &["gemini"],
         config_dir: ".gemini",
     },
     KnownAgent {
         id: "opencode",
         name: "opencode",
-        binary: "opencode",
+        binaries: &["opencode"],
         config_dir: ".config/opencode",
+    },
+    KnownAgent {
+        id: "qwen",
+        name: "Qwen Code",
+        binaries: &["qwen"],
+        config_dir: ".qwen",
+    },
+    KnownAgent {
+        id: "kilo",
+        name: "Kilo Code",
+        binaries: &["kilo"],
+        config_dir: ".kilo",
+    },
+    KnownAgent {
+        id: "kiro",
+        name: "Kiro CLI",
+        binaries: &["kiro-cli", "kiro"],
+        config_dir: ".kiro",
+    },
+    KnownAgent {
+        id: "copilot",
+        name: "GitHub Copilot CLI",
+        binaries: &["copilot"],
+        config_dir: ".copilot",
+    },
+    KnownAgent {
+        id: "droid",
+        name: "Factory Droid",
+        binaries: &["droid"],
+        config_dir: ".factory",
+    },
+    KnownAgent {
+        id: "kimi",
+        name: "Kimi CLI",
+        binaries: &["kimi"],
+        config_dir: ".kimi-code",
+    },
+    KnownAgent {
+        id: "vibe",
+        name: "Mistral Vibe",
+        binaries: &["vibe"],
+        config_dir: ".vibe",
+    },
+    KnownAgent {
+        id: "crush",
+        name: "Crush",
+        binaries: &["crush"],
+        config_dir: ".config/crush",
+    },
+    KnownAgent {
+        id: "goose",
+        name: "Goose",
+        binaries: &["goose"],
+        config_dir: ".config/goose",
+    },
+    KnownAgent {
+        id: "amp",
+        name: "Amp",
+        binaries: &["amp"],
+        config_dir: ".config/amp",
+    },
+    KnownAgent {
+        id: "auggie",
+        name: "Auggie CLI",
+        binaries: &["auggie"],
+        config_dir: ".augment",
+    },
+    KnownAgent {
+        id: "devin",
+        name: "Devin CLI",
+        binaries: &["devin"],
+        config_dir: ".config/devin",
+    },
+    KnownAgent {
+        id: "grok",
+        name: "Grok Build",
+        binaries: &["grok"],
+        config_dir: ".grok",
+    },
+    KnownAgent {
+        id: "agy",
+        name: "Google Antigravity",
+        binaries: &["agy"],
+        config_dir: ".antigravity",
+    },
+    KnownAgent {
+        id: "junie",
+        name: "Junie",
+        binaries: &["junie"],
+        config_dir: ".junie",
+    },
+    KnownAgent {
+        id: "pi",
+        name: "Pi",
+        binaries: &["pi"],
+        config_dir: ".pi",
+    },
+    KnownAgent {
+        id: "openclaw",
+        name: "OpenClaw",
+        binaries: &["openclaw"],
+        config_dir: ".openclaw",
+    },
+    KnownAgent {
+        id: "nanocoder",
+        name: "Nanocoder",
+        binaries: &["nanocoder"],
+        config_dir: ".config/nanocoder",
+    },
+    KnownAgent {
+        id: "blackbox",
+        name: "Blackbox CLI",
+        binaries: &["blackbox"],
+        config_dir: ".blackbox",
+    },
+    KnownAgent {
+        id: "qoder",
+        name: "Qoder CLI",
+        binaries: &["qodercli", "qoder"],
+        config_dir: ".qoder",
+    },
+    KnownAgent {
+        id: "codebuddy",
+        name: "Codebuddy Code",
+        binaries: &["codebuddy"],
+        config_dir: ".codebuddy",
+    },
+    KnownAgent {
+        id: "trae",
+        name: "Trae",
+        binaries: &["traecli"],
+        config_dir: ".trae",
+    },
+    KnownAgent {
+        id: "iflow",
+        name: "iFlow",
+        binaries: &["iflow"],
+        config_dir: ".iflow",
+    },
+    KnownAgent {
+        id: "stakpak",
+        name: "Stakpak",
+        binaries: &["stakpak"],
+        config_dir: ".stakpak",
+    },
+    KnownAgent {
+        id: "vtcode",
+        name: "VT Code",
+        binaries: &["vtcode"],
+        config_dir: ".vtcode",
+    },
+    KnownAgent {
+        id: "openhands",
+        name: "OpenHands",
+        binaries: &["openhands"],
+        config_dir: ".openhands",
+    },
+    KnownAgent {
+        id: "hermes",
+        name: "Hermes Agent",
+        binaries: &["hermes"],
+        config_dir: ".hermes",
+    },
+    KnownAgent {
+        id: "zeroclaw",
+        name: "ZeroClaw",
+        binaries: &["zeroclaw"],
+        config_dir: ".zeroclaw",
+    },
+    KnownAgent {
+        id: "pool",
+        name: "Poolside",
+        binaries: &["pool"],
+        config_dir: ".poolside",
+    },
+    KnownAgent {
+        id: "cortex",
+        name: "Cortex Code",
+        binaries: &["cortex"],
+        config_dir: ".snowflake",
+    },
+    KnownAgent {
+        id: "autohand",
+        name: "Autohand Code",
+        binaries: &["autohand"],
+        config_dir: ".autohand",
+    },
+    KnownAgent {
+        id: "deepagents",
+        name: "DeepAgents",
+        binaries: &["deepagents-acp"],
+        config_dir: ".deepagents",
+    },
+    KnownAgent {
+        id: "fast-agent",
+        name: "fast-agent",
+        binaries: &["fast-agent-acp"],
+        config_dir: ".fast-agent",
+    },
+    KnownAgent {
+        id: "ante",
+        name: "Ante",
+        binaries: &["ante"],
+        config_dir: ".ante",
+    },
+    KnownAgent {
+        id: "mcode",
+        name: "MCode",
+        binaries: &["mcode"],
+        config_dir: ".mcode",
+    },
+    KnownAgent {
+        id: "octomind",
+        name: "Octomind",
+        binaries: &["octomind"],
+        config_dir: ".octomind",
     },
 ];
 
@@ -108,7 +323,10 @@ pub fn scan(path_var: &OsStr, home: &Path) -> Vec<AgentEntry> {
     KNOWN_AGENTS
         .iter()
         .filter_map(|agent| {
-            let executable = find_executable(agent.binary, path_var);
+            let executable = agent
+                .binaries
+                .iter()
+                .find_map(|binary| find_executable(binary, path_var));
             let config = home.join(agent.config_dir);
             let config_dir = config.is_dir().then_some(config);
             (executable.is_some() || config_dir.is_some()).then(|| AgentEntry {
@@ -217,26 +435,58 @@ mod tests {
     }
 
     #[test]
-    fn known_agents_cover_plan_tool_list() {
-        // Plan §17.1: claude, codex, cursor, cline, aider, opencode, gemini, etc.
+    fn known_agents_cover_mcp_and_acp_agents() {
+        // Only agents that support both MCP and ACP are listed.
         let ids: Vec<&str> = KNOWN_AGENTS.iter().map(|a| a.id).collect();
         for want in [
-            "claude", "codex", "cursor", "cline", "aider", "gemini", "opencode",
+            "claude", "codex", "cursor", "cline", "gemini", "opencode", "qwen", "kilo", "kiro",
+            "copilot", "droid", "kimi", "vibe", "crush", "goose", "amp", "auggie", "devin", "grok",
+            "agy", "junie", "pi", "openclaw", "nanocoder", "blackbox", "qoder", "codebuddy", "trae",
+            "iflow", "stakpak", "vtcode", "openhands", "hermes", "zeroclaw", "pool", "cortex",
+            "autohand", "deepagents", "fast-agent", "ante", "mcode", "octomind",
         ] {
             assert!(
                 ids.contains(&want),
-                "missing agent `{want}` in KNOWN_AGENTS"
+                "missing MCP+ACP agent `{want}` in KNOWN_AGENTS"
             );
         }
+        assert_eq!(KNOWN_AGENTS.len(), 42);
+        for unwanted in ["aider", "corust"] {
+            assert!(
+                !ids.contains(&unwanted),
+                "agent `{unwanted}` does not support both MCP and ACP"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_uses_the_first_binary_found() {
+        let base = temp_dir("altbin");
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let path_var = base.clone().into_os_string();
+        for (name, id) in [("cursor-agent", "cursor"), ("kiro-cli", "kiro")] {
+            let file = base.join(name);
+            fs::write(&file, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let agents = scan(&path_var, &home);
+            let entry = agents.iter().find(|a| a.id == id).unwrap();
+            assert_eq!(entry.executable.as_deref(), Some(file.as_path()));
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn index_round_trips_and_rejects_unknown_schema() {
         let root = temp_dir("index");
         let agents = vec![AgentEntry {
-            id: "aider".into(),
-            name: "Aider".into(),
-            executable: Some(PathBuf::from("/usr/bin/aider")),
+            id: "cline".into(),
+            name: "Cline".into(),
+            executable: Some(PathBuf::from("/usr/bin/cline")),
             config_dir: None,
         }];
         let path = write_index(&root, &agents).unwrap();

@@ -15,7 +15,7 @@ pub(super) fn cmd_code(args: &[String]) {
     let agents = rho_dictionary::supported_agents();
     if agents.is_empty() {
         eprintln!(
-            "Error: no supported coding agent found on PATH (supported: claude, codex, gemini, aider, opencode)"
+            "Error: no supported coding agent found on PATH (run `rho --agent agents scan` to see detected agents)"
         );
         std::process::exit(1);
     }

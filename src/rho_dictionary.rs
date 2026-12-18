@@ -235,12 +235,29 @@ pub fn supported_agents() -> Vec<AgentOption> {
 }
 
 /// Command-line arguments that start `agent_id` with `prompt` as its initial
-/// request. `None` when the agent has no known non-interactive initial prompt.
+/// request. `None` when the agent has no known interactive initial prompt.
+///
+/// Only agents that support both MCP and ACP and whose command line documents
+/// an interactive prompt are listed; other known agents stay detectable by
+/// `rho --agent agents scan` but are not offered by `rho code`.
 pub fn agent_prompt_args(agent_id: &str, prompt: &str) -> Option<Vec<String>> {
+    let pair = |flag: &str| Some(vec![flag.to_string(), prompt.to_string()]);
+    let bare = || Some(vec![prompt.to_string()]);
     match agent_id {
-        "claude" | "codex" | "opencode" => Some(vec![prompt.to_string()]),
-        "gemini" => Some(vec!["-i".to_string(), prompt.to_string()]),
-        "aider" => Some(vec!["--message".to_string(), prompt.to_string()]),
+        "claude" | "codex" | "cursor" | "droid" | "vibe" | "auggie" => bare(),
+        // opencode v2 and Kilo take the initial prompt through `--prompt`;
+        // a bare positional argument is read as a directory or subcommand.
+        "opencode" | "kilo" => pair("--prompt"),
+        "gemini" | "qwen" | "cline" | "copilot" | "agy" => pair("-i"),
+        "kiro" => Some(vec!["chat".to_string(), prompt.to_string()]),
+        "junie" => pair("--prompt"),
+        "devin" => Some(vec!["--".to_string(), prompt.to_string()]),
+        "goose" => Some(vec![
+            "run".to_string(),
+            "--text".to_string(),
+            prompt.to_string(),
+            "--interactive".to_string(),
+        ]),
         _ => None,
     }
 }
@@ -340,10 +357,38 @@ mod tests {
             agent_prompt_args("gemini", "hi"),
             Some(vec!["-i".to_string(), "hi".to_string()])
         );
+        // Aider supports neither MCP nor ACP, so it is not a supported agent.
+        assert_eq!(agent_prompt_args("aider", "hi"), None);
+        // opencode v2 reads a bare argument as a directory or subcommand.
         assert_eq!(
-            agent_prompt_args("aider", "hi"),
-            Some(vec!["--message".to_string(), "hi".to_string()])
+            agent_prompt_args("opencode", "hi"),
+            Some(vec!["--prompt".to_string(), "hi".to_string()])
         );
-        assert_eq!(agent_prompt_args("cursor", "hi"), None);
+        assert_eq!(
+            agent_prompt_args("kilo", "hi"),
+            Some(vec!["--prompt".to_string(), "hi".to_string()])
+        );
+        assert_eq!(
+            agent_prompt_args("cursor", "hi"),
+            Some(vec!["hi".to_string()])
+        );
+        assert_eq!(
+            agent_prompt_args("kiro", "hi"),
+            Some(vec!["chat".to_string(), "hi".to_string()])
+        );
+        assert_eq!(
+            agent_prompt_args("devin", "hi"),
+            Some(vec!["--".to_string(), "hi".to_string()])
+        );
+        assert_eq!(
+            agent_prompt_args("goose", "hi"),
+            Some(vec![
+                "run".to_string(),
+                "--text".to_string(),
+                "hi".to_string(),
+                "--interactive".to_string()
+            ])
+        );
+        assert_eq!(agent_prompt_args("not-an-agent", "hi"), None);
     }
 }
