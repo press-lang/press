@@ -433,6 +433,8 @@ The `build.yml` workflow runs on tag pushes and produces:
 
 - `presslang` and `rho` release binaries (artifact: `press-binaries`)
 - A `.deb` package (artifact: `presslang-deb`)
+- A GitHub Release named after the tag, with these files attached:
+  `presslang`, `rho` and `presslang.deb`
 
 To install the `.deb` on Ubuntu:
 
