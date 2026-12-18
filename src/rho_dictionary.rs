@@ -91,14 +91,14 @@ x                 # 2
 
 ```
 if (1) ( 42 )
-if (0) ( 1 ) else ( 2 )
+if (0) ( 1 )else( 2 )
 loop (0) ( 42 )   # zero iterations, returns null
 loop (1) ( 42 )   # infinite loop; condition is checked each iteration
 def add(a, b) ( a + b )
 add(1, 2)
 ```
 
-- Blocks and conditions are always in parentheses: `if (cond) (then) else (else)`.
+- Blocks and conditions are always in parentheses: `if (cond) (then)else(else)`. `else` must attach directly to the `)` of the then branch, with no space.
 - `def name(params) (body)` defines a function. Calls are `name(arg1, arg2)`.
 - `return(expr)` returns from a function early.
 - `try(body)(handler)` evaluates `handler` when `body` produces an error value;

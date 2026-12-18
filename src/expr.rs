@@ -170,7 +170,7 @@ pub fn expr_to_string(expr: &Expr) -> String {
         Expr::IfCond(c, tb, fb) => {
             if let Some(fb) = fb.as_ref() {
                 format!(
-                    "if ({}) ({}) else ({})",
+                    "if ({}) ({})else({})",
                     expr_to_string(c),
                     expr_to_string(tb),
                     expr_to_string(fb)

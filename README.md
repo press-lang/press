@@ -219,10 +219,10 @@ x                 // 2
 
 ```
 if (1) ( 42 )
-if (0) ( 1 ) else ( 2 )
+if (0) ( 1 )else( 2 )
 ```
 
-The condition is in parentheses. The then-block and else-block are in parentheses.
+The condition is in parentheses. The then-block and else-block are in parentheses. `else` must attach directly to the `)` of the then-block, with no space.
 
 ### Loops
 

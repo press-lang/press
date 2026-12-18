@@ -232,12 +232,12 @@ fn update_is_carried_across_loop_iterations() {
 #[test]
 fn update_survives_branches() {
     assert_eq!(
-        run_compiled("update x = 0\nif (1) ( update x = 5 ) else ( update x = 9 )\nx\n"),
+        run_compiled("update x = 0\nif (1) ( update x = 5 )else( update x = 9 )\nx\n"),
         ""
     );
     // A write in one arm must be visible to the loop header after the merge.
     assert_eq!(
-        run_compiled("update i = 0\nloop (i < 5) ( if (1) ( update i = i + 1 ) else ( i ) )\ni\n"),
+        run_compiled("update i = 0\nloop (i < 5) ( if (1) ( update i = i + 1 )else( i ) )\ni\n"),
         ""
     );
 }

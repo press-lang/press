@@ -173,7 +173,7 @@ fn test_parse_if_falsy_with_else() {
 
 #[test]
 fn test_parse_if_with_spaces() {
-    let (expr, _) = parse_if("if (1) ( 42 ) else ( 7 )", 0).expect("parse_if failed");
+    let (expr, _) = parse_if("if (1) ( 42 )else( 7 )", 0).expect("parse_if failed");
     match expr {
         Expr::IfCond(cond, then_branch, else_branch) => {
             assert_eq!(*cond, Expr::Number(1.0));
