@@ -10,6 +10,11 @@ jobs:
   build:
     name: Build presslang + rho
     runs-on: ubuntu-latest
+    env:
+      # Keep debug symbols in the release binaries so release crashes can be
+      # inspected. This is passed through Cargo's profile environment override
+      # rather than committing a debug profile to Cargo.toml.
+      CARGO_PROFILE_RELEASE_DEBUG: "true"
 
     steps:
       - uses: actions/checkout@v4
@@ -40,6 +45,8 @@ jobs:
       - name: Verify binaries
         run: |
           ls -la target/release/presslang target/release/rho
+          readelf -S target/release/presslang | grep -q '\.debug_info'
+          readelf -S target/release/rho | grep -q '\.debug_info'
           target/release/presslang --help 2>&1 || true
           echo "---"
           printf 'def f(x)(x)\nf(2)\n' | target/release/presslang 2>&1
