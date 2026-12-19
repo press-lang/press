@@ -3,13 +3,9 @@ name = "Persistent Worker"
 aliases = ["any", "fallback"]
 backend = "process"
 shim = "libpress_shim_worker.so"
+shim_lang = "rust"
+shim_src = "src/backends/worker"
 # Rust staticlib shim (§18.4): fork/mmap/futex declared by hand, no C++
 # runtime to link, so no shim_ldflags.
-shim_lang = "wasm-frontend"
-shim_src = ""
-frontend = "wasm_frontend_default worker {lib} {sandbox} {output}"
-frontend_tool = "wasm_frontend_default --version"
-frontend_version = "wasm_frontend_default --version"
-frontend_imports = []
 # Thread class for §3.4 (D2): one runtime per process, calls are serialized.
 threadsafe = "serialized"

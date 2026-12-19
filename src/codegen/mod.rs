@@ -114,6 +114,10 @@ pub struct Codegen<'ctx> {
     numeric_functions: HashMap<String, bool>,
     /// Canonical language keys declared by `steal()`/`use()` in this module.
     stolen_languages: BTreeSet<String>,
+    /// Press functions defined under a tag: `(tag, function name)`.
+    tagged_functions: BTreeSet<(String, String)>,
+    /// Untagged Press function names.
+    untagged_functions: BTreeSet<String>,
     /// Function currently being compiled, for `return` lowering.
     current_fn: Option<String>,
     /// Stack of module paths currently being imported, for cycle detection.

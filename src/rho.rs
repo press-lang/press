@@ -1,6 +1,6 @@
 use press::ecosystem::{LanguageDef, RhoEntry, RhoList};
 use press::environment::EnvironmentStore;
-use press::rho_scan::{collect_foreign_targets_from_files, collect_steals_from_text};
+use press::rho_scan::collect_steals_from_text;
 use rayon::prelude::*;
 mod rho_agent;
 mod rho_bridge;

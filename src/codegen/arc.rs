@@ -16,7 +16,7 @@ impl<'ctx> Codegen<'ctx> {
     /// Variable names a `let` body may evaluate to directly (`a`,
     /// `if(c)(a)else(a)`, …). Those bindings transfer ownership to the body's
     /// result, so the let-exit release must skip them (§20.3 rule 1). A call
-    /// that returns its argument (`def id(x)(x)`) is covered by the SSA value
+    /// that returns its argument (`def (id(x))(x)`) is covered by the SSA value
     /// comparison at the call site instead.
     pub(super) fn let_result_aliases(body: &Expr) -> Vec<String> {
         match body {
@@ -339,10 +339,12 @@ impl<'ctx> Codegen<'ctx> {
             | Expr::Variable(_)
             | Expr::Steal { .. }
             | Expr::Use { .. }
+            | Expr::TagDef(_)
             | Expr::Import { .. }
             | Expr::Loop { .. }
             | Expr::BinaryOp { .. }
-            | Expr::FunctionDef(..) => false,
+            | Expr::FunctionDef(..)
+            | Expr::TaggedFunctionDef { .. } => false,
         }
     }
 

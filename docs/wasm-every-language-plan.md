@@ -1,20 +1,17 @@
 # Plan: one WASM → LLVM IR → native pipeline for every language
 
-Status: stages 1–4 implemented in the build/WASM lane, and the backend
-languages now build through one WASM lane with no native shim objects in the
-link line. `rho build` selects `shim_lang = "wasm-frontend"` registry entries,
-runs the frontend, hashes its output and library bytes into the cache key,
-then validates/lowers/emits and links one shared runtime object. Lua, Python,
-Ruby, JavaScript, TypeScript, Java, Kotlin and worker use the default WASM
-frontend (`wasm_frontend_default`) as their active frontend and do not link
-their old native shim crates. The native shim source directories under
-`src/backends/` remain as read-only fallback material until a real runtime
-frontend exists. The default frontend emits a minimal, deterministic WASM
-module with the common numeric surface (`add/inc/concat/raise/release`) and
-can embed the stolen library bytes as a custom section; it is a fallback,
-not a real language runtime. Proposals outside the lane (relaxed SIMD, threads,
-tail calls, multi-memory, exceptions, memory64, GC/function-refs) stay named
-rejections. Languages with no frontend stay install-only.
+Status: the WASM→LLVM lane is implemented for `wasm` and `wasm-aot`. The
+backend languages Lua, Python, Ruby, JavaScript, TypeScript, Java, Kotlin and
+worker use their real Rust runtime shims under `src/backends/` again
+(`shim_lang = "rust"`); these are working runtimes, not the fallback helper.
+The `wasm-frontend` lane and `wasm_frontend_default` remain available for
+registry experiments only. The default frontend emits a minimal, deterministic
+WASM module with the common numeric surface (`add/inc/concat/raise/release`)
+for empty-library builds, and refuses non-empty libraries with a named error;
+it is a fallback, not a real language runtime. Proposals outside the lane
+(relaxed SIMD, threads, tail calls, multi-memory, exceptions, memory64,
+GC/function-refs) stay named rejections. Languages with no frontend stay
+install-only.
 
 ## Goal
 
@@ -193,12 +190,18 @@ to hardest:
   never a host crash. This is the current contract and must hold after lowering.
 - **Linux, 64-bit only.** Same as the rest of the project.
 
-## Open decisions
+## Decisions
 
-1. Whether the old native shims stay selectable behind an explicit flag after a
-   language migrates, or are removed immediately.
-2. Whether the shared runtime is one object per executable or a fixed archive
-   linked once.
-3. How much WASI file/socket surface v1 grants, and the default capability set
-   for each language.
-4. Whether `worker` is exempt from the WASM rule.
+1. The native Rust shims under `src/backends/` are the active runtime path
+   for the eight backend languages. They stay until a real WASM runtime
+   frontend for that language exists and passes the same tests.
+2. The shared runtime is one object per executable, built once per build and
+   linked once with the lowered language objects.
+3. WASI v1 grants only the capabilities declared in each registry entry
+   (`capabilities`). A missing capability is a named `capability` rejection;
+   no default file or socket surface is implied.
+4. `worker` is not exempt from the WASM rule: it uses the same WASM lane as
+   every other backend.
+5. The default fallback frontend refuses non-empty libraries instead of
+   embedding them and pretending to run them. Builds fail until a real
+   frontend is configured.

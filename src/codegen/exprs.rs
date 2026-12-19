@@ -22,6 +22,10 @@ impl<'ctx> Codegen<'ctx> {
             Expr::Try { body, handler } => self.compile_try(body, handler),
             Expr::Loop { condition, body } => self.compile_loop(condition, body),
             Expr::FunctionDef(_, _, _) => Err("FunctionDef handled at top level".into()),
+            Expr::TaggedFunctionDef { .. } => {
+                Err("TaggedFunctionDef handled at top level".into())
+            }
+            Expr::TagDef(_) => Ok(Repr::Boxed(self.tag_const(value::TAG_NULL, 0))),
             Expr::Neg(e) => {
                 let v = self.compile_expr(e)?;
                 let neg = self.builder.build_float_neg(self.as_num(v), "neg").unwrap();

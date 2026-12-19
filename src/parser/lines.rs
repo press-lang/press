@@ -3,18 +3,28 @@
 /// on one line, while definitions and UI views may span several lines. Parentheses
 /// inside strings and comments do not affect the balance.
 pub fn logical_lines(source: &str) -> Vec<String> {
+    logical_lines_with_starts(source)
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect()
+}
+
+/// Like [`logical_lines`], but keeps the 1-based line number where each
+/// logical expression starts so parse errors can name the source location.
+pub fn logical_lines_with_starts(source: &str) -> Vec<(usize, String)> {
     let mut logical = Vec::new();
-    let mut pending: Option<String> = None;
+    let mut pending: Option<(usize, String)> = None;
     let mut depth = 0i32;
 
-    for raw_line in source.lines() {
+    for (index, raw_line) in source.lines().enumerate() {
+        let line_no = index + 1;
         let line = raw_line.trim();
-        if let Some(current) = pending.as_mut() {
+        if let Some((start, current)) = pending.as_mut() {
             current.push('\n');
             current.push_str(line);
             depth += paren_delta(line);
             if depth <= 0 {
-                logical.push(pending.take().expect("pending definition exists"));
+                logical.push((*start, pending.take().expect("pending definition exists").1));
                 depth = 0;
             }
             continue;
@@ -25,17 +35,27 @@ pub fn logical_lines(source: &str) -> Vec<String> {
         }
         let line_depth = paren_delta(line);
         if line_depth > 0 {
-            pending = Some(line.to_string());
+            pending = Some((line_no, line.to_string()));
             depth = line_depth;
         } else {
-            logical.push(line.to_string());
+            logical.push((line_no, line.to_string()));
         }
     }
 
-    if let Some(remaining) = pending {
-        logical.push(remaining);
+    if let Some((start, remaining)) = pending {
+        logical.push((start, remaining));
     }
     logical
+}
+
+/// Turn a bare parser message into a located error: the line number is
+/// followed by the source text, so the mistake is easy to find.
+pub fn format_parse_error(line_no: usize, source: &str, message: &str) -> String {
+    let mut out = format!("parse error at line {line_no}: {message}");
+    for (offset, text) in source.lines().enumerate() {
+        out.push_str(&format!("\n  {} | {}", line_no + offset, text.trim()));
+    }
+    out
 }
 
 /// Parentheses opened minus closed on one line, ignoring quoted text and

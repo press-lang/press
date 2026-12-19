@@ -20,7 +20,7 @@ fn repl() {
         if inpt == "exit" || inpt == "quit" {
             break;
         }
-        if inpt.starts_with("def ") {
+        if press::parser::is_def_start(inpt) {
             let trimmed = inpt.trim_start().trim();
             match parse_def(trimmed, 0, &mut interp.env) {
                 Ok((ex, end)) => {
@@ -29,18 +29,38 @@ fn repl() {
                         println!("Parse: trailing input after def");
                         continue;
                     }
-                    if let Expr::FunctionDef(name, _params, _body) = ex {
-                        let func_name = name.clone();
-                        if let Some(ef) = interp.env.functions.get(&func_name) {
-                            println!(
-                                "Defined: {}({}) = {}",
-                                func_name,
-                                ef.params.len(),
-                                expr_to_string(&ef.body)
-                            );
-                        } else {
-                            println!("Defined: {}", func_name);
+                    match ex {
+                        Expr::FunctionDef(name, _params, _body) => {
+                            let func_name = name.clone();
+                            if let Some(ef) = interp.env.functions.get(&func_name) {
+                                println!(
+                                    "Defined: {}({}) = {}",
+                                    func_name,
+                                    ef.params.len(),
+                                    expr_to_string(&ef.body)
+                                );
+                            } else {
+                                println!("Defined: {}", func_name);
+                            }
                         }
+                        Expr::TaggedFunctionDef {
+                            tag,
+                            name,
+                            params,
+                            body,
+                        } => {
+                            println!(
+                                "Defined: {}({})@{} = {}",
+                                name,
+                                params.len(),
+                                tag,
+                                expr_to_string(&body)
+                            );
+                        }
+                        Expr::TagDef(tag) => {
+                            println!("Created tag: @{}", tag);
+                        }
+                        _ => {}
                     }
                 }
                 Err(e) => println!("Parse: {}", e),

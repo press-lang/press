@@ -54,7 +54,8 @@ pub(super) fn scan_pressl_files(root: &Path) -> Result<Vec<RhoEntry>, String> {
     for path in &press_files {
         let text = fs::read_to_string(path)
             .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-        let file_entries = collect_steals_from_text(&text)?;
+        let file_entries = collect_steals_from_text(&text)
+            .map_err(|e| format!("{}: {}", path.display(), e))?;
         entries.extend(file_entries);
     }
     Ok(entries)

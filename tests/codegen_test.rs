@@ -51,7 +51,13 @@ fn codegen_number_literal() {
 
 #[test]
 fn codegen_function_call() {
-    let out = run_compiled("def f(x)(x)\nf(5)\n");
+    let out = run_compiled("def (f(x))(x)\nf(5)\n");
+    assert_eq!(out, "");
+}
+
+#[test]
+fn codegen_tagged_function_call() {
+    let out = run_compiled("def(@mytag)\ndef (f(x)@mytag)(x + 1)\nf(5)@mytag\n");
     assert_eq!(out, "");
 }
 
@@ -103,7 +109,7 @@ fn codegen_all_main_lines_expression() {
 #[test]
 fn codegen_function_with_local_let() {
     assert_eq!(
-        run_compiled("def f(x)(let(y  = x; y))\nf(9)\n"),
+        run_compiled("def (f(x))(let(y  = x; y))\nf(9)\n"),
         ""
     );
 }
@@ -150,11 +156,11 @@ fn codegen_nested_if_in_else() {
     // phi must reference the block that actually branches to it, otherwise the
     // module fails LLVM verification.
     assert_eq!(
-        run_compiled("def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(5,0,10)\n"),
+        run_compiled("def (clamp(v,lo,hi))(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(5,0,10)\n"),
         ""
     );
     assert_eq!(
-        run_compiled("def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(-1,0,10)\n"),
+        run_compiled("def (clamp(v,lo,hi))(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(-1,0,10)\n"),
         ""
     );
 }
@@ -177,7 +183,7 @@ fn codegen_if_without_else_nested() {
 #[test]
 fn arc_string_returned_from_function() {
     assert_eq!(
-        run_compiled("def greet()( \"hi\" )\ngreet()\n"),
+        run_compiled("def (greet())( \"hi\" )\ngreet()\n"),
         ""
     );
 }
@@ -188,7 +194,7 @@ fn arc_string_bound_and_used_twice() {
     // once at scope exit. A double release here would abort.
     assert_eq!(run_compiled("let( s = \"abc\"; s )\n"), "");
     assert_eq!(
-        run_compiled("def echo(x)( x )\nlet( s = \"xy\"; echo(s) )\n"),
+        run_compiled("def (echo(x))( x )\nlet( s = \"xy\"; echo(s) )\n"),
         ""
     );
 }
@@ -197,7 +203,7 @@ fn arc_string_bound_and_used_twice() {
 fn arc_recursion_with_string_result() {
     // Recursive calls return fresh heap values that must be released exactly once.
     assert_eq!(
-        run_compiled("def down(n)(if(n>0)(down(n-1))else(\"done\"))\ndown(8)\n"),
+        run_compiled("def (down(n))(if(n>0)(down(n-1))else(\"done\"))\ndown(8)\n"),
         ""
     );
 }
@@ -244,7 +250,7 @@ fn update_survives_branches() {
 
 #[test]
 fn spawn_and_join_share_state_through_an_array() {
-    let src = "def work(a) ( set(a, 0, 42) )\n\
+    let src = "def (work(a)) ( set(a, 0, 42) )\n\
                update a = arr(1)\n\
                update t = spawn(work, a)\n\
                join(t)\n\
@@ -259,7 +265,7 @@ fn spawn_rejects_thread_targets_that_reach_foreign_calls() {
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
     let err = cg
-        .compile_entry("steal( lib @ ruby )\ndef f(a) ( inc(a)@ruby )\nupdate t = spawn(f, 1)\njoin(t)\n")
+        .compile_entry("steal( lib @ ruby )\ndef (f(a)) ( inc(a)@ruby )\nupdate t = spawn(f, 1)\njoin(t)\n")
         .expect_err("foreign target must be rejected");
     assert!(err.contains("thread-safe"), "unexpected: {}", err);
     // The rejection names the blocking shim so the fix is obvious (§3.4).
@@ -277,7 +283,7 @@ fn spawn_allows_serialized_shim_targets_under_d2() {
     // parallel-call behaviour is proven end-to-end in shim_test (lua).
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
-    cg.compile_entry("steal( lib @ python )\ndef f(a) ( inc(a)@python )\nupdate t = spawn(f, 1)\njoin(t)\n")
+    cg.compile_entry("steal( lib @ python )\ndef (f(a)) ( inc(a)@python )\nupdate t = spawn(f, 1)\njoin(t)\n")
         .expect("serialized (@python) spawn target must compile under D2");
 }
 
@@ -328,7 +334,7 @@ fn arithmetic_ir_has_no_heap_or_refcount_calls() {
     // arithmetic path must never call them.
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
-    cg.compile_entry("def add1(x)(x + 1)\nadd1(41)\n")
+    cg.compile_entry("def (add1(x))(x + 1)\nadd1(41)\n")
         .expect("compile_entry failed:");
     let ir = cg.module().print_to_string().to_string();
     let calls: Vec<&str> = ir
@@ -362,7 +368,7 @@ fn numeric_functions_use_unboxed_f64_abi() {
     // not pay a press_val bitcast at every call boundary.
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
-    cg.compile_entry("def add1(x)(x + 1)\nadd1(41)\n")
+    cg.compile_entry("def (add1(x))(x + 1)\nadd1(41)\n")
         .expect("compile_entry failed:");
     let ir = cg.module().print_to_string().to_string();
     // `hidden` is the §18.2 visibility pass; the ABI point is `double`.
@@ -464,19 +470,19 @@ fn nested_if_in_else_branch_verifies() {
     // phi must name that block, not the else entry, or llc rejects the IR.
     assert_eq!(
         run_compiled(
-            "def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(5, 0, 10)\n"
+            "def (clamp(v,lo,hi))(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(5, 0, 10)\n"
         ),
         ""
     );
     assert_eq!(
         run_compiled(
-            "def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(0 - 5, 0, 10)\n"
+            "def (clamp(v,lo,hi))(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(0 - 5, 0, 10)\n"
         ),
         ""
     );
     assert_eq!(
         run_compiled(
-            "def clamp(v,lo,hi)(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(50, 0, 10)\n"
+            "def (clamp(v,lo,hi))(if(v<lo)(lo)else(if(v>hi)(hi)else(v)))\nclamp(50, 0, 10)\n"
         ),
         ""
     );
@@ -487,7 +493,7 @@ fn recursive_numeric_call_is_tail_marked() {
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
     cg.compile_entry(
-        "def countdown(n, total)(if(n < 1)(total)else(countdown(n - 1, total + 1)))\n\
+        "def (countdown(n, total))(if(n < 1)(total)else(countdown(n - 1, total + 1)))\n\
          countdown(3, 0)\n",
     )
     .expect("compile_entry failed:");
@@ -513,10 +519,10 @@ fn emit_ir(source: &str) -> String {
 /// output must match this serial output.
 #[test]
 fn codegen_ir_is_deterministic_across_runs() {
-    let source = "def a(x)(x + 1)\n\
-                  def b(x)(if(x > 0)(a(x))else(\"neg\"))\n\
-                  def c(s)(let(t = \"p\"; t))\n\
-                  def d(n)(loop(n)(n))\n\
+    let source = "def (a(x))(x + 1)\n\
+                  def (b(x))(if(x > 0)(a(x))else(\"neg\"))\n\
+                  def (c(s))(let(t = \"p\"; t))\n\
+                  def (d(n))(loop(n)(n))\n\
                   b(3)\nc(\"q\")\nd(2)\n";
     let first = emit_ir(source);
     assert!(

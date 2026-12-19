@@ -5,6 +5,15 @@ impl<'ctx> Codegen<'ctx> {
         name: &str,
         args: &[Expr],
     ) -> Result<Repr<'ctx>, String> {
+        self.compile_function_call_with_tag(name, args, false)
+    }
+
+    pub(super) fn compile_function_call_with_tag(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        explicit_tag: bool,
+    ) -> Result<Repr<'ctx>, String> {
         if matches!(name, "spawn" | "join") {
             return self.compile_thread_builtin(name, args);
         }
@@ -17,6 +26,14 @@ impl<'ctx> Codegen<'ctx> {
             "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" | "hash"
         ) {
             return self.compile_int_builtin(name, args);
+        }
+        if !explicit_tag && !self.untagged_functions.contains(name) {
+            if let Some((tag, _)) = self.tagged_functions.iter().find(|(_, f)| f == name) {
+                return Err(format!(
+                    "`{}` is defined under `@{}`; call it as `{}(...)@{}`",
+                    name, tag, name, tag
+                ));
+            }
         }
         let fv = self
             .functions
@@ -117,6 +134,20 @@ impl<'ctx> Codegen<'ctx> {
         args: &[Expr],
         language: &str,
     ) -> Result<Repr<'ctx>, String> {
+        // A tagged Press function defined with `def (name()@tag)(body)` is
+        // called the same way as a foreign function, but runs Press code.
+        if self
+            .tagged_functions
+            .contains(&(language.to_string(), function.to_string()))
+        {
+            return self.compile_function_call_with_tag(function, args, true);
+        }
+        if self.untagged_functions.contains(function) {
+            return Err(format!(
+                "`{}` has no tag; call it without `@{}`",
+                function, language
+            ));
+        }
         let func_ptr = self.string_ptr(function);
         let lang_ptr = self.string_ptr(language);
         let mut vals = Vec::new();
@@ -218,20 +249,37 @@ impl<'ctx> Codegen<'ctx> {
         self.import_stack.push(canonical);
         let source = std::fs::read_to_string(&module_path)
             .map_err(|e| format!("failed to read module '{}': {}", module, e))?;
+        let mut env = crate::parser::Environment {
+            variables: HashMap::new(),
+            functions: HashMap::new(),
+            tags: Default::default(),
+            tagged_functions: Default::default(),
+        };
         for line in crate::parser::logical_lines(&source) {
             let line = line.trim();
-            if line.is_empty() || line.starts_with('#') || !line.starts_with("def ") {
+            if line.is_empty() || line.starts_with('#') || !crate::parser::is_def_start(line) {
                 continue;
             }
-            let mut env = crate::parser::Environment {
-                variables: HashMap::new(),
-                functions: HashMap::new(),
-            };
             let (expr, _) = crate::parser::parse_def(line, 0, &mut env)
                 .map_err(|e| format!("parse error in imported def '{}': {}", module, e))?;
-            if let Expr::FunctionDef(name, params, body) = expr {
-                self.declare_function(&name, &params)?;
-                self.compile_function_body(&name, &params, &body)?;
+            match expr {
+                Expr::FunctionDef(name, params, body) => {
+                    self.untagged_functions.insert(name.clone());
+                    self.declare_function(&name, &params)?;
+                    self.compile_function_body(&name, &params, &body)?;
+                }
+                Expr::TaggedFunctionDef {
+                    tag,
+                    name,
+                    params,
+                    body,
+                } => {
+                    self.tagged_functions.insert((tag, name.clone()));
+                    self.declare_function(&name, &params)?;
+                    self.compile_function_body(&name, &params, &body)?;
+                }
+                Expr::TagDef(_) => {}
+                _ => {}
             }
         }
         self.import_stack.pop();

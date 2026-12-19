@@ -1,4 +1,21 @@
 use super::*;
+
+/// Pull the line number out of a `parse error at line N: ...` message so a
+/// build diagnostic can place the error on that line. Returns the line and
+/// the message to show (the location is carried by the diagnostic itself).
+fn split_parse_error_line(message: &str) -> (Option<u32>, String) {
+    let Some(rest) = message.strip_prefix("parse error at line ") else {
+        return (None, message.to_string());
+    };
+    let Some((digits, tail)) = rest.split_once(':') else {
+        return (None, message.to_string());
+    };
+    match digits.trim().parse::<u32>() {
+        Ok(line) => (Some(line), format!("parse error:{tail}")),
+        Err(_) => (None, message.to_string()),
+    }
+}
+
 /// Sidecar that holds the SHA-256 of a cached shim object.
 pub(crate) fn shim_digest_path(object: &Path) -> PathBuf {
     let mut name = object.as_os_str().to_owned();
@@ -85,11 +102,12 @@ pub(crate) fn build_with_llvm(
     // are linked in unit order. `--codegen-units 1` (the default) is the
     // serial path and produces `press.o` exactly as before.
     let analysis = press::codegen::Analysis::analyze(&source).map_err(|e| {
+        let (line, message) = split_parse_error_line(&e);
         progress.diagnostic(crate::rho_ui::Diagnostic {
             stage: Some("codegen".into()),
-            message: format!("codegen error: {}", e),
+            message: message.clone(),
             file: Some(entry.display().to_string()),
-            line: None,
+            line,
         });
         format!("codegen error: {}", e)
     })?;

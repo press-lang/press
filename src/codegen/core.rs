@@ -229,6 +229,8 @@ impl<'ctx> Codegen<'ctx> {
             function_returns: HashMap::new(),
             numeric_functions: HashMap::new(),
             stolen_languages: BTreeSet::new(),
+            tagged_functions: BTreeSet::new(),
+            untagged_functions: BTreeSet::new(),
             current_fn: None,
             import_stack: Vec::new(),
             analysis: None,

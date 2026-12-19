@@ -42,8 +42,10 @@ fn test_eval_function_call_returns_arg() {
     let mut env = Environment {
         variables: std::collections::HashMap::new(),
         functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
     };
-    press_parse_def("def f(x)(x)", 0, &mut env).expect("parse_def failed");
+    press_parse_def("def (f(x))(x)", 0, &mut env).expect("parse_def failed");
     let mut interp = interp_from_env(env);
     assert_eq!(
         interp
@@ -61,8 +63,10 @@ fn test_eval_function_call_binds_param() {
     let mut env = Environment {
         variables: std::collections::HashMap::new(),
         functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
     };
-    press_parse_def("def f(x)(x)", 0, &mut env).expect("parse_def failed");
+    press_parse_def("def (f(x))(x)", 0, &mut env).expect("parse_def failed");
     let mut interp = interp_from_env(env);
     assert_eq!(
         interp
@@ -80,8 +84,10 @@ fn test_eval_function_call_multi_param_returns_first() {
     let mut env = Environment {
         variables: std::collections::HashMap::new(),
         functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
     };
-    press_parse_def("def add(a, b)(a)", 0, &mut env).expect("parse_def failed");
+    press_parse_def("def (add(a, b))(a)", 0, &mut env).expect("parse_def failed");
     let mut interp = interp_from_env(env);
     assert_eq!(
         interp
@@ -92,6 +98,117 @@ fn test_eval_function_call_multi_param_returns_first() {
             .unwrap(),
         Value::Number(1.0)
     );
+}
+
+#[test]
+fn test_eval_tagged_function_call() {
+    let mut env = Environment {
+        variables: std::collections::HashMap::new(),
+        functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
+    };
+    press_parse_def("def(@mytag)", 0, &mut env).expect("parse tag failed");
+    press_parse_def("def (f(x)@mytag)(x + 1)", 0, &mut env)
+        .expect("parse tagged def failed");
+    let mut interp = interp_from_env(env);
+    let call = Expr::ForeignCall {
+        function: "f".to_string(),
+        args: vec![Expr::Number(5.0)],
+        language: "mytag".to_string(),
+    };
+    assert_eq!(interp.eval(&call).unwrap(), Value::Number(6.0));
+}
+
+#[test]
+fn test_eval_untagged_function_without_tag() {
+    let mut env = Environment {
+        variables: std::collections::HashMap::new(),
+        functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
+    };
+    press_parse_def("def (f(x))(x + 1)", 0, &mut env).expect("parse def failed");
+    let mut interp = interp_from_env(env);
+    assert_eq!(
+        interp
+            .eval(&Expr::FunctionCall(
+                "f".to_string(),
+                vec![Expr::Number(2.0)]
+            ))
+            .unwrap(),
+        Value::Number(3.0)
+    );
+}
+
+#[test]
+fn test_eval_tagged_function_bare_call_errors() {
+    let mut env = Environment {
+        variables: std::collections::HashMap::new(),
+        functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
+    };
+    press_parse_def("def(@mytag)", 0, &mut env).expect("parse tag failed");
+    press_parse_def("def (f(x)@mytag)(x + 1)", 0, &mut env)
+        .expect("parse tagged def failed");
+    let mut interp = interp_from_env(env);
+    let err = interp
+        .eval(&Expr::FunctionCall(
+            "f".to_string(),
+            vec![Expr::Number(2.0)],
+        ))
+        .unwrap_err();
+    assert!(err.contains("defined under"), "{}", err);
+}
+
+#[test]
+fn test_eval_untagged_function_tagged_call_errors() {
+    let mut env = Environment {
+        variables: std::collections::HashMap::new(),
+        functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
+    };
+    press_parse_def("def(@mytag)", 0, &mut env).expect("parse tag failed");
+    press_parse_def("def (f(x))(x + 1)", 0, &mut env).expect("parse def failed");
+    let mut interp = interp_from_env(env);
+    let err = interp
+        .eval(&Expr::ForeignCall {
+            function: "f".to_string(),
+            args: vec![Expr::Number(2.0)],
+            language: "mytag".to_string(),
+        })
+        .unwrap_err();
+    assert!(err.contains("has no tag"), "{}", err);
+}
+
+#[test]
+fn test_eval_unknown_function_returns_error() {
+    let mut interp = new_interp();
+    let err = interp
+        .eval(&Expr::FunctionCall("missing".to_string(), Vec::new()))
+        .unwrap_err();
+    assert!(err.contains("unknown function"), "{}", err);
+}
+
+#[test]
+fn test_eval_if_truthy_string_and_number() {
+    let mut interp = new_interp();
+    for cond in [Expr::Number(2.0), Expr::String("x".to_string())] {
+        let expr = Expr::IfCond(
+            Box::new(cond),
+            Box::new(Expr::Number(42.0)),
+            None,
+        );
+        assert_eq!(interp.eval(&expr).unwrap(), Value::Number(42.0));
+    }
+    let falsey = Expr::IfCond(
+        Box::new(Expr::String(String::new())),
+        Box::new(Expr::Number(1.0)),
+        Some(Box::new(Expr::Number(2.0))),
+    );
+    assert_eq!(interp.eval(&falsey).unwrap(), Value::Number(2.0));
 }
 
 #[test]

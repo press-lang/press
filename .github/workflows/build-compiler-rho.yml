@@ -107,7 +107,7 @@ jobs:
           mkdir -p smoke/pressSRC
           cat > smoke/pressSRC/main.pressl <<'EOF'
           steal( math @ python "true" )
-          def add(a, b)(a + b)
+          def (add(a, b))(a + b)
           add(2, 3)
           EOF
           ( cd smoke && ../target/release/rho build )
@@ -171,5 +171,151 @@ jobs:
         with:
           name: presslang-deb-ubuntu-latest
           path: presslang.deb
+          if-no-files-found: error
+          retention-days: 7
+
+  # Fedora and Arch build/package jobs run in distro containers and use the
+  # pinned LLVM 21.1.0 release tarball so they do not depend on the LLVM
+  # version in the distro package repositories.
+  build-fedora:
+    name: Build and package on Fedora
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          dnf install -y git curl ca-certificates tar xz gcc gcc-c++ make \
+            rpm-build python3 nodejs npm ruby-devel lua-devel lua \
+            java-21-openjdk-devel lld
+
+      - name: Install LLVM 21
+        run: sh .github/scripts/install-llvm21.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        run: cargo build --release --quiet
+
+      - name: Verify binaries
+        run: |
+          ls -la target/release/presslang target/release/rho
+          ./target/release/rho help
+          printf '%s\n' "$GITHUB_SHA" > target/release/press-binaries.commit
+
+      - name: rho build smoke test
+        run: |
+          mkdir -p smoke/pressSRC
+          cat > smoke/pressSRC/main.pressl <<'PRESSEOF'
+          steal( math @ python "true" )
+          def (add(a, b))(a + b)
+          add(2, 3)
+          PRESSEOF
+          ( cd smoke && ../target/release/rho build )
+          test -x smoke/press
+          ( cd smoke && ./press )
+
+      - name: Build .rpm package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          ./.github/scripts/build-rpm.sh target/release \
+            "${version}+git$(git rev-parse --short HEAD)" presslang.rpm
+
+      - name: Verify .rpm package
+        run: |
+          rpm -qip presslang.rpm
+          rpm -qlp presslang.rpm
+          rpm -qlp presslang.rpm | grep -q '/usr/bin/presslang$'
+          rpm -qlp presslang.rpm | grep -q '/usr/bin/rho$'
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: press-binaries-fedora-latest
+          path: |
+            target/release/presslang
+            target/release/rho
+            target/release/press-binaries.commit
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload .rpm package
+        uses: actions/upload-artifact@v4
+        with:
+          name: presslang-rpm-fedora-latest
+          path: presslang.rpm
+          if-no-files-found: error
+          retention-days: 7
+
+  build-arch:
+    name: Build and package on Arch Linux
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm base-devel git curl ca-certificates tar xz \
+            zstd libarchive python nodejs npm ruby lua jdk-openjdk lld
+
+      - name: Install LLVM 21
+        run: sh .github/scripts/install-llvm21.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        run: cargo build --release --quiet
+
+      - name: Verify binaries
+        run: |
+          ls -la target/release/presslang target/release/rho
+          ./target/release/rho help
+          printf '%s\n' "$GITHUB_SHA" > target/release/press-binaries.commit
+
+      - name: rho build smoke test
+        run: |
+          mkdir -p smoke/pressSRC
+          cat > smoke/pressSRC/main.pressl <<'PRESSEOF'
+          steal( math @ python "true" )
+          def (add(a, b))(a + b)
+          add(2, 3)
+          PRESSEOF
+          ( cd smoke && ../target/release/rho build )
+          test -x smoke/press
+          ( cd smoke && ./press )
+
+      - name: Build Arch package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          ./.github/scripts/build-pacman.sh target/release \
+            "${version}+git$(git rev-parse --short HEAD)" presslang.pkg.tar.zst
+
+      - name: Verify Arch package
+        run: |
+          pacman -Qip presslang.pkg.tar.zst
+          pacman -Qlp presslang.pkg.tar.zst
+          pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/bin/presslang'
+          pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/bin/rho'
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: press-binaries-arch-latest
+          path: |
+            target/release/presslang
+            target/release/rho
+            target/release/press-binaries.commit
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Arch package
+        uses: actions/upload-artifact@v4
+        with:
+          name: presslang-pacman-arch-latest
+          path: presslang.pkg.tar.zst
           if-no-files-found: error
           retention-days: 7

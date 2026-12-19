@@ -34,6 +34,8 @@ impl Interp {
             env: Environment {
                 variables: HashMap::new(),
                 functions: HashMap::new(),
+                tags: Default::default(),
+                tagged_functions: Default::default(),
             },
             foreign: ForeignRegistry::default(),
             scope: crate::resolve::Scope::default(),
@@ -46,6 +48,32 @@ impl Interp {
     /// same `build_scope` + `resolve_call` logic as a rewrite pass.
     pub fn set_scope(&mut self, scope: crate::resolve::Scope) {
         self.scope = scope;
+    }
+
+    fn call_function(&mut self, f: crate::expr::Function, args: &[Expr]) -> Result<Value, String> {
+        if args.len() != f.params.len() {
+            return Err(format!(
+                "Expected {} args, got {}",
+                f.params.len(),
+                args.len()
+            ));
+        }
+        let mut fi = Interp::new();
+        fi.import_stack = self.import_stack.clone();
+        fi.scope = self.scope.clone();
+        fi.env.functions = self.env.functions.clone();
+        fi.env.tags = self.env.tags.clone();
+        fi.env.tagged_functions = self.env.tagged_functions.clone();
+        for (p, a) in f.params.iter().zip(args.iter()) {
+            let v = self.eval(a)?;
+            fi.env.variables.insert(p.clone(), v);
+        }
+        let result = fi.eval_box(&f.body)?;
+        if let Some(ret_val) = fi.return_value.take() {
+            Ok(ret_val)
+        } else {
+            Ok(result)
+        }
     }
 
     /// Resolve a bare call name through the shared scope. `None` means press
@@ -85,38 +113,29 @@ impl Interp {
                     return self.eval_int_builtin(n, args);
                 }
                 if let Some(f) = self.env.functions.get(n) {
-                    if args.len() != f.params.len() {
-                        return Err(format!(
-                            "Expected {} args, got {}",
-                            f.params.len(),
-                            args.len()
-                        ));
-                    }
-                    let f = f.clone();
-                    let mut fi = Interp::new();
-                    fi.import_stack = self.import_stack.clone();
-                    for (p, a) in f.params.iter().zip(args.iter()) {
-                        let v = fi.eval(a)?;
-                        fi.env.variables.insert(p.clone(), v);
-                    }
-                    let result = fi.eval_box(&f.body)?;
-                    if let Some(ret_val) = fi.return_value.take() {
-                        Ok(ret_val)
-                    } else {
-                        Ok(result)
-                    }
+                    self.call_function(f.clone(), args)
+                } else if let Some((tag, _)) = self
+                    .env
+                    .tagged_functions
+                    .keys()
+                    .find(|(_, name)| name == n)
+                {
+                    Err(format!(
+                        "`{}` is defined under `@{}`; call it as `{}(...)@{}`",
+                        n, tag, n, tag
+                    ))
                 } else if self.resolve_foreign(n).is_some() {
                     // Bare call resolved through the shared module scope to a
                     // foreign target: same stub the explicit `f()@lang` path
                     // takes (the interpreter does not integrate libraries).
                     Ok(Value::Null)
                 } else {
-                    panic!("Not implemented: external")
+                    Err(format!("unknown function: {}", n))
                 }
             }
             Expr::IfCond(c, tb, fb) => {
                 let cv = self.eval(c)?;
-                if cv == Value::Boolean(true) || cv == Value::Number(1.0) {
+                if Self::is_truthy(&cv) {
                     self.eval(tb)
                 } else if let Some(fb) = fb {
                     self.eval(fb)
@@ -145,11 +164,28 @@ impl Interp {
             },
             Expr::Steal { .. } => Ok(Value::Null),
             Expr::Use { .. } => Ok(Value::Null),
+            Expr::TagDef(_) => Ok(Value::Null),
+            Expr::TaggedFunctionDef { .. } => Ok(Value::Null),
             Expr::ForeignCall {
-                function: _,
-                args: _,
-                language: _,
-            } => Ok(Value::Null),
+                function,
+                args,
+                language,
+            } => {
+                if let Some(f) = self
+                    .env
+                    .tagged_functions
+                    .get(&(language.clone(), function.clone()))
+                {
+                    self.call_function(f.clone(), args)
+                } else if self.env.functions.contains_key(function) {
+                    Err(format!(
+                        "`{}` has no tag; call it without `@{}`",
+                        function, language
+                    ))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
             Expr::Loop { condition, body } => {
                 loop {
                     let cond_val = self.eval(condition)?;
@@ -187,9 +223,7 @@ impl Interp {
                 }
                 result
             }
-            Expr::FunctionDef(_, _, _) => {
-                panic!("FunctionDef should be handled during def{{ parsing")
-            }
+            Expr::FunctionDef(_, _, _) => Ok(Value::Null),
             Expr::Neg(e) => {
                 let v = self.eval(e)?;
                 Ok(Value::Number(-to_f64(&v)))
@@ -242,6 +276,8 @@ impl Interp {
                 let mut imported_env = Environment {
                     variables: HashMap::new(),
                     functions: HashMap::new(),
+                    tags: Default::default(),
+                    tagged_functions: Default::default(),
                 };
                 // Parse all lines from the imported module
                 let lines: Vec<&str> = source.lines().collect();
@@ -250,7 +286,7 @@ impl Interp {
                     if line.is_empty() || line.starts_with('#') {
                         continue;
                     }
-                    if line.starts_with("def ") {
+                    if crate::parser::is_def_start(line) {
                         crate::parser::parse_def(line, 0, &mut imported_env).map_err(|e| {
                             format!("parse error in imported def '{}': {}", module, e)
                         })?;
@@ -272,9 +308,15 @@ impl Interp {
                         imported_env = temp_interp.env;
                     }
                 }
-                // Merge imported functions into current env
+                // Merge imported functions and tags into current env
                 for (name, func) in imported_env.functions {
                     self.env.functions.entry(name).or_insert(func);
+                }
+                for tag in imported_env.tags {
+                    self.env.tags.insert(tag);
+                }
+                for (key, func) in imported_env.tagged_functions {
+                    self.env.tagged_functions.entry(key).or_insert(func);
                 }
                 self.import_stack.pop();
                 Ok(Value::Null)

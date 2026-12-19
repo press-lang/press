@@ -26,6 +26,8 @@ pub fn parse_def_test(input: &str) -> (Expr, Function) {
     let mut env = Environment {
         variables: std::collections::HashMap::new(),
         functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
     };
     let (expr, _) = press_parse_def(input, 0, &mut env).expect("parse_def failed");
     let func_name = match &expr {

@@ -21,17 +21,19 @@ pub fn collect_steals_from_text(text: &str) -> Result<Vec<RhoEntry>, String> {
 
 fn parse_statements(text: &str) -> Result<Vec<Expr>, String> {
     let mut expressions = Vec::new();
-    for source in crate::parser::logical_lines(text) {
-        let mut env = crate::parser::Environment {
-            variables: std::collections::HashMap::new(),
-            functions: std::collections::HashMap::new(),
-        };
-        let (expr, _) = if source.starts_with("def ") {
+    let mut env = crate::parser::Environment {
+        variables: std::collections::HashMap::new(),
+        functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
+    };
+    for (line_no, source) in crate::parser::logical_lines_with_starts(text) {
+        let (expr, _) = if crate::parser::is_def_start(&source) {
             crate::parser::parse_def(&source, 0, &mut env)
         } else {
             crate::parser::parse_expr(&source, 0)
         }
-        .map_err(|e| format!("parse error: {}", e))?;
+        .map_err(|e| crate::parser::format_parse_error(line_no, &source, &e))?;
         expressions.push(expr);
     }
     Ok(expressions)
@@ -57,6 +59,7 @@ fn collect_steals(expr: &Expr, out: &mut Vec<RhoEntry>) {
             command: None,
         }),
         Expr::FunctionDef(_, _, body) => collect_steals(body, out),
+        Expr::TaggedFunctionDef { body, .. } => collect_steals(body, out),
         Expr::Let { bindings, body } => {
             for b in bindings {
                 if let Some(v) = &b.default {
@@ -101,7 +104,12 @@ fn collect_steals(expr: &Expr, out: &mut Vec<RhoEntry>) {
                 collect_steals(&f.body, out);
             }
         }
-        Expr::Number(_) | Expr::String(_) | Expr::Boolean(_) | Expr::Null | Expr::Variable(_) => {}
+        Expr::TagDef(_)
+        | Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Boolean(_)
+        | Expr::Null
+        | Expr::Variable(_) => {}
     }
 }
 
@@ -123,9 +131,10 @@ fn contains_press_ui(expr: &Expr) -> bool {
         Expr::ForeignCall { language, args, .. } => {
             language.eq_ignore_ascii_case("pressUI") || args.iter().any(contains_press_ui)
         }
-        Expr::FunctionDef(_, _, body) | Expr::Return(body) | Expr::Neg(body) => {
-            contains_press_ui(body)
-        }
+        Expr::FunctionDef(_, _, body)
+        | Expr::TaggedFunctionDef { body, .. }
+        | Expr::Return(body)
+        | Expr::Neg(body) => contains_press_ui(body),
         Expr::Let { bindings, body } => {
             bindings
                 .iter()
@@ -146,6 +155,7 @@ fn contains_press_ui(expr: &Expr) -> bool {
         Expr::Import { functions, .. } => functions.values().any(|f| contains_press_ui(&f.body)),
         Expr::Steal { .. }
         | Expr::Use { .. }
+        | Expr::TagDef(_)
         | Expr::Number(_)
         | Expr::String(_)
         | Expr::Boolean(_)
@@ -205,6 +215,7 @@ fn collect_foreign_targets(expr: &Expr, out: &mut Vec<ForeignTarget>) {
             }
         }
         Expr::FunctionDef(_, _, body) => collect_foreign_targets(body, out),
+        Expr::TaggedFunctionDef { body, .. } => collect_foreign_targets(body, out),
         Expr::Let { bindings, body } => {
             for b in bindings {
                 if let Some(v) = &b.default {
@@ -251,6 +262,7 @@ fn collect_foreign_targets(expr: &Expr, out: &mut Vec<ForeignTarget>) {
         }
         Expr::Steal { .. }
         | Expr::Use { .. }
+        | Expr::TagDef(_)
         | Expr::Number(_)
         | Expr::String(_)
         | Expr::Boolean(_)

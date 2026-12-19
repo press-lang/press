@@ -128,7 +128,10 @@ fn collect_bindings(expr: &Expr, scope: &mut Scope) {
             language: language.clone(),
             alias: None,
         }),
-        Expr::FunctionDef(_, _, body) => collect_bindings(body, scope),
+        Expr::FunctionDef(_, _, body) | Expr::TaggedFunctionDef { body, .. } => {
+            collect_bindings(body, scope)
+        }
+        Expr::TagDef(_) => {}
         Expr::Let { bindings, body } => {
             for b in bindings {
                 if let Some(v) = &b.default {
@@ -173,7 +176,12 @@ fn collect_bindings(expr: &Expr, scope: &mut Scope) {
                 collect_bindings(&f.body, scope);
             }
         }
-        Expr::Number(_) | Expr::String(_) | Expr::Boolean(_) | Expr::Null | Expr::Variable(_) => {}
+        Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Boolean(_)
+        | Expr::Null
+        | Expr::Variable(_)
+        | Expr::TagDef(_) => {}
     }
 }
 
@@ -372,6 +380,24 @@ pub fn rewrite_expr(
                 Box::new(rewrite_expr(*b, scope, &inner)?),
             ))
         }
+        Expr::TaggedFunctionDef {
+            tag,
+            name,
+            params,
+            body,
+        } => {
+            let mut inner = press_names.clone();
+            for param in &params {
+                inner.insert(param.clone());
+            }
+            Ok(Expr::TaggedFunctionDef {
+                tag,
+                name,
+                params,
+                body: Box::new(rewrite_expr(*body, scope, &inner)?),
+            })
+        }
+        Expr::TagDef(tag) => Ok(Expr::TagDef(tag)),
         Expr::Neg(e) => Ok(Expr::Neg(Box::new(rewrite_expr(*e, scope, press_names)?))),
         Expr::Update { name, value } => Ok(Expr::Update {
             name,

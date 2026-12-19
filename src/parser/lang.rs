@@ -7,10 +7,12 @@ use super::*;
 pub fn parse_steal(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     let r = &i[pos + 5..];
     if !r.starts_with("(") {
-        return Err("Expected steal(".to_string());
+        return Err("expected `(` after `steal`, e.g. `steal( lib @ python )`".to_string());
     }
     let r = &r[1..];
-    let paren_end = r.find(')').ok_or("Expected )")?;
+    let paren_end = r
+        .find(')')
+        .ok_or("missing closing `)` in `steal()`, e.g. `steal( lib @ python )`")?;
 
     let inside = r[..paren_end].trim();
 
@@ -19,7 +21,7 @@ pub fn parse_steal(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     let after_paren = r[paren_end + 1..].trim_start();
     if !after_paren.is_empty() {
         return Err(
-            "Expected \")\" to end steal() — extra text after parens is not allowed; \"@ language\" must be inside the parens, e.g. steal( lib @ python )".to_string(),
+            "extra text after `steal()`: `@language` must be inside the parens, e.g. `steal( lib @ python )`".to_string(),
         );
     }
 
@@ -33,7 +35,9 @@ pub fn parse_steal(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         .chars()
         .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '/' || c == '.')
     {
-        return Err(format!("invalid library name: {}", library));
+        return Err(format!(
+            "invalid library name `{library}`; use letters, digits, `_`, `-`, `/`, or `.`"
+        ));
     }
 
     let (language, alias, command) = match after_at {
@@ -62,14 +66,16 @@ pub fn parse_steal(i: &str, pos: usize) -> Result<(Expr, usize), String> {
 pub fn parse_use(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     let r = &i[pos + 3..];
     if !r.starts_with('(') {
-        return Err("Expected use(".to_string());
+        return Err("expected `(` after `use`, e.g. `use( lib @ python )`".to_string());
     }
     let r = &r[1..];
-    let paren_end = r.find(')').ok_or("Expected )")?;
+    let paren_end = r
+        .find(')')
+        .ok_or("missing closing `)` in `use()`, e.g. `use( lib @ python )`")?;
     let inside = r[..paren_end].trim();
     let after_paren = r[paren_end + 1..].trim_start();
     if !after_paren.is_empty() {
-        return Err("Expected \")\" to end use() — e.g. use( lib @ python )".to_string());
+        return Err("extra text after `use()`; write `use( lib @ python )`".to_string());
     }
     let at = inside
         .find('@')
@@ -80,7 +86,9 @@ pub fn parse_use(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         return Err("use() needs `library @ language`".to_string());
     }
     if language.contains(char::is_whitespace) || language.contains('"') {
-        return Err(format!("invalid language name: {}", language));
+        return Err(format!(
+            "invalid language name `{language}`; write one name after `@`, e.g. `use( lib @ python )`"
+        ));
     }
     let total_end = pos + 3 + 1 + paren_end + 1;
     Ok((Expr::Use { library, language }, total_end))
@@ -100,7 +108,9 @@ pub(super) fn parse_lang_alias_and_command(
             .unwrap_or(rest.len());
         let alias = rest[..alias_end].trim().to_string();
         if alias.is_empty() || !alias.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err(format!("invalid alias name: {}", alias));
+            return Err(format!(
+                "invalid alias name `{alias}`; use letters, digits, or `_`, e.g. `as np`"
+            ));
         }
         (Some(alias), rest[alias_end..].trim_start())
     } else {
@@ -110,7 +120,7 @@ pub(super) fn parse_lang_alias_and_command(
         if first == '"' {
             let close = after_alias[1..]
                 .find('"')
-                .ok_or("Expected closing quote for steal command")?
+                .ok_or("missing closing `\"` in the steal command string")?
                 + 1;
             Some(after_alias[1..close].to_string())
         } else {
@@ -129,14 +139,14 @@ pub(super) fn parse_lang_alias_and_command(
 pub(super) fn parse_lang_token(rest: &str) -> Result<(String, &str), String> {
     let rest = rest.trim();
     if rest.is_empty() {
-        return Err("Expected language after @".to_string());
+        return Err("expected a language after `@`, e.g. `steal( lib @ python )`".to_string());
     }
     let lang_end = rest
         .find(|c: char| c.is_whitespace() || c == '"')
         .unwrap_or(rest.len());
     let language = rest[..lang_end].trim().to_string();
     if language.is_empty() {
-        return Err("Expected language after @".to_string());
+        return Err("expected a language after `@`, e.g. `steal( lib @ python )`".to_string());
     }
     Ok((language, &rest[lang_end..]))
 }

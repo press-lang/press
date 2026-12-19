@@ -77,6 +77,15 @@ pub enum Expr {
         body: Box<Expr>,
     },
     FunctionDef(String, Vec<String>, Box<Expr>),
+    /// `def(@tag)` — create a new tag.
+    TagDef(String),
+    /// `def (name(params)@tag)(body)` — a function defined under a tag.
+    TaggedFunctionDef {
+        tag: String,
+        name: String,
+        params: Vec<String>,
+        body: Box<Expr>,
+    },
     FunctionCall(String, Vec<Expr>),
     IfCond(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
     /// `try(body)(handler)` — evaluate `body`; if it yields an error value,
@@ -154,7 +163,17 @@ pub fn expr_to_string(expr: &Expr) -> String {
         }
         Expr::FunctionDef(name, params, body) => {
             let ps = params.join(", ");
-            format!("def {}({})({})", name, ps, expr_to_string(body))
+            format!("def ({}({}))({})", name, ps, expr_to_string(body))
+        }
+        Expr::TagDef(tag) => format!("def(@{})", tag),
+        Expr::TaggedFunctionDef {
+            tag,
+            name,
+            params,
+            body,
+        } => {
+            let ps = params.join(", ");
+            format!("def ({}({})@{}) ({})", name, ps, tag, expr_to_string(body))
         }
         Expr::FunctionCall(name, args) => {
             let as_ = args

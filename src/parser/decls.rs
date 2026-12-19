@@ -2,22 +2,31 @@ use super::*;
 pub struct Environment {
     pub variables: std::collections::HashMap<String, Value>,
     pub functions: std::collections::HashMap<String, crate::expr::Function>,
+    /// Tags created by `def(@tag)` in this environment.
+    pub tags: std::collections::HashSet<String>,
+    /// Functions defined under a tag: `(tag, name) -> Function`.
+    pub tagged_functions:
+        std::collections::HashMap<(String, String), crate::expr::Function>,
 }
 
 /// Parse `import( module_name )` where module_name is alphanumeric, `/`, `_`, `-`, `.`
 pub fn parse_import(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     // `import(` is 7 characters; content starts right after the opening paren.
     let r = &i[pos + 7..];
-    let paren_end = r.find(')').ok_or("Expected ) after import module name")?;
+    let paren_end = r
+        .find(')')
+        .ok_or("missing closing `)` after the import module name")?;
     let module = r[..paren_end].trim().to_string();
     if module.is_empty() {
-        return Err("Expected module name in import()".to_string());
+        return Err("expected a module name inside `import()`, e.g. `import( foo )`".to_string());
     }
     if !module
         .chars()
         .all(|c| c.is_alphanumeric() || c == '/' || c == '_' || c == '-' || c == '.')
     {
-        return Err(format!("invalid module name: {}", module));
+        return Err(format!(
+            "invalid module name `{module}`; use letters, digits, `_`, `-`, `/`, or `.`"
+        ));
     }
     let total_end = pos + 7 + paren_end + 1;
     Ok((
@@ -49,7 +58,7 @@ pub fn parse_return(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         p += 1;
     }
     if depth != 0 {
-        return Err("Unbalanced ( in return()".to_string());
+        return Err("missing closing `)` in `return()`".to_string());
     }
     let inner = &r[..p];
     let inner_trimmed = inner.trim();
@@ -61,21 +70,93 @@ pub fn parse_return(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     Ok((Expr::Return(Box::new(expr)), total_end))
 }
 
-pub fn parse_def(i: &str, pos: usize, env: &mut Environment) -> Result<(Expr, usize), String> {
-    let r = &i[pos + 4..];
-    // New syntax: def name(params)(body)
-    // Find the first '(' which starts the params
-    let paren_start = r.find('(').ok_or("Expected def name(params)")?;
-    let header = &r[..paren_start].trim_start();
-    let name = header.trim().to_string();
-    let params_str = &r[paren_start + 1..];
-    let paren_end = params_str.find(')').ok_or("Expected def name(params)")?;
-    if paren_end != params_str.len() - 1
-        && !params_str[paren_end + 1..].trim_start().starts_with('(')
-    {
-        // There may be whitespace then '(' for the body
+/// True when a logical line starts a function definition (`def ...` or
+/// `def(...)`).
+pub fn is_def_start(source: &str) -> bool {
+    source.starts_with("def ") || source.starts_with("def(")
+}
+
+/// Find the `)` that matches the `(` at `open`, skipping quoted strings.
+fn find_matching_paren(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate().skip(open) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
     }
-    let params_inner = &params_str[..paren_end];
+    None
+}
+
+/// Parse a tag name for `def(@tag)`.
+fn parse_tag_name(sig: &str) -> Result<String, String> {
+    let tag = sig.trim().trim_start_matches('@').trim();
+    if tag.is_empty() {
+        return Err("expected a tag name after `@`, e.g. `def(@mytag)`".to_string());
+    }
+    if tag.contains('@')
+        || tag.contains('(')
+        || tag.contains(')')
+        || tag.contains('"')
+        || tag.chars().any(char::is_whitespace)
+    {
+        return Err(format!("invalid tag name `{tag}`; use one name without spaces"));
+    }
+    Ok(tag.to_string())
+}
+
+/// Parse the signature inside `def ( ... )`: `name`, `name(params)`,
+/// optionally followed by `@tag`.
+fn parse_signature(sig: &str) -> Result<(String, Vec<String>, Option<String>), String> {
+    let sig = sig.trim();
+    if sig.is_empty() {
+        return Err("expected a function name in the def signature".to_string());
+    }
+    let (core, tag) = match sig.rfind('@') {
+        Some(at) => {
+            let tag = parse_tag_name(&sig[at + 1..])?;
+            (sig[..at].trim(), Some(tag))
+        }
+        None => (sig, None),
+    };
+    let (name, params_inner) = if let Some(open) = core.find('(') {
+        if !core.ends_with(')') {
+            return Err(
+                "missing closing `)` after the def parameters, e.g. `def (f(x))( body )`"
+                    .to_string(),
+            );
+        }
+        let name = core[..open].trim();
+        if core[open + 1..core.len() - 1].contains(')') {
+            return Err("unexpected `)` in the def parameters".to_string());
+        }
+        (name, &core[open + 1..core.len() - 1])
+    } else {
+        (core, "")
+    };
+    if name.is_empty() {
+        return Err("expected a function name in the def signature".to_string());
+    }
     let params = if params_inner.trim().is_empty() {
         Vec::new()
     } else {
@@ -85,43 +166,90 @@ pub fn parse_def(i: &str, pos: usize, env: &mut Environment) -> Result<(Expr, us
             .filter(|s| !s.is_empty())
             .collect()
     };
-    // After the params ')', the body starts with '('
-    let after_params = &params_str[paren_end + 1..];
-    let body_trimmed = after_params.trim_start();
-    let body_ws = after_params.len() - body_trimmed.len();
-    if !body_trimmed.starts_with('(') {
-        return Err("Expected ( for def body".to_string());
+    Ok((name.to_string(), params, tag))
+}
+
+pub fn parse_def(i: &str, pos: usize, env: &mut Environment) -> Result<(Expr, usize), String> {
+    let rest = &i[pos..];
+    if !rest.starts_with("def") {
+        return Err("expected `def` at the start of a function definition".to_string());
     }
-    let body_content = &body_trimmed[1..];
-    let mut depth = 1usize;
-    let mut close = 0usize;
-    for (idx, c) in body_content.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    close = idx;
-                    break;
-                }
-            }
-            _ => {}
+    let bytes = i.as_bytes();
+    let mut p = pos + 3;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    if p >= bytes.len() {
+        return Err("expected a function signature after `def`, e.g. `def (f(x))( body )`".to_string());
+    }
+    if bytes[p] == b'(' {
+        let sig_close = find_matching_paren(i, p).ok_or(
+            "missing closing `)` after the def signature, e.g. `def (f(x))( body )`",
+        )?;
+        let sig_inner = i[p + 1..sig_close].trim();
+        if sig_inner.starts_with('@') {
+            // `def(@tag)` creates a tag and has no body.
+            let tag = parse_tag_name(sig_inner)?;
+            env.tags.insert(tag.clone());
+            return Ok((Expr::TagDef(tag), sig_close + 1));
+        }
+        let (name, params, tag) = parse_signature(sig_inner)?;
+        p = sig_close + 1;
+        return finish_def(i, p, name, params, tag, env);
+    }
+    Err("expected `(` after `def`, e.g. `def (f(x))( body )` or `def(@tag)`".to_string())
+}
+
+fn finish_def(
+    i: &str,
+    mut p: usize,
+    name: String,
+    params: Vec<String>,
+    tag: Option<String>,
+    env: &mut Environment,
+) -> Result<(Expr, usize), String> {
+    let bytes = i.as_bytes();
+    if let Some(tag) = &tag {
+        if !env.tags.contains(tag) {
+            return Err(format!(
+                "tag `{}` is not created; add `def(@{})` before defining a function under it",
+                tag, tag
+            ));
         }
     }
-    if depth != 0 {
-        return Err("Unbalanced parens".to_string());
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
     }
-    let body_str = &body_content[..close].trim();
+    if p >= bytes.len() || bytes[p] != b'(' {
+        return Err("expected `(` to start the def body, e.g. `def (f(x))( body )`".to_string());
+    }
+    let body_close = find_matching_paren(i, p)
+        .ok_or("missing closing `)` in the def body".to_string())?;
+    let body_str = i[p + 1..body_close].trim();
     if body_str.is_empty() {
         return Err("def body must not be empty".to_string());
     }
     let (body, _) = parse_expr(body_str, 0)?;
-    let total_end = pos + 4 + paren_start + 1 + paren_end + 1 + body_ws + 1 + close + 1;
+    let total_end = body_close + 1;
     let store = crate::expr::Function {
         name: name.clone(),
         params: params.clone(),
         body: Box::new(body.clone()),
     };
+    if let Some(tag) = tag {
+        env.tagged_functions
+            .insert((tag.clone(), name.clone()), store);
+        return Ok((
+            Expr::TaggedFunctionDef {
+                tag,
+                name,
+                params,
+                body: Box::new(body),
+            },
+            total_end,
+        ));
+    }
     env.functions.insert(name.clone(), store);
     Ok((Expr::FunctionDef(name, params, Box::new(body)), total_end))
 }
+

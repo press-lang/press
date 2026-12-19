@@ -18,7 +18,7 @@ pub fn parse_num(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         }
     }
     if digits == 0 {
-        return Err("Expected number".to_string());
+        return Err("expected a number".to_string());
     }
     // Scientific notation: 6.674e-11, 1e308, 2E+3.
     if matches!(bytes.get(end), Some(b'e' | b'E')) {
@@ -36,14 +36,16 @@ pub fn parse_num(i: &str, pos: usize) -> Result<(Expr, usize), String> {
             end = exp_start;
         }
     }
-    let n: f64 = i[pos..end].parse().map_err(|_| "Bad number")?;
+    let n: f64 = i[pos..end]
+        .parse()
+        .map_err(|_| format!("invalid number `{}`", &i[pos..end]))?;
     Ok((Expr::Number(n), end))
 }
 
 pub fn parse_str(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     let bytes = i.as_bytes();
     if pos >= bytes.len() || bytes[pos] != b'"' {
-        return Err("Expected string".to_string());
+        return Err("expected a string in double quotes".to_string());
     }
     let mut cursor = pos + 1;
     let mut result = String::new();
@@ -53,7 +55,10 @@ pub fn parse_str(i: &str, pos: usize) -> Result<(Expr, usize), String> {
             b'\\' => {
                 cursor += 1;
                 let Some(escaped) = i[cursor..].chars().next() else {
-                    return Err("Bad escape in string".to_string());
+                    return Err(
+                        "string ends with a lone backslash; write `\\\\` for a literal backslash"
+                            .to_string(),
+                    );
                 };
                 match escaped {
                     'n' => result.push('\n'),
@@ -73,7 +78,7 @@ pub fn parse_str(i: &str, pos: usize) -> Result<(Expr, usize), String> {
             }
         }
     }
-    Err("Unterminated string".to_string())
+    Err("unterminated string: add the closing `\"`".to_string())
 }
 
 pub(super) fn parse_bool(i: &str, pos: usize, exp: &str) -> Result<(Expr, usize), String> {
@@ -129,7 +134,13 @@ pub fn parse_value(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     if end > pos {
         return Ok((Expr::Variable(i[pos..end].to_string()), end));
     }
-    Err(format!("Expected value at {}", pos))
+    let found = match i[pos..].chars().next() {
+        Some(c) => format!("found `{c}`"),
+        None => "reached end of input".to_string(),
+    };
+    Err(format!(
+        "expected a value (number, string, name, or `(`), {found}"
+    ))
 }
 
 pub fn parse_update(i: &str, pos: usize) -> Result<(Expr, usize), String> {
@@ -145,12 +156,12 @@ pub fn parse_update(i: &str, pos: usize) -> Result<(Expr, usize), String> {
             .find(|c: char| !c.is_alphanumeric() && c != '_')
             .unwrap_or(i.len() - name_start);
     if name_end == name_start {
-        return Err("Expected variable name after update".to_string());
+        return Err("expected a variable name after `update`, e.g. `update x = 1`".to_string());
     }
     let name = i[name_start..name_end].to_string();
     let after_name = skip_ws(i, name_end);
     if !i[after_name..].starts_with('=') {
-        return Err("Expected = after update name".to_string());
+        return Err("expected `=` after the variable name in `update`, e.g. `update x = 1`".to_string());
     }
     let after_eq = skip_ws(i, after_name + 1);
     let (value, value_end) = parse_expr(i, after_eq)?;

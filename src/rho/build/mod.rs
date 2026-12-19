@@ -93,11 +93,11 @@ pub(super) fn cmd_build(args: &[String]) {
     let json = wants_json(args);
     let timings = wants_timings(args);
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("Usage: rho build [<path to main.pressl or project directory>] [--json] [--jobs N] [--codegen-units N] [--arc] [--timings=json] [--dump-ir]");
+        println!("Usage: rho build [<path to main.pressl or project directory>] [--json] [--jobs N] [--codegen-units N] [--no-arc] [--timings=json] [--dump-ir]");
         println!("  --jobs N: parallel stages (env installs, shim compiles); function codegen stays serial until §3.2 gate");
         println!("  --codegen-units N: deterministic codegen partition count (§19.3); default 1 preserves serial output");
-        println!("  --arc: reference-counted heap blocks with 16-byte headers (§20); default off = legacy leaking allocations, byte-identical output");
-        println!("  --debug: with --arc, poison freed blocks (§20.5) and print a leak report at exit (§20.4); diagnostic only, exit code unchanged");
+        println!("  --no-arc: disable reference counting and use the legacy leaking allocator; ARC is on by default");
+        println!("  --debug: with ARC, poison freed blocks (§20.5) and print a leak report at exit (§20.4); diagnostic only, exit code unchanged");
         println!("  --timings=json: write one JSON timing line per build stage to stderr (§21.4)");
         println!("  --dump-ir: write the lowered WASM LLVM IR next to each cached object (.ll)");
         return;
@@ -105,7 +105,7 @@ pub(super) fn cmd_build(args: &[String]) {
     let mut path_arg: Option<&str> = None;
     let mut jobs: Option<usize> = None;
     let mut codegen_units: Option<usize> = None;
-    let mut arc = false;
+    let mut arc = true;
     let mut debug = false;
     let mut dump_ir = false;
     let mut iter = args.iter().peekable();
@@ -147,6 +147,10 @@ pub(super) fn cmd_build(args: &[String]) {
             arc = true;
             continue;
         }
+        if arg == "--no-arc" {
+            arc = false;
+            continue;
+        }
         if arg == "--debug" {
             debug = true;
             continue;
@@ -176,7 +180,7 @@ pub(super) fn cmd_build(args: &[String]) {
         fail_build(
             None,
             None,
-            "--debug requires --arc: the leak report and poisoning describe ARC blocks",
+            "--debug requires --arc: the leak report and poisoning describe ARC blocks (do not pass --no-arc)",
         );
     }
     let (root, entry) = match resolve_project(path_arg) {

@@ -41,27 +41,27 @@ fn assert_output_contains(input: &str, expected: &str, test_name: &str) {
 #[test]
 fn test_def_and_function_call() {
     assert_output_contains(
-        "def f(x)(x)\nf(2)\n",
+        "def (f(x))(x)\nf(2)\n",
         "Number(2",
-        "def f(x)(x); f(2) should return Number(2",
+        "def (f(x))(x); f(2) should return Number(2",
     );
 }
 
 #[test]
 fn test_def_stores_body_correctly() {
     assert_output_contains(
-        "def f(x)(x)\n",
+        "def (f(x))(x)\n",
         "Defined: f(1) = x",
-        "def f(x)(x) should show body as 'x'",
+        "def (f(x))(x) should show body as 'x'",
     );
 }
 
 #[test]
 fn test_def_with_multiple_params() {
     assert_output_contains(
-        "def add(a,b)(a)\nadd(1,2)\n",
+        "def (add(a,b))(a)\nadd(1,2)\n",
         "Number(1",
-        "def add(a,b)(a); add(1,2) should return Number(1",
+        "def (add(a,b))(a); add(1,2) should return Number(1",
     );
 }
 
@@ -168,7 +168,7 @@ fn test_null() {
 fn test_def_body_is_evaluated_in_fresh_scope() {
     // f(10) should return Number(10) — the param x is bound to 10 in a fresh scope
     assert_output_contains(
-        "def f(x)(x)\nf(10)\n",
+        "def (f(x))(x)\nf(10)\n",
         "Number(10",
         "f(10) should return Number(10)",
     );

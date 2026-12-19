@@ -138,7 +138,7 @@ describes the current frame, while the runtime preserves control state between
 frames.
 
 ```press
-def view()(
+def (view())(
   (
     background(9, 14, 28, 0.96)@pressUI,
     panel("main", 32, 28, 780, 520, 34, 58, 96, 0.58)@pressUI,
@@ -231,13 +231,23 @@ The loop evaluates the condition each iteration. If the condition is falsy, the 
 ### Functions
 
 ```
-def f(x) ( x )
+def (f(x))( x )
 f(2)
-def add(a, b) ( a )
+def (add(a, b))( a )
 add(1, 2)
 ```
 
-`def name(params) ( body )` defines a function. Calls use `name(arg1, arg2, ...)`. Each call evaluates the body in a fresh scope where params are bound to the argument values.
+`def (name(params))( body )` defines a function. Calls use `name(arg1, arg2, ...)`. Each call evaluates the body in a fresh scope where params are bound to the argument values.
+
+### Tags
+
+```
+def(@mytag)
+def (f(x)@mytag)( x + 1 )
+f(2)@mytag            // 3
+```
+
+`def(@tag)` creates a tag. A function defined with `def (name(params)@tag)( body )` belongs to that tag, and the tag must be created first. Call tagged functions with `name(args)@tag`. Untagged functions are called without a tag.
 
 ### Arrays
 
@@ -430,14 +440,18 @@ reports which command to install and verify. Package names come from the
 sudo; `rho build` checks the password before starting so the build does not
 stall. Non-interactive runs never prompt and never install.
 
-### Release .deb package (Ubuntu)
+### Release packages (Ubuntu, Fedora, Arch Linux)
 
 Every run of the `Build compiler + rho` workflow (`build-compiler-rho.yml`,
-on pushes, pull requests and manual runs) produces a `presslang` `.deb`
-package. Its version is the Cargo version plus the short commit, for example
-`0.1.0+gitc82acee`. The package artifact is `presslang-deb-ubuntu-latest`.
+on pushes, pull requests and manual runs) produces a package for each
+distro. Their versions are the Cargo version plus the short commit, for
+example `0.1.0+gitc82acee`:
 
-Tagged releases through `build.yml` produce the same package with the tag as
+- Ubuntu/Debian `.deb` (artifact: `presslang-deb-ubuntu-latest`)
+- Fedora `.rpm` (artifact: `presslang-rpm-fedora-latest`)
+- Arch Linux `.pkg.tar.zst` (artifact: `presslang-pacman-arch-latest`)
+
+Tagged releases through `build.yml` produce the same packages with the tag as
 the version (`v0.1.0` becomes `0.1.0`):
 
 ```bash
@@ -450,22 +464,33 @@ The `build.yml` workflow runs on tag pushes and produces:
 
 - `presslang` and `rho` release binaries (artifact: `press-binaries`)
 - A `.deb` package (artifact: `presslang-deb`)
+- A `.rpm` package (artifact: `presslang-rpm`)
+- An Arch Linux package (artifact: `presslang-pacman`)
 - A GitHub Release named after the tag, with these files attached:
-  `presslang`, `rho` and `presslang.deb`
+  `presslang`, `rho`, `presslang.deb`, `presslang.rpm` and
+  `presslang.pkg.tar.zst`
 
-To install the `.deb` on Ubuntu:
-
-```bash
-sudo dpkg -i presslang.deb
-```
-
-Or with `apt`:
+Install the package for your distro:
 
 ```bash
+# Ubuntu/Debian
 sudo apt install ./presslang.deb
+# Fedora
+sudo dnf install ./presslang.rpm
+# Arch Linux
+sudo pacman -U ./presslang.pkg.tar.zst
 ```
 
-The package installs `presslang` and `rho` into `/usr/bin`.
+Each package installs `presslang` and `rho` into `/usr/bin`.
+
+`install.sh` detects the distro packaging tools and does the same steps from
+a source checkout on Debian/Ubuntu, Fedora and Arch Linux. On Fedora it needs
+`rpm-build`; on Arch it needs `pacman`, `bsdtar` and `zstd`.
+
+The Fedora and Arch jobs run in `fedora:latest` and `archlinux:latest`
+containers and install the pinned LLVM 21.1.0 release tarball through
+`.github/scripts/install-llvm21.sh`, so they do not depend on the LLVM
+version in the distro repositories.
 
 ### CI test workflow
 
@@ -477,10 +502,12 @@ The `test.yml` workflow runs on every push and pull request to `main` or
 - Runs `cargo clippy --all-targets`
 - Runs `cargo test --no-fail-fast`
 
-It runs on `ubuntu-latest`, which also installs `python3`, `ruby-dev`,
-`liblua5.4-dev` and `default-jdk` so the backend tests execute instead of
-skipping. macOS and Windows are not supported. A shim whose development files
-are absent still skips its tests rather than failing.
+It runs on `ubuntu-latest` and on Fedora and Arch Linux containers
+(`test-fedora`, `test-arch`). The Ubuntu job installs `python3`, `ruby-dev`,
+`liblua5.4-dev` and `default-jdk`; the Fedora and Arch jobs install the
+equivalent distro packages plus LLVM 21 so the backend tests execute instead
+of skipping. macOS and Windows are not supported. A shim whose development
+files are absent still skips its tests rather than failing.
 
 ## Running tests
 
@@ -495,18 +522,25 @@ Test files:
 - `tests/parser_eval_test.rs` — parser and interpreter behavior
 - `tests/resolve_test.rs` — steal/use resolution order, aliases, shadowing and ambiguity errors
 - `tests/rho_test.rs` — `rho` scanner and `rho.list` output
-- `tests/shim_test.rs` — one backend per shim: numeric call, string call, exception-to-error, and a 10⁶-crossing loop; tests skip when a runtime's development files are absent. Point `LUA_CFLAGS`, `RUBY_CFLAGS` or `WASMTIME_CFLAGS` at a non-system prefix (the value must contain an `-I`) and the matching tests   run against those files instead.
 - `tests/import_all_languages_test.rs` — imports every language in `ecosystems/`: checks the compiled registry matches the on-disk TOML files exactly, then parses, resolves, `rho`-scans and LLVM-compiles `steal( lib @ <language> )` for each primary key, alias and `use()` spelling. Adding a language file without embedding it in `environment_languages()` fails this test.
 - `tests/wasm_lower_test.rs` — the WASM→LLVM lane (§4): differential vs Node on hand-written fixtures, WASI capability gate, multi-result ABI stub, and the §21.5 `wasm-smith` fuzz gate; skips when `wat2wasm`/`node`/`rustc` are absent.
-- `tests/arc_test.rs` — `--arc` retain/release behaviour, immortal literals, ATOMIC selection under `spawn`, bounded RSS.
+- `tests/registry_wasm_frontend_all_test.rs`, `tests/registry_wasm_frontend_build_test.rs` — backend registry checks, real Python runtime build/run and spawn, and fallback-frontend refusal.
+- `tests/arc_test.rs` — ARC retain/release behaviour (default), `--no-arc` legacy mode, immortal literals, ATOMIC selection under `spawn`, bounded RSS.
+- `tests/reproducibility_test.rs` — deterministic IR through the real `rho build`.
+- `tests/pressui_test.rs` — pressUI language-shape and validation gates.
 
 ## Status
 
+The function syntax is stabilized on `def (name(params))(body)`, tagged functions
+`def (name(params)@tag)(body)`, and tags `def(@tag)`. The older `def name(params)(body)`
+form is rejected.
+
 Press compiles ahead of time through LLVM. Values are NaN-boxed, numeric locals
 stay unboxed, arrays are native, and foreign calls go through one stable ABI
-with compile-time resolution. Seven shim backends are implemented (Python, Node/JS,
-JVM, Ruby, Lua, Wasm, persistent worker), plus the `wasm-aot` lane that
-lowers guest WASM to native code at build time behind the same ABI. Current performance deltas are in
+with compile-time resolution. Real Rust runtime shims are active for Python,
+Node/JS, TypeScript (shared Node shim), JVM (Java/Kotlin), Ruby, Lua, and
+persistent worker, plus the `wasm` and `wasm-aot` WASM lanes behind the same
+ABI. Current performance deltas are in
 [`BENCH.md`](BENCH.md); the ecosystem-wide optimisation/improvement plan
 (`press-optimisation-and-improvement-plan.md` at the ecosystem root) records
 the roadmap, its decisions, and its measured baselines.
@@ -520,18 +554,18 @@ half-implemented:
 - **64-bit targets only.** A `press_val` is a NaN-boxed `u64`: an `f64` inline,
   otherwise a tag plus a 48-bit payload. This assumes 64-bit pointers that fit
   in 48 bits (x86-64 and aarch64 Linux); 32-bit targets are not supported.
-- **No cycle collector.** Reference counts are real only under `rho build
-  --arc` (16-byte headers, immortal literals, `--debug` leak report); without
-  the flag the legacy leaking allocator applies and a program that allocates
-  arrays in a loop without freeing them grows RSS. Cycles leak either way
+- **Cycles still leak.** `rho build` uses reference counting by default
+  (16-byte headers, immortal literals, `--debug` leak report). The legacy
+  leaking allocator is still available with `--no-arc`, but it is not the
+  default. There is no cycle collector, so reference cycles leak in both modes
   (the leak report says so in `--debug` builds).
 - **Shims are process-global.** Each backend owns one runtime per process
-  (one Node environment, one JVM, one Lua state, one Python child). Shim
+  (one Node child, one JVM, one Lua state, one Python child, and so on). Shim
   thread classes are registry data (`threadsafe` in `ecosystems/*.toml`):
   `spawn()` targets reaching a `serialized` shim run under its per-call lock,
-  while `none`/`free` classes (e.g. embedded Ruby, wasmtime/wasm-aot) are
-  rejected at compile time naming the class; `join()` is the synchronization
-  point and the interpreter runs `spawn` inline.
+  while `none`/`free` classes (embedded Ruby, wasmtime/wasm-aot) are rejected
+  at compile time naming the class. `join()` is the synchronization point and
+  the interpreter runs `spawn` inline.
 
 ## Backend languages through one WASM lane
 
@@ -541,17 +575,13 @@ object per language plus one shared runtime object into one native binary. The
 frontend is registry data, not per-language Rust code.
 
 For `lua`, `python`, `ruby`, `javascript`, `typescript`, `java`, `kotlin` and
-`worker` the active frontend is the project's default helper
-(`wasm_frontend_default`). These entries use `shim_lang = "wasm-frontend"`
-and `shim_src = ""`, so no native shim crate under `src/backends/` is compiled
-or linked for them. The native shim source trees remain as read-only fallback
-material until a real runtime frontend exists for a language.
+`worker`, the active path is the real Rust runtime shim under `src/backends/`
+(`shim_lang = "rust"`). `wasm` and `wasm-aot` use the WASM lane.
 
-The default frontend is a fallback, not a real runtime: it emits a minimal,
-valid WASM module with the common numeric surface (`add/inc/concat/raise/release`)
-and can embed the stolen library bytes as a custom section. Unsupported
-constructs must fail at named stages (`validate`, `capability`, `lower`,
-`frontend`); there is no silent native fallback.
+The fallback frontend (`wasm_frontend_default`) is not selected by any
+backend language. It emits a minimal valid WASM module for empty libraries and
+refuses non-empty libraries with a named `frontend` error instead of
+pretending to run them.
 
 See `docs/wasm-every-language-plan.md` for the full staging and migration plan,
 and `tests/registry_wasm_frontend_all_test.rs` for the all-backend build gate.

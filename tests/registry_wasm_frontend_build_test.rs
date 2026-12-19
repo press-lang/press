@@ -1,6 +1,9 @@
-//! New integration test for the all-backend WASM lane build.
-//! Each backend language builds through `shim_lang = "wasm-frontend"`
-//! with `shim_src = ""`, so no native shim crate is compiled or linked.
+//! Real-runtime build gate plus fallback-frontend refusal.
+//!
+//! Python is used as the native shim proof because its shim needs only
+//! `python3` (no development headers). The fallback WASM frontend is tested
+//! directly: it must refuse a non-empty library instead of pretending to run
+//! it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,7 +12,7 @@ fn temp_project(name: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "press_wasm_frontend_build_{}_{}_{}",
+        "press_native_backend_{}_{}_{}",
         name,
         std::process::id(),
         n
@@ -18,19 +21,6 @@ fn temp_project(name: &str) -> PathBuf {
     let src = dir.join("pressSRC");
     std::fs::create_dir_all(&src).unwrap();
     dir
-}
-
-fn main_presses() -> Vec<(&'static str, &'static str)> {
-    vec![
-        ("lua", "steal( lib.lua @ lua )"),
-        ("python", "steal( lib.python @ python )"),
-        ("ruby", "steal( lib.ruby @ ruby )"),
-        ("javascript", "steal( lib.javascript @ javascript )"),
-        ("typescript", "steal( lib.typescript @ typescript )"),
-        ("java", "steal( lib.java @ java )"),
-        ("kotlin", "steal( lib.kotlin @ kotlin )"),
-        ("worker", "steal( lib.worker @ worker )"),
-    ]
 }
 
 fn run_rho_build(dir: &Path) -> std::process::Output {
@@ -52,55 +42,98 @@ fn run_rho_build(dir: &Path) -> std::process::Output {
 }
 
 #[test]
-fn all_backend_languages_build_through_one_wasm_lane() {
-    let dir = temp_project("all_languages");
+fn python_native_shim_builds_and_runs() {
+    let dir = temp_project("python");
     let src = dir.join("pressSRC");
-
-    let mut main = String::new();
-    for (lang, line) in main_presses() {
-        let _ = std::fs::write(dir.join(format!("lib.{lang}")), "");
-        main.push_str(line);
-        main.push('\n');
-    }
-    main.push_str("add(2,3)@lua\n");
-    std::fs::write(src.join("main.pressl"), &main).unwrap();
-
+    std::fs::write(
+        src.join("main.pressl"),
+        "steal( lib @ python \"true\" )\nprint(inc(41)@python)@python\n",
+    )
+    .unwrap();
     let build = run_rho_build(&dir);
-
     let stdout = String::from_utf8_lossy(&build.stdout);
     let stderr = String::from_utf8_lossy(&build.stderr);
-    let log_path = std::env::temp_dir().join(format!(
-        "press_test_build_out_{}.log",
-        std::process::id()
-    ));
-    eprintln!("log_path: {:?}", log_path);
-    std::fs::write(&log_path, format!("stdout:\n{}\nstderr:\n{}", stdout, stderr)).unwrap();
     assert!(
         stdout.contains("\"ok\":true"),
-        "rho build failed for all-backend project:\nstdout:\n{}\nstderr:\n{}",
+        "rho build failed:\nstdout:\n{}\nstderr:\n{}",
         stdout,
         stderr
     );
-
-    let mut entries = Vec::new();
-    if let Ok(mut d) = std::fs::read_dir(&dir) {
-        while let Some(e) = d.next() {
-            if let Ok(e) = e {
-                entries.push(e.path());
-            }
-        }
-    }
-    eprintln!("workspace entries: {:?}", entries);
-    let ll = dir.join("press.ll");
-    let ll_text = std::fs::read_to_string(&ll).unwrap();
+    let ll = std::fs::read_to_string(dir.join("press.ll")).unwrap_or_default();
     assert!(
-        !ll_text.contains("src/backends/"),
-        "press.ll references a native shim path under src/backends/"
+        ll.contains("press_shim_python") || ll.contains("press_shim_"),
+        "native shim getter missing from IR"
     );
+    let run = Command::new(dir.join("press"))
+        .output()
+        .expect("run built binary");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(run.status.success(), "binary failed: {}", combined);
     assert!(
-        ll_text.contains("press_shim_"),
-        "press.ll should reference WASM-lane shim objects"
+        combined.contains("42"),
+        "python shim did not return 42: {}",
+        combined
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
+#[test]
+fn python_native_shim_supports_spawn() {
+    let dir = temp_project("python_spawn");
+    let src = dir.join("pressSRC");
+    std::fs::write(
+        src.join("main.pressl"),
+        "steal( lib @ python \"true\" )\ndef (work(n))( print(n)@python )\nupdate t = spawn(work, 7)\njoin(t)\n",
+    )
+    .unwrap();
+    let build = run_rho_build(&dir);
+    let stdout = String::from_utf8_lossy(&build.stdout);
+    let stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(
+        stdout.contains("\"ok\":true"),
+        "spawn build failed:\nstdout:\n{}\nstderr:\n{}",
+        stdout,
+        stderr
+    );
+    let run = Command::new(dir.join("press"))
+        .output()
+        .expect("run built binary");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(run.status.success(), "binary failed: {}", combined);
+    assert!(combined.contains("7"), "spawned shim call missing: {}", combined);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fallback_frontend_refuses_non_empty_library() {
+    let dir = temp_project("non_empty");
+    let lib = dir.join("lib.lua");
+    std::fs::write(&lib, "real lua code").unwrap();
+    let out = dir.join("out.wasm");
+    let status = Command::new(env!("CARGO_BIN_EXE_wasm_frontend_default"))
+        .args([
+            "lua",
+            lib.to_str().unwrap(),
+            dir.to_str().unwrap(),
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run fallback frontend");
+    assert!(!status.status.success());
+    let stderr = String::from_utf8_lossy(&status.stderr);
+    assert!(
+        stderr.contains("no real WASM runtime frontend"),
+        "expected a clear error, got: {}",
+        stderr
+    );
+    assert!(!out.exists(), "no wasm output may be produced on refusal");
     let _ = std::fs::remove_dir_all(&dir);
 }

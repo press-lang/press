@@ -13,7 +13,7 @@ use std::process::Command;
 
 /// One small program: numbers, a native array, and a string — no foreign calls
 /// and no plugins, so the build needs only the press pipeline itself.
-const PROGRAM: &str = "def twice(n)(n + n)\nlet(a = arr(4); twice(set(a, 0, 7) + get(a, 0)))\n";
+const PROGRAM: &str = "def (twice(n))(n + n)\nlet(a = arr(4); twice(set(a, 0, 7) + get(a, 0)))\n";
 
 fn temp_project(name: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -76,11 +76,11 @@ fn same_source_in_two_directories_emits_identical_objects() {
 /// also proves the per-unit objects link together correctly.
 #[test]
 fn parallel_codegen_objects_are_job_count_invariant() {
-    const MULTI: &str = "def add1(x)(x + 1)\n\
-        def twice(n)(add1(n) + add1(n))\n\
-        def releaser()(free(arr(4)))\n\
-        def worker(n)(n + 100)\n\
-        def spawner()(join(spawn(worker, 5)))\n\
+    const MULTI: &str = "def (add1(x))(x + 1)\n\
+        def (twice(n))(add1(n) + add1(n))\n\
+        def (releaser())(free(arr(4)))\n\
+        def (worker(n))(n + 100)\n\
+        def (spawner())(join(spawn(worker, 5)))\n\
         releaser()\n\
         spawner()\n\
         twice(20)\n";

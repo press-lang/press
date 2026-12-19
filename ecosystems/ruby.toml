@@ -11,16 +11,12 @@ pkg_pacman = "ruby"
 backend = "engine"
 import_t = "require '{lib}'"
 shim = "libpress_shim_ruby.so"
+shim_lang = "rust"
+shim_src = "src/backends/ruby"
+shim_ldflags = "${RUBY_LDFLAGS}"
 # Rust staticlib shim (§18.4): the Ruby C API is declared by hand (no
 # bindgen, no cc), libruby is still linked through shim_ldflags. No C++
 # runtime is needed, so -lstdc++ is gone.
-shim_lang = "wasm-frontend"
-shim_src = ""
-shim_ldflags = ""
-frontend = "wasm_frontend_default ruby {lib} {sandbox} {output}"
-frontend_tool = "wasm_frontend_default --version"
-frontend_version = "wasm_frontend_default --version"
-frontend_imports = []
 # Thread class for §3.4 (D2): NONE. The shim embeds MRI in-process and
 # `rb_protect` is only safe on the thread that initialised the interpreter
 # (in practice the main thread); `spawn` threads must not call it — a lock

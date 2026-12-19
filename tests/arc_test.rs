@@ -23,8 +23,8 @@ fn temp_project(name: &str, program: &str) -> PathBuf {
 fn build(dir: &Path, arc: bool) -> String {
     let rho = env!("CARGO_BIN_EXE_rho");
     let mut args = vec!["build".to_string(), dir.to_str().unwrap().to_string()];
-    if arc {
-        args.push("--arc".to_string());
+    if !arc {
+        args.push("--no-arc".to_string());
     }
     let output = Command::new(rho)
         .args(&args)
@@ -33,7 +33,7 @@ fn build(dir: &Path, arc: bool) -> String {
     assert!(
         output.status.success(),
         "rho build{} failed: {}\n{}",
-        if arc { " --arc" } else { "" },
+        if arc { "" } else { " --no-arc" },
         dir.display(),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -54,8 +54,8 @@ fn ir(dir: &Path) -> String {
 
 /// The loop fixture: 200k array blocks, one per iteration. Correct result in
 /// both modes is the sum 1..=200000.
-const LOOP_PROGRAM: &str = "def mksum(n, acc)(let(a = arr(4); set(a, 0, n) + acc))\n\
-def spin(n, acc)(if(n < 1)(acc)else(spin(n - 1, mksum(n, acc))))\n\
+const LOOP_PROGRAM: &str = "def (mksum(n, acc))(let(a = arr(4); set(a, 0, n) + acc))\n\
+def (spin(n, acc))(if(n < 1)(acc)else(spin(n - 1, mksum(n, acc))))\n\
 spin(200000, 0)\n";
 
 #[test]
@@ -89,8 +89,8 @@ fn arc_and_flag_off_agree_on_array_loop() {
 /// pre-existing quirk of the numeric `len` builtin on strings).
 #[test]
 fn arc_string_literals_survive_loop() {
-    let program = "def pick(s)(if(len(s) < 1)(s)else(s))\n\
-def spin(n)(if(n < 1)(0)else(let(s = \"abcd\"; len(pick(s)) + spin(n - 1))))\n\
+    let program = "def (pick(s))(if(len(s) < 1)(s)else(s))\n\
+def (spin(n))(if(n < 1)(0)else(let(s = \"abcd\"; len(pick(s)) + spin(n - 1))))\n\
 spin(1000)\n";
     let dir = temp_project("strlit", program);
     let off = build(&dir, false);
@@ -102,8 +102,8 @@ spin(1000)\n";
 /// the atomic pair and results agree with flag-off.
 #[test]
 fn arc_spawn_selects_atomic() {
-    let program = "def worker(n)(let(a = arr(8); set(a, 0, n); get(a, 0) + n))\n\
-def spin(n, acc)(if(n < 1)(acc)else(spin(n - 1, acc + join(spawn(worker, n)))))\n\
+    let program = "def (worker(n))(let(a = arr(8); set(a, 0, n); get(a, 0) + n))\n\
+def (spin(n, acc))(if(n < 1)(acc)else(spin(n - 1, acc + join(spawn(worker, n)))))\n\
 spin(200, 0)\n";
     let dir = temp_project("spawn", program);
     let off = build(&dir, false);
@@ -122,13 +122,13 @@ spin(200, 0)\n";
 fn arc_debug_reports_leaks() {
     let rho = env!("CARGO_BIN_EXE_rho");
 
-    // --debug alone is refused with a named reason.
+    // --debug with --no-arc is refused with a named reason.
     let dir = temp_project("debug_no_arc", "1\n");
     let out = Command::new(rho)
-        .args(["build", dir.to_str().unwrap(), "--debug"])
+        .args(["build", dir.to_str().unwrap(), "--no-arc", "--debug"])
         .output()
         .expect("run rho build");
-    assert!(!out.status.success(), "--debug without --arc must fail");
+    assert!(!out.status.success(), "--debug with --no-arc must fail");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("--debug requires --arc"),
@@ -137,15 +137,15 @@ fn arc_debug_reports_leaks() {
 
     // A cyclic array: the slot retains the array, so even the escaping let
     // value leaves a live block behind and the report must name it.
-    let leaking = "def mk(n)(let(a = arr(1); set(a, 0, a); a))\nmk(3)\n";
+    let leaking = "def (mk(n))(let(a = arr(1); set(a, 0, a); a))\nmk(3)\n";
     let dir = temp_project("debug_leak", leaking);
     let out = Command::new(rho)
-        .args(["build", dir.to_str().unwrap(), "--arc", "--debug"])
+        .args(["build", dir.to_str().unwrap(), "--debug"])
         .output()
         .expect("run rho build");
     assert!(
         out.status.success(),
-        "--arc --debug build failed: {}",
+        "--debug build failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let run = Command::new(dir.join("press"))
@@ -172,8 +172,8 @@ fn arc_debug_reports_leaks() {
 /// silent: the diagnostic must not cry wolf.
 #[test]
 fn arc_debug_clean_program_is_quiet() {
-    let program = "def mksum(n, acc)(let(a = arr(4); set(a, 0, n) + acc))\n\
-def spin(n, acc)(if(n < 1)(acc)else(spin(n - 1, mksum(n, acc))))\n\
+    let program = "def (mksum(n, acc))(let(a = arr(4); set(a, 0, n) + acc))\n\
+def (spin(n, acc))(if(n < 1)(acc)else(spin(n - 1, mksum(n, acc))))\n\
 spin(2000, 0)\n";
     let dir = temp_project("debug_clean", program);
     let output = Command::new(env!("CARGO_BIN_EXE_rho"))
@@ -232,8 +232,8 @@ fn arc_loop_rss_is_bounded() {
     }
     let rss_kb = |n: u32| -> u64 {
         let program = format!(
-            "def mksum(n, acc)(let(a = arr(4); set(a, 0, n) + acc))\n\
-def spin(n, acc)(if(n < 1)(acc)else(spin(n - 1, mksum(n, acc))))\n\
+            "def (mksum(n, acc))(let(a = arr(4); set(a, 0, n) + acc))\n\
+def (spin(n, acc))(if(n < 1)(acc)else(spin(n - 1, mksum(n, acc))))\n\
 spin({}, 0)\n",
             n
         );

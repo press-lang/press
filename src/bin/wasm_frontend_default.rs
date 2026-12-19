@@ -5,6 +5,8 @@
 //! language key and the registry placeholders `{lib} {sandbox} {output}`, and
 //! emits one deterministic `.wasm` module with the common numeric surface so
 //! `rho build` can pass the WASM lane when a real runtime is not available.
+//! It refuses non-empty libraries: a fallback must not pretend to run a real
+//! stolen library.
 
 use std::env;
 use std::fs;
@@ -20,31 +22,32 @@ fn main() {
         eprintln!("usage: wasm_frontend_default <lang> {{lib}} {{sandbox}} {{output}}");
         std::process::exit(2);
     }
-    let _lang = &args[1];
+    let lang = &args[1];
     let lib = Path::new(&args[2]);
     let _sandbox = Path::new(&args[3]);
     let output = Path::new(&args[4]);
 
-    let mut bytes = minimal_module();
+    let has_library_content = if lib.is_file() {
+        fs::read(lib).map(|b| !b.is_empty()).unwrap_or(false)
+    } else if lib.is_dir() {
+        fs::read_dir(lib)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if has_library_content {
+        eprintln!(
+            "wasm_frontend_default: language `{}` has no real WASM runtime frontend yet; refusing to build non-empty library {}. Install a real frontend in the registry or remove the library.",
+            lang,
+            lib.display()
+        );
+        std::process::exit(1);
+    }
+
+    let bytes = minimal_module();
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent).unwrap();
-    }
-    if lib.is_file() {
-        if let Ok(lib_bytes) = fs::read(lib) {
-            if !lib_bytes.is_empty() {
-                let name = format!("lib:{}", _lang);
-                let mut payload = Vec::new();
-                leb128_u32(&mut payload, name.len() as u32);
-                payload.extend_from_slice(name.as_bytes());
-                leb128_u32(&mut payload, lib_bytes.len() as u32);
-                payload.extend_from_slice(&lib_bytes);
-                let mut cs = Vec::new();
-                leb128_u32(&mut cs, 0); // custom section id
-                leb128_u32(&mut cs, payload.len() as u32); // section size
-                cs.extend(payload);
-                bytes.extend(cs);
-            }
-        }
     }
     fs::write(output, &bytes).unwrap();
 }

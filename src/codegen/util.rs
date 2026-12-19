@@ -34,9 +34,10 @@ pub(super) fn validate_press_ui_runs(
     }
 
     match expr {
-        Expr::FunctionDef(_, _, body) | Expr::Return(body) | Expr::Neg(body) => {
-            validate_press_ui_runs(body, definitions, returns)
-        }
+        Expr::FunctionDef(_, _, body)
+        | Expr::TaggedFunctionDef { body, .. }
+        | Expr::Return(body)
+        | Expr::Neg(body) => validate_press_ui_runs(body, definitions, returns),
         Expr::Let { bindings, body } => {
             for binding in bindings {
                 if let Some(default) = &binding.default {
@@ -86,6 +87,7 @@ pub(super) fn validate_press_ui_runs(
         }
         Expr::Steal { .. }
         | Expr::Use { .. }
+        | Expr::TagDef(_)
         | Expr::Number(_)
         | Expr::String(_)
         | Expr::Boolean(_)
@@ -135,7 +137,9 @@ pub(super) fn expr_first_foreign(
             .find_map(|e| expr_first_foreign(e, bodies, seen)),
         Expr::BinaryOp { left, right, .. } => expr_first_foreign(left, bodies, seen)
             .or_else(|| expr_first_foreign(right, bodies, seen)),
-        Expr::FunctionDef(_, _, body) => expr_first_foreign(body, bodies, seen),
+        Expr::FunctionDef(_, _, body) | Expr::TaggedFunctionDef { body, .. } => {
+            expr_first_foreign(body, bodies, seen)
+        }
         Expr::Import { functions, .. } => functions
             .values()
             .find_map(|f| expr_first_foreign(&f.body, bodies, seen)),
@@ -145,7 +149,8 @@ pub(super) fn expr_first_foreign(
         | Expr::Null
         | Expr::Variable(_)
         | Expr::Steal { .. }
-        | Expr::Use { .. } => None,
+        | Expr::Use { .. }
+        | Expr::TagDef(_) => None,
     }
 }
 
@@ -166,7 +171,9 @@ pub(super) fn collect_updates(expr: &Expr, out: &mut BTreeSet<String>) {
             }
             collect_updates(body, out);
         }
-        Expr::FunctionDef(_, _, body) => collect_updates(body, out),
+        Expr::FunctionDef(_, _, body) | Expr::TaggedFunctionDef { body, .. } => {
+            collect_updates(body, out)
+        }
         Expr::FunctionCall(_, args) => {
             for a in args {
                 collect_updates(a, out);
@@ -213,6 +220,7 @@ pub(super) fn collect_updates(expr: &Expr, out: &mut BTreeSet<String>) {
         | Expr::Null
         | Expr::Variable(_)
         | Expr::Steal { .. }
-        | Expr::Use { .. } => {}
+        | Expr::Use { .. }
+        | Expr::TagDef(_) => {}
     }
 }

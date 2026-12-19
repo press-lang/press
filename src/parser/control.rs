@@ -1,7 +1,7 @@
 use super::*;
 pub fn parse_block(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     let r = &i[pos..];
-    let bs = r.find('(').ok_or("Expected (")?;
+    let bs = r.find('(').ok_or("expected `(` to start a block")?;
     // Find the matching ')' by tracking paren depth
     let after_open = &r[bs + 1..];
     let mut depth = 1usize;
@@ -20,7 +20,7 @@ pub fn parse_block(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         }
     }
     if depth != 0 {
-        return Err("Unbalanced ( in block".to_string());
+        return Err("missing closing `)` in this block".to_string());
     }
     let inner = &after_open[..close];
     let mut elems = Vec::new();
@@ -43,7 +43,7 @@ pub fn parse_block(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         }
         if !after.starts_with(",") && !after.starts_with(";") {
             return Err(format!(
-                "Expected , or ; between block expressions, got first='{}'",
+                "expected `,` or `;` between expressions, found `{}`",
                 after.chars().next().unwrap_or('\0')
             ));
         }
@@ -65,7 +65,9 @@ pub fn parse_loop(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     };
     // The condition is in parens: loop(cond)(body)
     // Find the first '(' which starts the condition
-    let cond_start = r.find('(').ok_or("Expected ( after loop")?;
+    let cond_start = r
+        .find('(')
+        .ok_or("expected `(` for the loop condition, e.g. `loop (cond) (body)`")?;
     let after_cond_open = &r[cond_start + 1..];
     // Find matching ')' for the condition
     let mut depth = 1usize;
@@ -84,7 +86,7 @@ pub fn parse_loop(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         }
     }
     if depth != 0 {
-        return Err("Unbalanced ( in loop condition".to_string());
+        return Err("missing closing `)` in the loop condition".to_string());
     }
     let cond_str = after_cond_open[..cond_close].trim();
     // Conditions are full expressions: calls (`alive()`), comparisons, blocks.
@@ -96,7 +98,7 @@ pub fn parse_loop(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     let body_trimmed = body_content.trim_start();
     let ws_len = body_content.len() - body_trimmed.len();
     if !body_trimmed.starts_with('(') {
-        return Err("Expected ( for loop body".to_string());
+        return Err("expected `(` to start the loop body, e.g. `loop (cond) (body)`".to_string());
     }
     let body_after_open = &body_trimmed[1..];
     let mut bdepth = 1usize;
@@ -115,7 +117,7 @@ pub fn parse_loop(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         }
     }
     if bdepth != 0 {
-        return Err("Unbalanced ( in loop body".to_string());
+        return Err("missing closing `)` in the loop body".to_string());
     }
     let body = body_after_open[..bend].trim();
     // The body is a full expression: a call, a block, if/else, or a nested loop.
@@ -135,7 +137,7 @@ pub fn parse_loop(i: &str, pos: usize) -> Result<(Expr, usize), String> {
 /// expression and the number of bytes consumed including the closing paren.
 pub(super) fn parse_paren_group(s: &str) -> Result<(Expr, usize), String> {
     if !s.starts_with('(') {
-        return Err("Expected (".to_string());
+        return Err("expected `(`".to_string());
     }
     let mut depth = 1usize;
     let mut close = 0usize;
@@ -153,7 +155,7 @@ pub(super) fn parse_paren_group(s: &str) -> Result<(Expr, usize), String> {
         }
     }
     if depth != 0 {
-        return Err("Unbalanced ( in group".to_string());
+        return Err("missing closing `)` in this expression group".to_string());
     }
     let inner = s[1..close].trim();
     let (expr, _) = parse_expr(inner, 0)?;
@@ -192,7 +194,9 @@ pub fn parse_if(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     };
     let keyword_len = if i[pos..].starts_with("if ") { 3 } else { 2 };
     // Condition is in parens: if(cond)(then) else (else)
-    let cond_open = r.find('(').ok_or("Expected ( after if")?;
+    let cond_open = r
+        .find('(')
+        .ok_or("expected `(` for the if condition, e.g. `if (cond) (then)else(else)`")?;
     let after_cond_open = &r[cond_open + 1..];
     let mut d = 1usize;
     let mut cond_close = 0usize;
@@ -210,7 +214,7 @@ pub fn parse_if(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         }
     }
     if d != 0 {
-        return Err("Unbalanced ( in if condition".to_string());
+        return Err("missing closing `)` in the if condition".to_string());
     }
     let c = after_cond_open[..cond_close].trim();
     // Conditions are full expressions: `if(a < b)`, `if(alive())`, `if((x, y))`.
@@ -222,7 +226,7 @@ pub fn parse_if(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         rpos += 1;
     }
     if rpos >= r.len() || !r[rpos..].starts_with('(') {
-        return Err("Expected ( for then branch".to_string());
+        return Err("expected `(` to start the then branch, e.g. `if (cond) (then)else(else)`".to_string());
     }
     rpos += 1; // skip '('
     let then_content = &r[rpos..];
@@ -242,7 +246,7 @@ pub fn parse_if(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         }
     }
     if td != 0 {
-        return Err("Unbalanced ( in then branch".to_string());
+        return Err("missing closing `)` in the then branch".to_string());
     }
     let tb = then_content[..then_close].trim();
     let (tbody_expr, _) = parse_expr(tb, 0)?;
@@ -257,7 +261,7 @@ pub fn parse_if(i: &str, pos: usize) -> Result<(Expr, usize), String> {
             rpos += 1;
         }
         if rpos >= r.len() || !r[rpos..].starts_with('(') {
-            return Err("Expected ( after else".to_string());
+            return Err("expected `(` after `else`, e.g. `if (cond) (then)else(else)`".to_string());
         }
         rpos += 1; // skip '('
         let else_content = &r[rpos..];
@@ -277,7 +281,7 @@ pub fn parse_if(i: &str, pos: usize) -> Result<(Expr, usize), String> {
             }
         }
         if ed != 0 {
-            return Err("Unbalanced ( in else branch".to_string());
+            return Err("missing closing `)` in the else branch".to_string());
         }
         let fbody = else_content[..else_close].trim();
         let (fbody_expr, _) = parse_expr(fbody, 0)?;

@@ -1,5 +1,12 @@
 use super::*;
 
+/// Prefix a parser message with the source line and show that line, so a
+/// parse error points at the text that failed.
+fn parse_error_at(line_no: usize, source: &str, message: &str) -> String {
+    let line = source.trim();
+    format!("parse error at line {line_no}: {message}\n  {line_no} | {line}")
+}
+
 /// One plugin installed for this build, as codegen needs it: the tag it owns
 /// and the functions it declares. The executable path and timeouts are baked
 /// separately into the generated plugin-host config by `rho build`.
@@ -20,6 +27,10 @@ pub struct PluginTarget {
 pub struct Analysis {
     /// Top-level `def`s, in source order (partition re-sorts by name).
     pub fn_defs: Vec<(String, Vec<String>, Expr)>,
+    /// Tagged Press functions: `(tag, function name)` pairs.
+    pub tagged_functions: BTreeSet<(String, String)>,
+    /// Untagged (no tag) Press function names.
+    pub untagged_functions: BTreeSet<String>,
     /// Top-level body expressions, in source order.
     pub body_lines: Vec<Expr>,
     pub function_bodies: HashMap<String, Expr>,
@@ -49,31 +60,54 @@ impl Analysis {
     /// Parse and analyse one program's source. This is steps 1-4 of the old
     /// monolithic `compile_entry`, minus any LLVM work.
     pub fn analyze(source: &str) -> Result<Analysis, String> {
-        let lines = crate::parser::logical_lines(source);
+        let lines = crate::parser::logical_lines_with_starts(source);
         let mut body_lines: Vec<Expr> = Vec::new();
         let mut fn_defs: Vec<(String, Vec<String>, Expr)> = Vec::new();
-        for line in &lines {
+        let mut tagged_functions: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut untagged_functions: BTreeSet<String> = BTreeSet::new();
+        let mut def_env = crate::parser::Environment {
+            variables: HashMap::new(),
+            functions: HashMap::new(),
+            tags: Default::default(),
+            tagged_functions: Default::default(),
+        };
+        for (line_no, line) in &lines {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if line.starts_with("def ") {
-                let mut env = crate::parser::Environment {
-                    variables: HashMap::new(),
-                    functions: HashMap::new(),
-                };
-                let (expr, _) = crate::parser::parse_def(line, 0, &mut env)
-                    .map_err(|e| format!("parse error in def: {}", e))?;
-                if let Expr::FunctionDef(name, params, body) = expr {
-                    fn_defs.push((name, params, *body));
-                } else {
-                    return Err("expected FunctionDef".into());
+            if crate::parser::is_def_start(line) {
+                let (expr, _) = crate::parser::parse_def(line, 0, &mut def_env)
+                    .map_err(|e| parse_error_at(*line_no, line, &e))?;
+                match expr {
+                    Expr::FunctionDef(name, params, body) => {
+                        untagged_functions.insert(name.clone());
+                        fn_defs.push((name, params, *body));
+                    }
+                    Expr::TaggedFunctionDef {
+                        tag,
+                        name,
+                        params,
+                        body,
+                    } => {
+                        tagged_functions.insert((tag, name.clone()));
+                        fn_defs.push((name, params, *body));
+                    }
+                    Expr::TagDef(_) => {}
+                    _ => {
+                        return Err(format!(
+                            "parse error at line {line_no}: `def` did not produce a function definition"
+                        ));
+                    }
                 }
             } else {
                 let (expr, end) = crate::parser::parse_expr(line, 0)
-                    .map_err(|e| format!("parse error: {}", e))?;
-                if !line[end..].trim().is_empty() {
-                    return Err("trailing input after expression".into());
+                    .map_err(|e| parse_error_at(*line_no, line, &e))?;
+                let trailing = line[end..].trim();
+                if !trailing.is_empty() {
+                    return Err(format!(
+                        "parse error at line {line_no}: trailing input after expression: `{trailing}`\n  {line_no} | {line}"
+                    ));
                 }
                 body_lines.push(expr);
             }
@@ -172,6 +206,7 @@ impl Analysis {
                 | Expr::Variable(_)
                 | Expr::Steal { .. }
                 | Expr::Use { .. }
+                | Expr::TagDef(_)
                 | Expr::Import { .. } => false,
                 Expr::Neg(e) | Expr::Return(e) | Expr::Update { value: e, .. } => calls_free(e),
                 Expr::BinaryOp { left, right, .. } => calls_free(left) || calls_free(right),
@@ -192,7 +227,9 @@ impl Analysis {
                 } => calls_free(condition) || calls_free(body),
                 Expr::ForeignCall { args, .. } => args.iter().any(calls_free),
                 Expr::Block(exprs) => exprs.iter().any(calls_free),
-                Expr::FunctionDef(_, _, body) => calls_free(body),
+                Expr::FunctionDef(_, _, body) | Expr::TaggedFunctionDef { body, .. } => {
+                    calls_free(body)
+                }
             }
         }
         fn collect_spawns(expr: &Expr, out: &mut std::collections::BTreeSet<String>) {
@@ -214,6 +251,7 @@ impl Analysis {
                 | Expr::Variable(_)
                 | Expr::Steal { .. }
                 | Expr::Use { .. }
+                | Expr::TagDef(_)
                 | Expr::Import { .. } => {}
                 Expr::Neg(e) | Expr::Return(e) | Expr::Update { value: e, .. } => {
                     collect_spawns(e, out)
@@ -255,7 +293,9 @@ impl Analysis {
                         collect_spawns(e, out);
                     }
                 }
-                Expr::FunctionDef(_, _, body) => collect_spawns(body, out),
+                Expr::FunctionDef(_, _, body) | Expr::TaggedFunctionDef { body, .. } => {
+                    collect_spawns(body, out)
+                }
             }
         }
         let mut spawn_set = std::collections::BTreeSet::new();
@@ -281,6 +321,8 @@ impl Analysis {
             function_returns,
             numeric_functions,
             stolen_languages,
+            tagged_functions,
+            untagged_functions,
         })
     }
 }
@@ -303,7 +345,9 @@ pub(crate) fn infer_kind(
         | Expr::Import { .. }
         | Expr::Loop { .. }
         | Expr::ForeignCall { .. }
-        | Expr::FunctionDef(..) => ReprKind::Boxed,
+        | Expr::TagDef(_)
+        | Expr::FunctionDef(..)
+        | Expr::TaggedFunctionDef { .. } => ReprKind::Boxed,
         Expr::Variable(name) => {
             if mutable_slots.contains_key(name) {
                 ReprKind::Boxed
@@ -463,7 +507,7 @@ fn visit_calls(
             }
         }
         Expr::Update { value, .. } => visit_calls(value, env, kinds),
-        Expr::FunctionDef(_, params, body) => {
+        Expr::FunctionDef(_, params, body) | Expr::TaggedFunctionDef { params, body, .. } => {
             let mut inner = env.clone();
             for p in params {
                 inner.insert(p.clone(), ReprKind::Num);
@@ -482,6 +526,7 @@ fn visit_calls(
         | Expr::Null
         | Expr::Steal { .. }
         | Expr::Use { .. }
+        | Expr::TagDef(_)
         | Expr::Import { .. } => {}
     }
 }

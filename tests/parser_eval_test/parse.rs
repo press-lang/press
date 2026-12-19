@@ -2,7 +2,7 @@ use super::helpers::*;
 
 #[test]
 fn test_parse_def_stores_body_variable() {
-    let (expr, func) = parse_def_test("def f(x)(x)");
+    let (expr, func) = parse_def_test("def (f(x))(x)");
     match expr {
         Expr::FunctionDef(name, params, body) => {
             assert_eq!(name, "f");
@@ -18,7 +18,7 @@ fn test_parse_def_stores_body_variable() {
 
 #[test]
 fn test_parse_def_stores_body_number() {
-    let (expr, func) = parse_def_test("def f(x)(42)");
+    let (expr, func) = parse_def_test("def (f(x))(42)");
     match expr {
         Expr::FunctionDef(_, params, body) => {
             assert_eq!(params, vec!["x"]);
@@ -32,7 +32,7 @@ fn test_parse_def_stores_body_number() {
 
 #[test]
 fn test_parse_def_multiline_body() {
-    let (expr, _func) = parse_def_test("def f(x)(x + 1)");
+    let (expr, _func) = parse_def_test("def (f(x))(x + 1)");
     match expr {
         Expr::FunctionDef(_, params, body) => {
             assert_eq!(params, vec!["x"]);
@@ -52,7 +52,7 @@ fn test_parse_def_multiline_body() {
 
 #[test]
 fn test_parse_def_multi_param() {
-    let (expr, func) = parse_def_test("def add(a, b)(a)");
+    let (expr, func) = parse_def_test("def (add(a, b))(a)");
     match expr {
         Expr::FunctionDef(_, params, body) => {
             assert_eq!(params, vec!["a", "b"]);
@@ -69,15 +69,125 @@ fn test_parse_def_empty_body_errors() {
     let mut env = Environment {
         variables: std::collections::HashMap::new(),
         functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
     };
-    let result = press_parse_def("def f()()", 0, &mut env);
+    let result = press_parse_def("def (f())()", 0, &mut env);
     assert!(result.is_err());
     assert!(result.unwrap_err().contains("body must not be empty"));
 }
 
 #[test]
+fn test_parse_def_paren_signature() {
+    let (expr, func) = parse_def_test("def (f(x))(x)");
+    match expr {
+        Expr::FunctionDef(name, params, body) => {
+            assert_eq!(name, "f");
+            assert_eq!(params, vec!["x"]);
+            assert_eq!(*body, Expr::Variable("x".to_string()));
+            assert_eq!(func.name, "f");
+            assert_eq!(func.params, vec!["x"]);
+        }
+        _ => panic!("unexpected expr variant"),
+    }
+}
+
+#[test]
+fn test_parse_def_paren_signature_multi_param() {
+    let (expr, _func) = parse_def_test("def (add(a, b))(a + b)");
+    match expr {
+        Expr::FunctionDef(name, params, _body) => {
+            assert_eq!(name, "add");
+            assert_eq!(params, vec!["a", "b"]);
+        }
+        _ => panic!("unexpected expr variant"),
+    }
+}
+
+#[test]
+fn test_parse_def_paren_signature_bare_name() {
+    let (expr, func) = parse_def_test("def (f)(42)");
+    match expr {
+        Expr::FunctionDef(name, params, body) => {
+            assert_eq!(name, "f");
+            assert!(params.is_empty());
+            assert_eq!(*body, Expr::Number(42.0));
+            assert!(func.params.is_empty());
+        }
+        _ => panic!("unexpected expr variant"),
+    }
+}
+
+#[test]
+fn test_parse_legacy_def_syntax_is_rejected() {
+    let mut env = Environment {
+        variables: std::collections::HashMap::new(),
+        functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
+    };
+    let err = press_parse_def("def f(x)(x)", 0, &mut env).unwrap_err();
+    assert!(err.contains("expected `(` after `def`"), "{}", err);
+}
+
+#[test]
+fn test_parse_tag_def() {
+    let mut env = Environment {
+        variables: std::collections::HashMap::new(),
+        functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
+    };
+    let (expr, end) = press_parse_def("def(@mytag)", 0, &mut env).expect("parse_def failed");
+    assert_eq!(end, "def(@mytag)".len());
+    assert_eq!(expr, Expr::TagDef("mytag".to_string()));
+    assert!(env.tags.contains("mytag"));
+}
+
+#[test]
+fn test_parse_tagged_def_requires_tag_first() {
+    let mut env = Environment {
+        variables: std::collections::HashMap::new(),
+        functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
+    };
+    let err = press_parse_def("def (f(x)@mytag)(x)", 0, &mut env).unwrap_err();
+    assert!(err.contains("not created"), "{}", err);
+}
+
+#[test]
+fn test_parse_tagged_def_after_tag() {
+    let mut env = Environment {
+        variables: std::collections::HashMap::new(),
+        functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
+    };
+    press_parse_def("def(@mytag)", 0, &mut env).expect("parse tag failed");
+    let (expr, _) =
+        press_parse_def("def (f(x)@mytag)(x + 1)", 0, &mut env).expect("parse tagged def failed");
+    match expr {
+        Expr::TaggedFunctionDef {
+            tag,
+            name,
+            params,
+            ..
+        } => {
+            assert_eq!(tag, "mytag");
+            assert_eq!(name, "f");
+            assert_eq!(params, vec!["x"]);
+        }
+        _ => panic!("expected TaggedFunctionDef"),
+    }
+    assert!(env
+        .tagged_functions
+        .contains_key(&("mytag".to_string(), "f".to_string())));
+}
+
+#[test]
 fn test_parse_def_no_params() {
-    let (expr, func) = parse_def_test("def f()(42)");
+    let (expr, func) = parse_def_test("def (f())(42)");
     match expr {
         Expr::FunctionDef(_, params, body) => {
             assert!(params.is_empty());

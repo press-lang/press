@@ -206,17 +206,17 @@ pub(crate) fn resolve_plugins(
 /// Every `@tag` used by an explicit foreign call in this project. Parser-based,
 /// so comments and string literals cannot create a dependency.
 pub(crate) fn project_foreign_tags(root: &Path) -> Result<Vec<String>, String> {
-    let mut texts = Vec::new();
+    let mut tags: Vec<String> = Vec::new();
     for path in find_pressl_files(root)? {
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-        texts.push(text);
-    }
-    let mut tags: Vec<String> = Vec::new();
-    for target in collect_foreign_targets_from_files(texts)? {
-        let lowered = target.tag.to_ascii_lowercase();
-        if !tags.contains(&lowered) {
-            tags.push(lowered);
+        let targets = press::rho_scan::collect_foreign_targets_from_text(&text)
+            .map_err(|e| format!("{}: {}", path.display(), e))?;
+        for target in targets {
+            let lowered = target.tag.to_ascii_lowercase();
+            if !tags.contains(&lowered) {
+                tags.push(lowered);
+            }
         }
     }
     Ok(tags)

@@ -199,8 +199,8 @@ fn pong_builds_with_zero_per_call_annotations() {
     // Part 7 acceptance, compile-level: the Pong shape (one steal, bare
     // member calls, press helpers shadowing nothing) lowers to ForeignCalls.
     let source = r#"steal( pygame @ python )
-def screen_w()(640)
-def init_window()(pygame_init())
+def (screen_w())(640)
+def (init_window())(pygame_init())
 init_window()
 "#;
     let ctx = Context::create();

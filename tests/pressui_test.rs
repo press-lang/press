@@ -40,7 +40,7 @@ fn utf8_text_is_parsed_by_byte_offset() {
 fn ui_detection_uses_the_ast_and_recurses_into_views() {
     assert!(!source_uses_press_ui("# run(\"view\")@pressUI\n1\n").unwrap());
     assert!(source_uses_press_ui(
-        "def view()(button(\"go\", \"Go\", 1, 2, 3, 4, 0, 0, 0, 0.5)@pressUI)\n"
+        "def (view())(button(\"go\", \"Go\", 1, 2, 3, 4, 0, 0, 0, 0.5)@pressUI)\n"
     )
     .unwrap());
     assert!(source_uses_press_ui("run(\"view\")@pressui\n").unwrap());
@@ -70,7 +70,7 @@ fn complete_app(view: &str) -> String {
 #[test]
 fn declarative_view_compiles() {
     let source = complete_app(
-        "def view()((background(12, 18, 32, 0.9)@pressUI, panel(\"main\", 10, 10, 300, 200, 30, 40, 70, 0.6)@pressUI, heading(\"Title\", 20, 20, 200, 40, 220, 230, 255, 0.9)@pressUI, text_input(\"name\", \"glass\", 20, 70, 200, 40, 30, 80, 130, 0.7)@pressUI, separator(20, 120, 200, 4, 80, 120, 180, 0.5)@pressUI))",
+        "def (view())((background(12, 18, 32, 0.9)@pressUI, panel(\"main\", 10, 10, 300, 200, 30, 40, 70, 0.6)@pressUI, heading(\"Title\", 20, 20, 200, 40, 220, 230, 255, 0.9)@pressUI, text_input(\"name\", \"glass\", 20, 70, 200, 40, 30, 80, 130, 0.7)@pressUI, separator(20, 120, 200, 4, 80, 120, 180, 0.5)@pressUI))",
     );
     let ctx = Context::create();
     let mut codegen = Codegen::new(&ctx);
@@ -79,7 +79,7 @@ fn declarative_view_compiles() {
 
 #[test]
 fn multiline_declarative_view_compiles() {
-    let source = r#"def view()(
+    let source = r#"def (view())(
   (
     background(10, 16, 30, 0.96)@pressUI,
     heading("crystal · glass", 20, 20, 300, 40, 220, 235, 255, 0.95)@pressUI,
@@ -103,10 +103,10 @@ fn named_view_errors_are_compile_time_errors() {
             "is not defined",
         ),
         (
-            complete_app("def view(value)(background(value, 0, 0, 1)@pressUI)"),
+            complete_app("def (view(value))(background(value, 0, 0, 1)@pressUI)"),
             "zero arguments",
         ),
-        (complete_app("def view()(42)"), "numeric-only"),
+        (complete_app("def (view())(42)"), "numeric-only"),
     ] {
         let ctx = Context::create();
         let mut codegen = Codegen::new(&ctx);

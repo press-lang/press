@@ -13,7 +13,7 @@ fn entries(source: &str) -> Vec<(String, String, Option<String>)> {
 #[test]
 fn steal_nested_in_def_is_collected() {
     assert_eq!(
-        entries("def f()(steal( foo @ python ))\nf()\n"),
+        entries("def (f())(steal( foo @ python ))\nf()\n"),
         vec![("python".into(), "foo".into(), None)]
     );
 }

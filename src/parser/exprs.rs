@@ -5,7 +5,7 @@ pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     } else {
         &i[pos + 3..]
     };
-    let bs = r.find('(').ok_or("Expected (")?;
+    let bs = r.find('(').ok_or("expected `(` after `let`, e.g. `let( x = 1; x )`")?;
     // Find the matching ')' by tracking paren depth
     let after_open = &r[bs + 1..];
     let mut depth = 1usize;
@@ -24,7 +24,7 @@ pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         }
     }
     if depth != 0 {
-        return Err("Unbalanced ( in let".to_string());
+        return Err("missing closing `)` in `let()`".to_string());
     }
     let inner = &after_open[..close];
     let segments: Vec<&str> = inner.split(';').collect();
@@ -112,7 +112,7 @@ pub fn parse_expr(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     if i[pos..].starts_with("@")
         && (i.len() == pos + 1 || i[pos + 1..].chars().next().is_some_and(char::is_whitespace))
     {
-        return Err("unexpected @ language without a preceding call".to_string());
+        return Err("unexpected `@ language`: it must follow a call, e.g. `f()@python`".to_string());
     }
     if matches!(i[pos..].chars().next(), Some('t'))
         && (i[pos..].starts_with("try(") || i[pos..].starts_with("try "))
@@ -155,7 +155,7 @@ pub(super) fn parse_primary(i: &str, pos: usize) -> Result<(Expr, usize), String
             p += 1;
         }
         if depth != 0 {
-            return Err("Unbalanced (".to_string());
+            return Err("missing closing `)` in this group".to_string());
         }
         // A parenthesised group is a block: `(a, b, c)` runs each element in
         // order and yields the last, so press code can sequence steps inside
@@ -214,7 +214,7 @@ pub(super) fn parse_at_lang_suffix(
             args,
             language,
         },
-        _ => return Err("only function calls can be followed by @lang".to_string()),
+        _ => return Err("only function calls can be followed by `@language`, e.g. `f()@python`".to_string()),
     };
     Ok((expr, total_end))
 }
@@ -241,7 +241,7 @@ pub(super) fn parse_call_after_target(first: Expr, name_end: usize, i: &str) -> 
         p += 1;
     }
     if depth != 0 {
-        return Err("Unbalanced (".to_string());
+        return Err("missing closing `)` in the call arguments".to_string());
     }
     let mut args = Vec::new();
     let mut cur = 1;
@@ -261,7 +261,7 @@ pub(super) fn parse_call_after_target(first: Expr, name_end: usize, i: &str) -> 
             break;
         }
         if !tail.starts_with(",") {
-            return Err("Expected , between call arguments".to_string());
+            return Err("expected `,` between call arguments".to_string());
         }
         cur += 1;
     }

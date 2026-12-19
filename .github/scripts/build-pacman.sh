@@ -1,0 +1,72 @@
+#!/bin/sh
+# Build an Arch Linux package (.pkg.tar.zst) from the press toolchain binaries.
+#
+# Usage: .github/scripts/build-pacman.sh <bin-dir> <version> [output.pkg.tar.zst]
+# Needs `bsdtar` (libarchive) and `zstd`.
+set -eu
+
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+    echo "usage: $0 <bin-dir> <version> [output.pkg.tar.zst]" >&2
+    exit 2
+fi
+
+bin_dir=$1
+version=$2
+
+case "$(uname -m)" in
+    x86_64 | amd64) arch=x86_64 ;;
+    aarch64 | arm64) arch=aarch64 ;;
+    *)
+        echo "error: no Arch architecture for $(uname -m)" >&2
+        exit 1
+        ;;
+esac
+
+# Arch pkgver must start with a digit and must not contain '-'.
+case "$version" in
+    [0-9]*) ;;
+    *)
+        echo "error: version '$version' must start with a digit" >&2
+        exit 1
+        ;;
+esac
+pkgver=$(printf '%s' "$version" | tr '-' '_')
+
+out_pkg=${3:-"presslang-${pkgver}-1-${arch}.pkg.tar.zst"}
+case "$out_pkg" in
+    /*) out_path=$out_pkg ;;
+    *) out_path=$(pwd)/$out_pkg ;;
+esac
+
+for tool in bsdtar zstd; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "error: $tool not found (Arch: pacman -S libarchive zstd)" >&2
+        exit 1
+    fi
+done
+
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+mkdir -p "$stage/usr/bin"
+install -m755 "$bin_dir/presslang" "$stage/usr/bin/presslang"
+install -m755 "$bin_dir/rho" "$stage/usr/bin/rho"
+size=$(du -sb "$stage/usr" | cut -f1)
+
+cat > "$stage/.PKGINFO" <<EOF
+pkgname = presslang
+pkgbase = presslang
+pkgver = ${pkgver}-1
+pkgdesc = Press language compiler and rho tool
+url = https://github.com/jason/press
+builddate = $(date +%s)
+packager = Press Maintainers
+size = ${size}
+arch = ${arch}
+license = MIT
+EOF
+
+(
+    cd "$stage"
+    bsdtar -cf - .PKGINFO usr | zstd -q -f -o "$out_path"
+)
+echo "$out_path"
