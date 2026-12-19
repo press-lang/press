@@ -589,6 +589,40 @@ fn fixtures() -> Vec<Fixture> {
             capabilities: vec![],
         },
         Fixture {
+            name: "simd",
+            wat: r#"
+(module
+  (memory 1)
+  (func (export "splatadd") (param i32) (result i32)
+    (i32x4.extract_lane 1 (i32x4.add (i32x4.splat (local.get 0)) (i32x4.splat (i32.const 10)))))
+  (func (export "mem") (param i32) (result i32)
+    (v128.store (i32.const 0) (i32x4.splat (local.get 0)))
+    (i32x4.extract_lane 2 (v128.load (i32.const 0))))
+  (func (export "shuffle") (param i32) (result i32)
+    (i8x16.extract_lane_s 2
+      (i8x16.shuffle 0 1 2 3 4 5 6 7 16 17 18 19 20 21 22 23
+        (i8x16.splat (local.get 0)) (i8x16.splat (i32.const 7)))))
+  (func (export "cmp") (param i32) (result i32)
+    (i32x4.extract_lane 0 (i32x4.lt_s (i32x4.splat (local.get 0)) (i32x4.splat (i32.const 10)))))
+  (func (export "i64splat") (param i64) (result i64)
+    (i64x2.extract_lane 1 (i64x2.splat (local.get 0))))
+  (func (export "floatadd") (param f64) (result f64)
+    (f64x2.extract_lane 1 (f64x2.add (f64x2.splat (local.get 0)) (f64x2.splat (f64.const 1.5)))))
+)
+"#,
+            calls: vec![
+                call("splatadd", vec![Arg::I32(32)], Res::I32),
+                call("mem", vec![Arg::I32(77)], Res::I32),
+                call("shuffle", vec![Arg::I32(65)], Res::I32),
+                call("cmp", vec![Arg::I32(3)], Res::I32),
+                call("cmp", vec![Arg::I32(30)], Res::I32),
+                call("i64splat", vec![Arg::I64(123456789)], Res::I64),
+                call("floatadd", vec![Arg::F64(2.25)], Res::F64),
+            ],
+            oracle: true,
+            capabilities: vec![],
+        },
+        Fixture {
             name: "globals",
             wat: r#"
 (module
@@ -666,6 +700,140 @@ fn wasm_lower_wasi_fd_write_capability_gate() {
     let (lines, stdout) = run_differential(&fixture);
     assert!(stdout.contains("wasi-ok"), "stdout was: {stdout}");
     assert!(lines.iter().any(|l| l == "run 0"), "lines: {lines:?}");
+}
+
+#[test]
+fn wasm_lower_wasi_file_surface_works_and_is_gated() {
+    if !tools_available() {
+        eprintln!("skip: wat2wasm/node/rustc not all present on this host");
+        return;
+    }
+    let wat = r#"
+(module
+  (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_seek" (func $fd_seek (param i32 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_close" (func $fd_close (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 100) "out.txt")
+  (data (i32.const 120) "hello")
+  (data (i32.const 200) "\78\00\00\00\05\00\00\00")
+  (data (i32.const 224) "\a0\00\00\00\05\00\00\00")
+  (func (export "run") (result i32)
+    (local $e i32) (local $fd i32)
+    (local.set $e (call $path_open (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 7) (i32.const 9) (i64.const 66) (i64.const 66) (i32.const 0) (i32.const 240)))
+    (if (i32.ne (local.get $e) (i32.const 0)) (then (return (local.get $e))))
+    (local.set $fd (i32.load (i32.const 240)))
+    (local.set $e (call $fd_write (local.get $fd) (i32.const 200) (i32.const 1) (i32.const 220)))
+    (if (i32.ne (local.get $e) (i32.const 0)) (then (return (local.get $e))))
+    (local.set $e (call $fd_seek (local.get $fd) (i64.const 0) (i32.const 0) (i32.const 248)))
+    (if (i32.ne (local.get $e) (i32.const 0)) (then (return (local.get $e))))
+    (local.set $e (call $fd_read (local.get $fd) (i32.const 224) (i32.const 1) (i32.const 256)))
+    (if (i32.ne (local.get $e) (i32.const 0)) (then (return (local.get $e))))
+    (local.set $e (call $fd_close (local.get $fd)))
+    (return (local.get $e)))
+)
+"#;
+    let dir = temp_dir("wasifile");
+    let preopen = dir.join("preopen");
+    fs::create_dir_all(&preopen).expect("mkdir preopen");
+    let wasm_path = wat2wasm(wat, &dir);
+    let bytes = fs::read(&wasm_path).expect("read wasm");
+
+    // Denied without the matching capability (stage: capability).
+    let ctx = inkwell::context::Context::create();
+    let err = press::wasm_lower::lower_module(
+        &ctx,
+        &bytes,
+        &press::wasm_lower::LowerOptions::default(),
+    )
+    .err()
+    .expect("path_open without capability must be denied");
+    assert_eq!(err.stage, "capability", "got: {err}");
+
+    let mut opts = press::wasm_lower::LowerOptions::default();
+    opts.preopen_dir = Some(preopen.display().to_string());
+    opts.capabilities = [
+        "wasi:path_open",
+        "wasi:fd_write",
+        "wasi:fd_seek",
+        "wasi:fd_read",
+        "wasi:fd_close",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let obj = dir.join("wasifile.o");
+    press::wasm_lower::lower_to_object(&bytes, &opts, &obj)
+        .unwrap_or_else(|e| panic!("wasi file fixture failed to lower: {e}"));
+    let harness_rs = r#"#![allow(non_camel_case_types, dead_code)]
+use std::ffi::{CStr, c_char};
+#[repr(C)] struct FnEntry { name: *const c_char, f: usize }
+#[repr(C)] struct Shim { language: *const c_char, nfns: u32, _pad: u32, fns: *const FnEntry, _init: usize, _fini: usize }
+type PressFn = unsafe extern "C" fn(*const u64, u32, *mut u64) -> u32;
+extern "C" { fn press_shim_wasm_aot() -> *const Shim; }
+fn main() {
+    unsafe {
+        let shim = press_shim_wasm_aot();
+        let fns = std::slice::from_raw_parts((*shim).fns, (*shim).nfns as usize);
+        for e in fns {
+            if CStr::from_ptr(e.name).to_str().unwrap() == "run" {
+                let f: PressFn = std::mem::transmute(e.f);
+                let mut out: u64 = 0;
+                let status = f(std::ptr::null(), 0, &mut out);
+                println!("{status} {out}");
+            }
+        }
+    }
+}
+"#;
+    let harness_path = dir.join("harness.rs");
+    fs::write(&harness_path, harness_rs).expect("write harness");
+    let exe = dir.join("harness");
+    let rustc = locate("rustc").expect("rustc checked");
+    let compiled = Command::new(rustc)
+        .args(["--edition", "2021", "-O", "-C", "relocation-model=static"])
+        .arg(&harness_path)
+        .arg("-o")
+        .arg(&exe)
+        .arg("-C")
+        .arg(format!("link-arg={}", obj.display()))
+        .output()
+        .expect("run rustc");
+    assert!(
+        compiled.status.success(),
+        "wasi harness compile failed:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let native = Command::new(&exe).output().expect("run harness");
+    assert!(native.status.success(), "harness failed: {}", String::from_utf8_lossy(&native.stderr));
+    let stdout = String::from_utf8_lossy(&native.stdout);
+    assert!(stdout.starts_with("0 "), "expected status 0, got: {stdout}");
+    let content = fs::read_to_string(preopen.join("out.txt")).expect("read out.txt");
+    assert_eq!(content, "hello", "guest file content");
+}
+
+#[test]
+fn wasm_lower_missing_host_import_is_named_error() {
+    if locate("wat2wasm").is_none() {
+        eprintln!("skip: wat2wasm absent");
+        return;
+    }
+    let wat = r#"(module (import "env" "not_bound" (func $f (param i32) (result i32))))"#;
+    let dir = temp_dir("missingimp");
+    let wasm_path = wat2wasm(wat, &dir);
+    let bytes = fs::read(&wasm_path).expect("read wasm");
+    let ctx = inkwell::context::Context::create();
+    let err = press::wasm_lower::lower_module(
+        &ctx,
+        &bytes,
+        &press::wasm_lower::LowerOptions::default(),
+    )
+    .err()
+    .expect("unbound import must fail");
+    assert_eq!(err.stage, "lower", "got: {err}");
+    assert!(err.message.contains("missing import"), "got: {err}");
 }
 
 #[test]

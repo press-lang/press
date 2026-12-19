@@ -68,6 +68,9 @@ pub struct LanguageDef {
     /// `staticlib` crate whose directory is named by `shim_src`, e.g.
     /// `src/backends/lua`) or `wasm-aot` (a guest `.wasm` file named by
     /// `shim_src`, lowered at build time by `press::wasm_lower`, §4).
+    /// `wasm-frontend` runs a build-time frontend command to produce a
+    /// `.wasm` module, then lowers it through the same WASM lane (plan
+    /// docs/wasm-every-language-plan.md).
     /// Registry data only; `rho build` branches on it exactly here, never
     /// per language in Rust code (P6).
     #[serde(default)]
@@ -85,6 +88,22 @@ pub struct LanguageDef {
     /// capability request fails with `stage: "capability"`.
     #[serde(default)]
     pub capabilities: Vec<String>,
+
+    /// Build-time WASM frontend command (plan docs/wasm-every-language-plan.md).
+    /// Runs at build time to produce a `.wasm` module for a stolen library.
+    /// Placeholders: `{lib}`, `{sandbox}`, `{output}`, `{language}`, `{root}`.
+    #[serde(default)]
+    pub frontend: Option<String>,
+    /// Tool check for the WASM frontend (like `tool`).
+    #[serde(default)]
+    pub frontend_tool: Option<String>,
+    /// Command that prints the frontend version for cache keying.
+    #[serde(default)]
+    pub frontend_version: Option<String>,
+    /// Static host-import bindings for the frontend's WASM module:
+    /// each entry is `"module.name=runtime_symbol"`.
+    #[serde(default)]
+    pub frontend_imports: Vec<String>,
 }
 
 impl LanguageDef {
@@ -150,6 +169,10 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
     let mut threadsafe: Option<String> = None;
     let mut shim_lang: Option<String> = None;
     let mut capabilities: Vec<String> = Vec::new();
+    let mut frontend: Option<String> = None;
+    let mut frontend_tool: Option<String> = None;
+    let mut frontend_version: Option<String> = None;
+    let mut frontend_imports: Vec<String> = Vec::new();
     for (lineno, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -172,6 +195,10 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
                 capabilities = parse_string_array(v)
                     .map_err(|e| format!("ecosystems TOML line {}: {}", lineno + 1, e))?
             }
+            "frontend_imports" => {
+                frontend_imports = parse_string_array(v)
+                    .map_err(|e| format!("ecosystems TOML line {}: {}", lineno + 1, e))?
+            }
             "key" => key = Some(parse_string(v, lineno)?),
             "name" => name = Some(parse_string(v, lineno)?),
             "manager" => manager = Some(parse_string(v, lineno)?),
@@ -189,16 +216,19 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
             "shim_lang" => {
                 let value = parse_string(v, lineno)?;
                 match value.as_str() {
-                    "rust" | "wasm-aot" => shim_lang = Some(value),
+                    "rust" | "wasm-aot" | "wasm-frontend" => shim_lang = Some(value),
                     _ => {
                         return Err(format!(
-                        "ecosystems TOML line {}: shim_lang must be \"rust\" or \"wasm-aot\", got `{}`",
+                        "ecosystems TOML line {}: shim_lang must be \"rust\", \"wasm-aot\", or \"wasm-frontend\", got `{}`",
                         lineno + 1,
                         value
                     ))
                     }
                 }
             }
+            "frontend" => frontend = Some(parse_string(v, lineno)?),
+            "frontend_tool" => frontend_tool = Some(parse_string(v, lineno)?),
+            "frontend_version" => frontend_version = Some(parse_string(v, lineno)?),
             "threadsafe" => {
                 let value = parse_string(v, lineno)?;
                 match value.as_str() {
@@ -235,6 +265,10 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
         shim_lang,
         threadsafe,
         capabilities,
+        frontend,
+        frontend_tool,
+        frontend_version,
+        frontend_imports,
     })
 }
 
@@ -386,6 +420,10 @@ pub fn resolve_language_in(languages: &[LanguageDef], key: &str) -> Result<Langu
         shim_lang: None,
         threadsafe: None,
         capabilities: Vec::new(),
+        frontend: None,
+        frontend_tool: None,
+        frontend_version: None,
+        frontend_imports: Vec::new(),
     })
 }
 
@@ -394,6 +432,24 @@ pub fn resolve_language(key: &str) -> Result<LanguageDef, String> {
     // long as it does not conflict with an existing built-in key that has a
     // distinct install/runtime meaning. User-defined custom flags share the same
     // kind as built-in flags; the only restriction is the conflict rule.
+    // Registry overrides (`ecosystems/*.toml`, or PRESS_RHO_REGISTRY) win
+    // over the embedded defaults key by key, so a project can declare its own
+    // WASM frontend as data without recompiling rho.
+    for var in ["PRESS_RHO_REGISTRY", "PRESS_RHO_ECOSYSTEMS"] {
+        if let Ok(dir) = std::env::var(var) {
+            if !dir.trim().is_empty() {
+                let languages = load_registry_from_dir(Path::new(dir.trim()))?;
+                return resolve_language_in(&languages, key);
+            }
+        }
+    }
+    let local = Path::new("ecosystems");
+    if local.is_dir() {
+        let languages = load_registry_from_dir(local)?;
+        if languages.iter().any(|l| l.key == key || l.aliases.iter().any(|a| a == key)) {
+            return resolve_language_in(&languages, key);
+        }
+    }
     let languages = environment_languages();
     resolve_language_in(&languages, key)
 }
@@ -439,5 +495,47 @@ impl RhoList {
                 library,
                 command,
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_wasm_frontend_registry() {
+        let toml = r#"
+key = "lua"
+name = "Lua"
+shim = "libpress_shim_lua.so"
+shim_lang = "wasm-frontend"
+frontend = "lua-to-wasm {lib} -o {output}"
+frontend_tool = "lua -v"
+frontend_version = "lua -v"
+capabilities = ["wasi:fd_write"]
+"#;
+        let def = parse_registry_toml(toml).unwrap();
+        assert_eq!(def.shim_lang.as_deref(), Some("wasm-frontend"));
+        assert_eq!(
+            def.frontend.as_deref(),
+            Some("lua-to-wasm {lib} -o {output}")
+        );
+        assert_eq!(def.frontend_tool.as_deref(), Some("lua -v"));
+        assert_eq!(def.frontend_version.as_deref(), Some("lua -v"));
+        assert!(def.grants("wasi:fd_write"));
+    }
+
+    #[test]
+    fn parse_wasm_aot_still_accepted() {
+        let toml = r#"
+key = "wasm-aot"
+name = "WebAssembly (AOT)"
+shim = "libpress_shim_wasm_aot.so"
+shim_lang = "wasm-aot"
+shim_src = "src/backends/wasm-aot/bootstrap.wasm"
+"#;
+        let def = parse_registry_toml(toml).unwrap();
+        assert_eq!(def.shim_lang.as_deref(), Some("wasm-aot"));
+        assert!(def.frontend.is_none());
     }
 }

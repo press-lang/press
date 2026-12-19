@@ -38,15 +38,16 @@ use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
 use inkwell::module::Module;
-use inkwell::types::{BasicType, BasicTypeEnum};
+use inkwell::types::{BasicType, BasicTypeEnum, VectorType};
 use inkwell::values::{
     BasicValue, BasicValueEnum, FunctionValue, GlobalValue, IntValue, PhiValue, PointerValue,
+    VectorValue,
 };
 use inkwell::{FloatPredicate, IntPredicate, OptimizationLevel};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-pub const LOWERING_VERSION: &str = "1";
+pub const LOWERING_VERSION: &str = "2";
 
 const PAGE: u64 = 65536;
 
@@ -106,6 +107,18 @@ pub struct LowerOptions {
     pub symbol_prefix: String,
     /// The one exported getter symbol.
     pub getter: String,
+    /// Directory exposed as the WASI preopened fd 3 (`path_open`,
+    /// `fd_prestat_*`). `rho build` bakes the language sandbox here so a
+    /// binary finds installed data without environment variables. When
+    /// `None` the guest gets the current directory as its preopen.
+    pub preopen_dir: Option<String>,
+    /// Static host-import bindings: `(module, name) -> runtime symbol`.
+    /// A non-WASI function import must match one of these or lowering fails
+    /// with a named missing-import error (plan stage 3.3).
+    pub host_imports: BTreeMap<(String, String), String>,
+    /// Write the lowered LLVM IR next to the output object (`.ll`) for
+    /// inspection (plan stage 3.8). `PRESS_WASM_DUMP_IR=1` also enables it.
+    pub dump_ir: bool,
 }
 
 impl Default for LowerOptions {
@@ -117,7 +130,18 @@ impl Default for LowerOptions {
             module_name: "press-wasm-aot".to_string(),
             symbol_prefix: "press_wasm_aot".to_string(),
             getter: "press_shim_wasm_aot".to_string(),
+            preopen_dir: None,
+            host_imports: BTreeMap::new(),
+            dump_ir: false,
         }
+    }
+}
+
+impl LowerOptions {
+    /// Bind one host import (`module.name`) to a static runtime symbol.
+    pub fn bind_host_import(&mut self, module: &str, name: &str, symbol: &str) {
+        self.host_imports
+            .insert((module.to_string(), name.to_string()), symbol.to_string());
     }
 }
 
@@ -141,8 +165,7 @@ fn lane_features() -> wasmparser::WasmFeatures {
     // types are emitted by modern toolchains. GC *operations* (the GC
     // bit) and struct/array types are still rejected (lower stage).
     f.remove(
-        F::SIMD
-            | F::RELAXED_SIMD
+        F::RELAXED_SIMD
             | F::THREADS
             | F::SHARED_EVERYTHING_THREADS
             | F::TAIL_CALL
@@ -178,10 +201,11 @@ enum WTy {
     I64,
     F32,
     F64,
+    V128,
     FuncRef,
-    /// v128 / externref / typed-ref: present in the type grammar, rejected
-    /// here because the lane feature set disables their proposals (SIMD,
-    /// GC/function-references). The validate stage fires first; this arm
+    /// externref / typed-ref: present in the type grammar, rejected here
+    /// because the lane feature set disables their proposals
+    /// (GC/function-references). The validate stage fires first; this arm
     /// keeps the lowerer total if options ever widen.
     Unsupported,
 }
@@ -193,7 +217,7 @@ fn val_ty_of(t: wasmparser::ValType) -> WTy {
         ValType::I64 => WTy::I64,
         ValType::F32 => WTy::F32,
         ValType::F64 => WTy::F64,
-        ValType::V128 => WTy::Unsupported,
+        ValType::V128 => WTy::V128,
         ValType::Ref(rt) => match rt.heap_type() {
             HeapType::Abstract {
                 ty: AbstractHeapType::Func,
@@ -224,6 +248,7 @@ enum ConstVal {
     I64(i64),
     F32(u32),
     F64(u64),
+    V128([u8; 16]),
     FuncRef(Option<u32>),
 }
 
@@ -309,6 +334,7 @@ fn eval_const(expr: &wasmparser::ConstExpr<'_>) -> LResult<ConstVal> {
             Operator::I64Const { value } => stack.push(ConstVal::I64(value)),
             Operator::F32Const { value } => stack.push(ConstVal::F32(value.bits())),
             Operator::F64Const { value } => stack.push(ConstVal::F64(value.bits())),
+            Operator::V128Const { value } => stack.push(ConstVal::V128(*value.bytes())),
             Operator::RefFunc { function_index } => {
                 stack.push(ConstVal::FuncRef(Some(function_index)))
             }
@@ -658,6 +684,10 @@ fn llvm_ty(ctx: &Context, t: WTy) -> BasicTypeEnum<'_> {
         WTy::I64 => ctx.i64_type().into(),
         WTy::F32 => ctx.f32_type().into(),
         WTy::F64 => ctx.f64_type().into(),
+        // v128 is carried as a 4-lane i32 LLVM vector (128 bits). SIMD
+        // operations bitcast it to their lane view (<16 x i8>, <8 x i16>,
+        // <2 x i64>, <4 x f32>, <2 x f64>); loads/stores move 16 bytes.
+        WTy::V128 => ctx.i32_type().vec_type(4).into(),
         // funcref is represented as an i32 func index (-1 = null): stack
         // values stay plain scalars, tables store index+sig+ptr per entry.
         WTy::FuncRef | WTy::Unsupported => ctx.i32_type().into(),
@@ -670,6 +700,7 @@ fn zero_val<'ctx>(ctx: &'ctx Context, t: WTy) -> BasicValueEnum<'ctx> {
         WTy::I64 => ctx.i64_type().const_int(0, false).into(),
         WTy::F32 => ctx.f32_type().const_float(0.0).into(),
         WTy::F64 => ctx.f64_type().const_float(0.0).into(),
+        WTy::V128 => ctx.i32_type().vec_type(4).const_zero().into(),
     }
 }
 
@@ -707,20 +738,78 @@ const TRAP_MESSAGES: &[(i32, &str)] = &[
 /// `wasi:<name>` capability (§21.1). Anything else in wasi_snapshot_preview1
 /// is unsupported in this lane version.
 const WASI_SUBSET: &[&str] = &[
-    "fd_write",
-    "fd_read",
-    "proc_exit",
-    "clock_time_get",
-    "random_get",
-    "sched_yield",
     "args_get",
     "args_sizes_get",
     "environ_get",
     "environ_sizes_get",
+    "clock_res_get",
+    "clock_time_get",
+    "fd_advise",
+    "fd_allocate",
+    "fd_close",
+    "fd_datasync",
+    "fd_fdstat_get",
+    "fd_fdstat_set_flags",
+    "fd_fdstat_set_rights",
+    "fd_filestat_get",
+    "fd_filestat_set_size",
+    "fd_filestat_set_times",
+    "fd_pread",
+    "fd_prestat_dir_name",
+    "fd_prestat_get",
+    "fd_pwrite",
+    "fd_read",
+    "fd_readdir",
+    "fd_renumber",
+    "fd_seek",
+    "fd_sync",
+    "fd_tell",
+    "fd_write",
+    "path_create_directory",
+    "path_filestat_get",
+    "path_filestat_set_times",
+    "path_link",
+    "path_open",
+    "path_readlink",
+    "path_remove_directory",
+    "path_rename",
+    "path_symlink",
+    "path_unlink_file",
+    "poll_oneoff",
+    "proc_exit",
+    "proc_raise",
+    "random_get",
+    "sched_yield",
+    "sock_accept",
+    "sock_recv",
+    "sock_send",
+    "sock_shutdown",
 ];
 
 fn is_wasi_module(m: &str) -> bool {
     m == "wasi_snapshot_preview1" || m == "wasi_unstable"
+}
+
+/// Whether a WASI import uses the preopened sandbox directory (as opposed to
+/// stdio/clock/random/args). Only these imports cause init to open the baked
+/// preopen directory, so a module with no filesystem imports gets no fd 3.
+fn wasi_needs_preopen(name: &str) -> bool {
+    !matches!(
+        name,
+        "fd_write"
+            | "fd_read"
+            | "fd_close"
+            | "proc_exit"
+            | "proc_raise"
+            | "clock_time_get"
+            | "clock_res_get"
+            | "random_get"
+            | "sched_yield"
+            | "args_get"
+            | "args_sizes_get"
+            | "environ_get"
+            | "environ_sizes_get"
+    )
 }
 
 fn sanitize(name: &str) -> String {
@@ -788,6 +877,8 @@ struct Lowerer<'ctx, 'a> {
     cached_table_init: Option<FunctionValue<'ctx>>,
     cached_table_grow: Option<FunctionValue<'ctx>>,
     cached_mem_grow: Option<FunctionValue<'ctx>>,
+    preopen_path: Option<GlobalValue<'ctx>>,
+    preopen_fd: Option<GlobalValue<'ctx>>,
 }
 
 impl<'ctx, 'a> Lowerer<'ctx, 'a> {
@@ -982,12 +1073,44 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 .i8pt()
                 .fn_type(&[i8p, i64t, i32t, i32t, i32t, i64t], false),
             "mprotect" => self.i32t().fn_type(&[i8p, i64t, i32t], false),
+            "munmap" => self.i32t().fn_type(&[i8p, i64t], false),
             "memcpy" | "memmove" => self.i8pt().fn_type(&[i8p, i8p, i64t], false),
             "memset" => self.i8pt().fn_type(&[i8p, i32t, i64t], false),
             "write" | "read" => self.i64t().fn_type(&[i32t, i8p, i64t], false),
+            "pread" | "pwrite" => self.i64t().fn_type(&[i32t, i8p, i64t, i64t], false),
             "getrandom" => self.i64t().fn_type(&[i8p, i64t, i32t], false),
             "clock_gettime" => self.i32t().fn_type(&[i32t, i8p], false),
             "exit" => self.ctx.void_type().fn_type(&[i32t], false),
+            "open" => self.i32t().fn_type(&[i8p, i32t, i32t], false),
+            "openat" => self.i32t().fn_type(&[i32t, i8p, i32t, i32t], false),
+            "close" => self.i32t().fn_type(&[i32t], false),
+            "lseek" => self.i64t().fn_type(&[i32t, i64t, i32t], false),
+            "fsync" | "fdatasync" | "ftruncate" | "futimens" => {
+                if name == "ftruncate" {
+                    self.i32t().fn_type(&[i32t, i64t], false)
+                } else if name == "futimens" {
+                    self.i32t().fn_type(&[i32t, i8p], false)
+                } else {
+                    self.i32t().fn_type(&[i32t], false)
+                }
+            }
+            "dup2" => self.i32t().fn_type(&[i32t, i32t], false),
+            "posix_fallocate" => self.i32t().fn_type(&[i32t, i64t, i64t], false),
+            "accept" => self.i32t().fn_type(&[i32t, i8p, i8p], false),
+            "recv" | "send" => self.i64t().fn_type(&[i32t, i8p, i64t, i32t], false),
+            "shutdown" => self.i32t().fn_type(&[i32t, i32t], false),
+            "mkdirat" => self.i32t().fn_type(&[i32t, i8p, i32t], false),
+            "unlinkat" => self.i32t().fn_type(&[i32t, i8p, i32t], false),
+            "renameat" => self.i32t().fn_type(&[i32t, i8p, i32t, i8p], false),
+            "linkat" => self.i32t().fn_type(&[i32t, i8p, i32t, i8p, i32t], false),
+            "symlinkat" => self.i32t().fn_type(&[i8p, i32t, i8p], false),
+            "readlinkat" => self.i64t().fn_type(&[i32t, i8p, i8p, i64t], false),
+            "statx" => self
+                .i32t()
+                .fn_type(&[i32t, i8p, i32t, i32t, i8p], false),
+            "utimensat" => self.i32t().fn_type(&[i32t, i8p, i8p, i32t], false),
+            "strndup" => self.i8pt().fn_type(&[i8p, i64t], false),
+            "__errno_location" => self.i8pt().fn_type(&[], false),
             _ => return type_err("lower", format!("unknown libc helper {name}")),
         };
         let f = self.module.add_function(name, ty, None);
@@ -1121,9 +1244,26 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             }
             let raw = if is_wasi {
                 self.hidden_fn(&raw_name, fty)
+            } else if let Some(symbol) = self
+                .opts
+                .host_imports
+                .get(&(imp.module.clone(), imp.name.clone()))
+            {
+                // Static runtime binding: the shared runtime object linked
+                // with every WASM module provides this symbol.
+                let existing = self.module.get_function(symbol);
+                match existing {
+                    Some(f) => f,
+                    None => self.module.add_function(symbol, fty, None),
+                }
             } else {
-                // External declaration: the embedder links this symbol.
-                self.module.add_function(&raw_name, fty, None)
+                return type_err(
+                    "lower",
+                    format!(
+                        "missing import {}.{}: not a WASI call and no static runtime binding was declared (stage: lower)",
+                        imp.module, imp.name
+                    ),
+                );
             };
             self.import_values.push(raw);
             // Trap-convention wrapper (also the func_ptrs table entry).
@@ -1214,6 +1354,31 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         }
         self.init_done = self.hidden_global(self.i8t().into(), &format!("{}$init_done", p));
         self.init_status = self.hidden_global(self.i32t().into(), &format!("{}$init_status", p));
+        // WASI preopen directory (guest fd 3). The path is baked into the
+        // object string data; `rho build` sets it to the language sandbox.
+        let preopen_path = self
+            .opts
+            .preopen_dir
+            .clone()
+            .unwrap_or_else(|| ".".to_string());
+        let pp_bytes: Vec<IntValue<'ctx>> = preopen_path
+            .as_bytes()
+            .iter()
+            .chain(std::iter::once(&0))
+            .map(|b| self.i8t().const_int(*b as u64, false))
+            .collect();
+        let pp_g = self.hidden_global(
+            self.i8t()
+                .array_type((preopen_path.len() + 1) as u32)
+                .into(),
+            &format!("{}_preopen_path", p),
+        );
+        pp_g.set_initializer(&self.i8t().const_array(&pp_bytes));
+        pp_g.set_constant(true);
+        self.preopen_path = Some(pp_g);
+        let pfd = self.hidden_global(self.i32t().into(), &format!("{}$preopen_fd", p));
+        pfd.set_initializer(&self.i32t().const_int(u32::MAX as u64, false));
+        self.preopen_fd = Some(pfd);
         Ok(())
     }
 
@@ -1740,6 +1905,20 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 self.builder
                     .build_bit_cast(i, self.ctx.f64_type(), "f64c")?
             }
+            (ConstVal::V128(bytes), WTy::V128) => {
+                let lanes: Vec<IntValue<'ctx>> = (0..4)
+                    .map(|i| {
+                        let w = u32::from_le_bytes([
+                            bytes[i * 4],
+                            bytes[i * 4 + 1],
+                            bytes[i * 4 + 2],
+                            bytes[i * 4 + 3],
+                        ]);
+                        self.i32t().const_int(w as u64, false)
+                    })
+                    .collect();
+                VectorType::const_vector(&lanes).into()
+            }
             (ConstVal::FuncRef(Some(f)), WTy::FuncRef) => {
                 self.i32t().const_int(*f as u64, false).into()
             }
@@ -1845,6 +2024,42 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 self.mem_pages.unwrap(),
                 self.i32t().const_int(self.mem_initial, false).into(),
             )?;
+        }
+        // 1b. WASI preopen directory (host fd; guest sees it as fd 3)
+        let needs_preopen = self
+            .info
+            .imports
+            .iter()
+            .any(|imp| is_wasi_module(&imp.module) && wasi_needs_preopen(&imp.name));
+        if needs_preopen {
+            if let (Some(path_g), Some(fd_g)) = (self.preopen_path, self.preopen_fd) {
+            let path_ptr = self
+                .builder
+                .build_pointer_cast(path_g.as_pointer_value(), self.i8pt(), "pp")?;
+            let open_fn = self.libc("open")?;
+            let rc = self.call_i32(
+                open_fn,
+                &[
+                    path_ptr.into(),
+                    self.i32t().const_int(0x9_0000, false).into(), // O_RDONLY|O_DIRECTORY|O_CLOEXEC
+                    self.i32t().const_int(0, false).into(),
+                ],
+                "preopen_open",
+            )?;
+            let ok = self.builder.build_int_compare(
+                IntPredicate::SGE,
+                rc,
+                self.i32t().const_int(0, false),
+                "pp_ok",
+            )?;
+            let sel = self.builder.build_select(
+                ok,
+                rc,
+                self.i32t().const_int(u32::MAX as u64, false),
+                "pp_fd",
+            )?;
+            self.store_global(fd_g, sel.into())?;
+            }
         }
         // 2. func_ptrs / func_sigs
         {
@@ -2178,14 +2393,47 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
     }
 
     fn check_wasi_sig(&self, name: &str, sig: &FuncSig) -> LResult<()> {
+        use WTy::{I32, I64};
         let expect: (&[WTy], &[WTy]) = match name {
-            "fd_write" | "fd_read" => (&[WTy::I32, WTy::I32, WTy::I32, WTy::I32], &[WTy::I32]),
-            "proc_exit" => (&[WTy::I32], &[]),
-            "clock_time_get" => (&[WTy::I32, WTy::I64, WTy::I32], &[WTy::I32]),
-            "random_get" => (&[WTy::I32, WTy::I32], &[WTy::I32]),
-            "sched_yield" => (&[], &[WTy::I32]),
-            "args_get" | "environ_get" => (&[WTy::I32, WTy::I32], &[WTy::I32]),
-            "args_sizes_get" | "environ_sizes_get" => (&[WTy::I32, WTy::I32], &[WTy::I32]),
+            "fd_write" | "fd_read" => (&[I32, I32, I32, I32], &[I32]),
+            "proc_exit" => (&[I32], &[]),
+            "proc_raise" => (&[I32], &[I32]),
+            "clock_time_get" => (&[I32, I64, I32], &[I32]),
+            "clock_res_get" => (&[I32, I32], &[I32]),
+            "random_get" => (&[I32, I32], &[I32]),
+            "sched_yield" => (&[], &[I32]),
+            "args_get" | "environ_get" => (&[I32, I32], &[I32]),
+            "args_sizes_get" | "environ_sizes_get" => (&[I32, I32], &[I32]),
+            "fd_close" | "fd_datasync" | "fd_sync" => (&[I32], &[I32]),
+            "fd_tell" | "fd_prestat_get" | "fd_filestat_get" | "fd_fdstat_get" => {
+                (&[I32, I32], &[I32])
+            }
+            "fd_seek" => (&[I32, I64, I32, I32], &[I32]),
+            "fd_filestat_set_size" => (&[I32, I64], &[I32]),
+            "fd_filestat_set_times" => (&[I32, I64, I64, I32], &[I32]),
+            "fd_fdstat_set_flags" => (&[I32, I32], &[I32]),
+            "fd_fdstat_set_rights" => (&[I32, I64, I64], &[I32]),
+            "fd_advise" => (&[I32, I64, I64, I32], &[I32]),
+            "fd_allocate" => (&[I32, I64, I64], &[I32]),
+            "fd_prestat_dir_name" => (&[I32, I32, I32], &[I32]),
+            "fd_pread" | "fd_pwrite" => (&[I32, I32, I32, I64, I32], &[I32]),
+            "fd_readdir" => (&[I32, I32, I32, I64, I32], &[I32]),
+            "fd_renumber" => (&[I32, I32], &[I32]),
+            "path_open" => (&[I32, I32, I32, I32, I32, I64, I64, I32, I32], &[I32]),
+            "path_create_directory" | "path_remove_directory" | "path_unlink_file" => {
+                (&[I32, I32, I32], &[I32])
+            }
+            "path_filestat_get" => (&[I32, I32, I32, I32, I32], &[I32]),
+            "path_filestat_set_times" => (&[I32, I32, I32, I32, I64, I64, I32], &[I32]),
+            "path_rename" => (&[I32, I32, I32, I32, I32, I32], &[I32]),
+            "path_link" => (&[I32, I32, I32, I32, I32, I32, I32], &[I32]),
+            "path_symlink" => (&[I32, I32, I32, I32, I32], &[I32]),
+            "path_readlink" => (&[I32, I32, I32, I32, I32, I32], &[I32]),
+            "poll_oneoff" => (&[I32, I32, I32, I32], &[I32]),
+            "sock_accept" => (&[I32, I32, I32], &[I32]),
+            "sock_recv" => (&[I32, I32, I32, I32, I32, I32], &[I32]),
+            "sock_send" => (&[I32, I32, I32, I32, I32], &[I32]),
+            "sock_shutdown" => (&[I32, I32], &[I32]),
             _ => return type_err("lower", format!("unsupported wasi import {name}")),
         };
         if sig.params != expect.0 || sig.results != expect.1 {
@@ -2195,6 +2443,300 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             );
         }
         Ok(())
+    }
+
+    /// Branch to a fault return of `err` when `ok` is false; the builder
+    /// continues in the success block.
+    fn wasi_require(&mut self, f: FunctionValue<'ctx>, ok: IntValue<'ctx>, err: i64) -> LResult<()> {
+        let cont = self.ctx.append_basic_block(f, "ok");
+        let fault = self.ctx.append_basic_block(f, "fault");
+        self.builder.build_conditional_branch(ok, cont, fault)?;
+        self.builder.position_at_end(fault);
+        self.builder
+            .build_return(Some(&self.i32t().const_int(err as u64, false)))?;
+        self.builder.position_at_end(cont);
+        Ok(())
+    }
+    fn wasi_require_ptr(&mut self, f: FunctionValue<'ctx>, ptr: IntValue<'ctx>, len: u32) -> LResult<()> {
+        let ok = self.range_ok(ptr, self.i32t().const_int(len as u64, false))?;
+        self.wasi_require(f, ok, 21)
+    }
+    fn wasi_errno(&mut self, f: FunctionValue<'ctx>) -> LResult<IntValue<'ctx>> {
+        let loc = self.libc("__errno_location")?;
+        let p = self.call_ptr(loc, &[], "errno_loc")?;
+        let typed = self
+            .builder
+            .build_pointer_cast(p, self.i32t().ptr_type(inkwell::AddressSpace::default()), "errno_p")?;
+        let e = self
+            .builder
+            .build_load(self.i32t(), typed, "errno")?
+            .into_int_value();
+        let map: &[(u64, u64)] = &[
+            (1, 63),
+            (2, 44),
+            (4, 27),
+            (5, 29),
+            (9, 8),
+            (11, 6),
+            (12, 48),
+            (13, 2),
+            (17, 20),
+            (20, 54),
+            (21, 31),
+            (22, 28),
+            (23, 33),
+            (27, 22),
+            (28, 51),
+            (29, 70),
+            (30, 69),
+            (36, 37),
+            (39, 55),
+            (40, 32),
+            (75, 61),
+        ];
+        let mut out = self.i32t().const_int(29, false); // EIO fallback
+        for (lin, wasi) in map {
+            let is = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                e,
+                self.i32t().const_int(*lin, false),
+                "errno_eq",
+            )?;
+            out = self
+                .builder
+                .build_select(
+                    is,
+                    self.i32t().const_int(*wasi, false),
+                    out,
+                    "errno_map",
+                )?
+                .into_int_value();
+        }
+        let _ = f;
+        Ok(out)
+    }
+    /// Finish a WASI call: 0 when `rc >= 0`, mapped errno otherwise.
+    fn wasi_finish_status(&mut self, f: FunctionValue<'ctx>, rc: IntValue<'ctx>) -> LResult<()> {
+        let ok = self.ctx.append_basic_block(f, "status_ok");
+        let bad = self.ctx.append_basic_block(f, "status_err");
+        let neg = self.builder.build_int_compare(
+            IntPredicate::SLT,
+            rc,
+            self.i32t().const_int(0, false),
+            "rc_neg",
+        )?;
+        self.builder.build_conditional_branch(neg, bad, ok)?;
+        self.builder.position_at_end(ok);
+        self.builder
+            .build_return(Some(&self.i32t().const_int(0, false)))?;
+        self.builder.position_at_end(bad);
+        let e = self.wasi_errno(f)?;
+        self.builder.build_return(Some(&e))?;
+        Ok(())
+    }
+    fn wasi_zext(&self, p: IntValue<'ctx>) -> LResult<IntValue<'ctx>> {
+        Ok(self
+            .builder
+            .build_int_z_extend_or_bit_cast(p, self.i64t(), "wz")?)
+    }
+    fn wasi_guest_ptr(&self, p: IntValue<'ctx>) -> LResult<PointerValue<'ctx>> {
+        let p64 = self.wasi_zext(p)?;
+        self.guest_gep(p64)
+    }
+    fn wasi_store(&self, base: IntValue<'ctx>, off: u64, ty: BasicTypeEnum<'ctx>, v: BasicValueEnum<'ctx>) -> LResult<()> {
+        let b64 = self.wasi_zext(base)?;
+        let o = self
+            .builder
+            .build_int_add(b64, self.i64t().const_int(off, false), "w_so")?;
+        let ptr = self.guest_gep(o)?;
+        self.builder.build_store(ptr, v)?;
+        Ok(())
+    }
+    fn wasi_store_u8(&self, base: IntValue<'ctx>, off: u64, v: IntValue<'ctx>) -> LResult<()> {
+        let t = self.builder.build_int_truncate(v, self.i8t(), "w_u8")?;
+        self.wasi_store(base, off, self.i8t().into(), t.into())
+    }
+    fn wasi_store_u16(&self, base: IntValue<'ctx>, off: u64, v: IntValue<'ctx>) -> LResult<()> {
+        let t = self.builder.build_int_truncate(v, self.ctx.i16_type(), "w_u16")?;
+        self.wasi_store(base, off, self.ctx.i16_type().into(), t.into())
+    }
+    fn wasi_store_u32(&self, base: IntValue<'ctx>, off: u64, v: IntValue<'ctx>) -> LResult<()> {
+        self.wasi_store(base, off, self.i32t().into(), v.into())
+    }
+    fn wasi_store_u64(&self, base: IntValue<'ctx>, off: u64, v: IntValue<'ctx>) -> LResult<()> {
+        self.wasi_store(base, off, self.i64t().into(), v.into())
+    }
+    /// Copy a guest string (ptr, len) to a malloc'd NUL-terminated host
+    /// string; returns the host pointer (caller must free).
+    fn wasi_cstr(&mut self, f: FunctionValue<'ctx>, ptr: IntValue<'ctx>, len: IntValue<'ctx>) -> LResult<PointerValue<'ctx>> {
+        let ok = self.range_ok(ptr, len)?;
+        self.wasi_require(f, ok, 21)?;
+        let gp = self.wasi_guest_ptr(ptr)?;
+        let len64 = self.wasi_zext(len)?;
+        let dup = self.libc("strndup")?;
+        self.call_ptr(dup, &[gp.into(), len64.into()], "cstr")
+    }
+    fn wasi_resolve_dirfd(&mut self, f: FunctionValue<'ctx>, dirfd: IntValue<'ctx>) -> LResult<IntValue<'ctx>> {
+        let pfd = match self.preopen_fd {
+            Some(g) => self.load_global_i32(g)?,
+            None => self.i32t().const_int(u32::MAX as u64, false),
+        };
+        let is3 = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            dirfd,
+            self.i32t().const_int(3, false),
+            "is_preopen",
+        )?;
+        let resolved = self
+            .builder
+            .build_select(is3, pfd, dirfd, "dirfd")?
+            .into_int_value();
+        let ok = self.builder.build_int_compare(
+            IntPredicate::SGE,
+            resolved,
+            self.i32t().const_int(0, false),
+            "dirfd_ok",
+        )?;
+        self.wasi_require(f, ok, 8)?; // EBADF
+        Ok(resolved)
+    }
+    /// Emit the full body of a statx-based filestat query and return 0 or
+    /// the mapped errno. `path == None` uses AT_EMPTY_PATH on `dirfd`.
+    fn wasi_filestat_emit(
+        &mut self,
+        f: FunctionValue<'ctx>,
+        dirfd: IntValue<'ctx>,
+        path: Option<PointerValue<'ctx>>,
+        follow: Option<bool>,
+        out: IntValue<'ctx>,
+    ) -> LResult<()> {
+        self.wasi_require_ptr(f, out, 64)?;
+        let stx = self
+            .builder
+            .build_alloca(self.i8t().array_type(256), "stx")?;
+        let flags = match follow {
+            None => self.i32t().const_int(0x1000, false), // AT_EMPTY_PATH
+            Some(true) => self.i32t().const_int(0, false),
+            Some(false) => self.i32t().const_int(0x100, false), // AT_SYMLINK_NOFOLLOW
+        };
+        let path_arg: BasicValueEnum<'ctx> = match path {
+            Some(p) => p.into(),
+            None => self
+                .builder
+                .build_global_string_ptr("\0", &format!("{}_empty", self.prefix()))?
+                .as_pointer_value()
+                .into(),
+        };
+        let statx = self.libc("statx")?;
+        let rc = self.call_i32(
+            statx,
+            &[
+                dirfd.into(),
+                path_arg,
+                flags.into(),
+                self.i32t().const_int(0x7ff, false).into(),
+                stx.into(),
+            ],
+            "statx",
+        )?;
+        let ok_bb = self.ctx.append_basic_block(f, "stat_ok");
+        let err_bb = self.ctx.append_basic_block(f, "stat_err");
+        let bad = self.builder.build_int_compare(
+            IntPredicate::NE,
+            rc,
+            self.i32t().const_int(0, false),
+            "stat_bad",
+        )?;
+        self.builder.build_conditional_branch(bad, err_bb, ok_bb)?;
+        self.builder.position_at_end(err_bb);
+        let e = self.wasi_errno(f)?;
+        self.builder.build_return(Some(&e))?;
+        self.builder.position_at_end(ok_bb);
+        let load_at = |this: &Self, ty: BasicTypeEnum<'ctx>, off: u64| -> LResult<BasicValueEnum<'ctx>> {
+            let p = unsafe {
+                this.builder.build_gep(
+                    this.i8t(),
+                    stx,
+                    &[this.i64t().const_int(off, false).into()],
+                    "stx_p",
+                )
+            }?;
+            Ok(this.builder.build_load(ty, p, "stx_v")?)
+        };
+        let mode16 = load_at(self, self.ctx.i16_type().into(), 28)?.into_int_value();
+        let mode = self.builder.build_int_z_extend(mode16, self.i32t(), "mode")?;
+        let ftype = self.map_filetype(mode)?;
+        let nlink = load_at(self, self.i32t().into(), 16)?.into_int_value();
+        let ino = load_at(self, self.i64t().into(), 32)?.into_int_value();
+        let size = load_at(self, self.i64t().into(), 40)?.into_int_value();
+        let at_s = load_at(self, self.i64t().into(), 64)?.into_int_value();
+        let at_ns = load_at(self, self.i64t().into(), 72)?.into_int_value();
+        let mt_s = load_at(self, self.i64t().into(), 80)?.into_int_value();
+        let mt_ns = load_at(self, self.i64t().into(), 88)?.into_int_value();
+        let ct_s = load_at(self, self.i64t().into(), 96)?.into_int_value();
+        let ct_ns = load_at(self, self.i64t().into(), 104)?.into_int_value();
+        let billion = self.i64t().const_int(1_000_000_000, false);
+        let at = self
+            .builder
+            .build_int_add(self.builder.build_int_mul(at_s, billion, "at")?, at_ns, "at2")?;
+        let mt = self
+            .builder
+            .build_int_add(self.builder.build_int_mul(mt_s, billion, "mt")?, mt_ns, "mt2")?;
+        let ct = self
+            .builder
+            .build_int_add(self.builder.build_int_mul(ct_s, billion, "ct")?, ct_ns, "ct2")?;
+        let nlink64 = self.builder.build_int_z_extend(nlink, self.i64t(), "nl64")?;
+        let ftype64 = self.builder.build_int_z_extend(ftype, self.i64t(), "ft64")?;
+        self.wasi_store_u64(out, 0, self.i64t().const_int(0, false))?;
+        self.wasi_store_u64(out, 8, ino)?;
+        let ft8 = self.builder.build_int_truncate(ftype64, self.i8t(), "ft8")?;
+        self.wasi_store(out, 16, self.i8t().into(), ft8.into())?;
+        self.wasi_store_u64(out, 24, nlink64)?;
+        self.wasi_store_u64(out, 32, size)?;
+        self.wasi_store_u64(out, 40, at)?;
+        self.wasi_store_u64(out, 48, mt)?;
+        self.wasi_store_u64(out, 56, ct)?;
+        self.builder
+            .build_return(Some(&self.i32t().const_int(0, false)))?;
+        Ok(())
+    }
+    fn map_filetype(&self, mode: IntValue<'ctx>) -> LResult<IntValue<'ctx>> {
+        let mut out = self.i32t().const_int(0, false);
+        for (mask, ft) in [
+            (0o170000u64, 0u64),
+            (0o010000, 6), // fifo
+            (0o020000, 2), // char
+            (0o040000, 3), // dir
+            (0o060000, 1), // block
+            (0o100000, 4), // regular
+            (0o120000, 7), // symlink
+            (0o140000, 5), // socket
+        ] {
+            if ft == 0 {
+                continue;
+            }
+            let masked = self.builder.build_and(
+                mode,
+                self.i32t().const_int(mask, false),
+                "ft_m",
+            )?;
+            let is = self.builder.build_int_compare(
+                IntPredicate::EQ,
+                masked,
+                self.i32t().const_int(mask, false),
+                "ft_eq",
+            )?;
+            out = self
+                .builder
+                .build_select(
+                    is,
+                    self.i32t().const_int(ft, false),
+                    out,
+                    "ft_sel",
+                )?
+                .into_int_value();
+        }
+        Ok(out)
     }
 
     /// Fill the bodies of the in-module WASI implementations (the raw
@@ -2255,6 +2797,47 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                     self.builder
                         .build_return(Some(&self.i32t().const_int(0, false)))?;
                 }
+                "clock_res_get" => self.gen_wasi_clock_res(f)?,
+                "fd_close" => self.gen_wasi_unary_fd(f, "close")?,
+                "fd_sync" => self.gen_wasi_unary_fd(f, "fsync")?,
+                "fd_datasync" => self.gen_wasi_unary_fd(f, "fdatasync")?,
+                "fd_fdstat_get" => self.gen_wasi_fdstat_get(f)?,
+                "fd_fdstat_set_flags" | "fd_fdstat_set_rights" | "fd_advise"
+                | "path_filestat_set_times" | "fd_filestat_set_times" | "proc_raise" => {
+                    let entry = self.ctx.append_basic_block(f, "entry");
+                    self.builder.position_at_end(entry);
+                    self.builder
+                        .build_return(Some(&self.i32t().const_int(0, false)))?;
+                }
+                "fd_seek" => self.gen_wasi_seek(f)?,
+                "fd_tell" => self.gen_wasi_tell(f)?,
+                "fd_filestat_get" => self.gen_wasi_filestat_get(f)?,
+                "fd_filestat_set_size" => self.gen_wasi_ftruncate(f)?,
+                "fd_allocate" => self.gen_wasi_allocate(f)?,
+                "fd_prestat_get" => self.gen_wasi_prestat_get(f)?,
+                "fd_prestat_dir_name" => self.gen_wasi_prestat_dir_name(f)?,
+                "fd_pread" => self.gen_wasi_pio(f, false)?,
+                "fd_pwrite" => self.gen_wasi_pio(f, true)?,
+                "fd_readdir" | "poll_oneoff" => {
+                    let entry = self.ctx.append_basic_block(f, "entry");
+                    self.builder.position_at_end(entry);
+                    self.builder
+                        .build_return(Some(&self.i32t().const_int(52, false)))?;
+                }
+                "fd_renumber" => self.gen_wasi_renumber(f)?,
+                "path_open" => self.gen_wasi_path_open(f)?,
+                "path_create_directory" => self.gen_wasi_path_simple(f, "mkdir")?,
+                "path_remove_directory" => self.gen_wasi_path_simple(f, "rmdir")?,
+                "path_unlink_file" => self.gen_wasi_path_simple(f, "unlink")?,
+                "path_rename" => self.gen_wasi_path_rename(f)?,
+                "path_link" => self.gen_wasi_path_link(f)?,
+                "path_symlink" => self.gen_wasi_path_symlink(f)?,
+                "path_readlink" => self.gen_wasi_path_readlink(f)?,
+                "path_filestat_get" => self.gen_wasi_path_filestat_get(f)?,
+                "sock_accept" => self.gen_wasi_sock_accept(f)?,
+                "sock_recv" => self.gen_wasi_sock_io(f, false)?,
+                "sock_send" => self.gen_wasi_sock_io(f, true)?,
+                "sock_shutdown" => self.gen_wasi_sock_shutdown(f)?,
                 _ => unreachable!("checked by check_wasi_sig"),
             }
         }
@@ -2510,6 +3093,1052 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         self.builder
             .build_return(Some(&self.i32t().const_int(29, false)))?;
         self.builder.position_at_end(done_bb);
+        self.builder
+            .build_return(Some(&self.i32t().const_int(0, false)))?;
+        Ok(())
+    }
+
+    fn wasi_flag(&self, flags: IntValue<'ctx>, bit: u64, value: u64) -> LResult<IntValue<'ctx>> {
+        let masked = self
+            .builder
+            .build_and(flags, self.i32t().const_int(bit, false), "wf_m")?;
+        let set = self.builder.build_int_compare(
+            IntPredicate::NE,
+            masked,
+            self.i32t().const_int(0, false),
+            "wf_set",
+        )?;
+        Ok(self
+            .builder
+            .build_select(
+                set,
+                self.i32t().const_int(value, false),
+                self.i32t().const_int(0, false),
+                "wf_v",
+            )?
+            .into_int_value())
+    }
+    fn wasi_ret_neg(&mut self, f: FunctionValue<'ctx>, rc: IntValue<'ctx>) -> LResult<()> {
+        let ok = self.ctx.append_basic_block(f, "ok");
+        let bad = self.ctx.append_basic_block(f, "bad");
+        let neg = self.builder.build_int_compare(
+            IntPredicate::SLT,
+            rc,
+            self.i32t().const_int(0, false),
+            "neg",
+        )?;
+        self.builder.build_conditional_branch(neg, bad, ok)?;
+        self.builder.position_at_end(ok);
+        self.builder
+            .build_return(Some(&self.i32t().const_int(0, false)))?;
+        self.builder.position_at_end(bad);
+        let e = self.wasi_errno(f)?;
+        self.builder.build_return(Some(&e))?;
+        Ok(())
+    }
+    fn wasi_ret_neg_store(&mut self, f: FunctionValue<'ctx>, rc: IntValue<'ctx>, out: IntValue<'ctx>) -> LResult<()> {
+        let ok = self.ctx.append_basic_block(f, "ok");
+        let bad = self.ctx.append_basic_block(f, "bad");
+        let neg = self.builder.build_int_compare(
+            IntPredicate::SLT,
+            rc,
+            self.i32t().const_int(0, false),
+            "neg",
+        )?;
+        self.builder.build_conditional_branch(neg, bad, ok)?;
+        self.builder.position_at_end(ok);
+        self.wasi_store_u32(out, 0, rc)?;
+        self.builder
+            .build_return(Some(&self.i32t().const_int(0, false)))?;
+        self.builder.position_at_end(bad);
+        let e = self.wasi_errno(f)?;
+        self.builder.build_return(Some(&e))?;
+        Ok(())
+    }
+    fn gen_wasi_clock_res(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let out = f.get_params()[1].into_int_value();
+        self.wasi_require_ptr(f, out, 8)?;
+        self.wasi_store_u64(out, 0, self.i64t().const_int(1, false))?;
+        self.builder
+            .build_return(Some(&self.i32t().const_int(0, false)))?;
+        Ok(())
+    }
+    fn gen_wasi_unary_fd(&mut self, f: FunctionValue<'ctx>, name: &str) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let fd = f.get_params()[0].into_int_value();
+        let func = self.libc(name)?;
+        let rc = self.call_i32(func, &[fd.into()], name)?;
+        self.wasi_ret_neg(f, rc)
+    }
+    fn gen_wasi_fdstat_get(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let fd = p[0].into_int_value();
+        let buf = p[1].into_int_value();
+        self.wasi_require_ptr(f, buf, 24)?;
+        let pfd = match self.preopen_fd {
+            Some(g) => self.load_global_i32(g)?,
+            None => self.i32t().const_int(u32::MAX as u64, false),
+        };
+        let pfd_ok = self.builder.build_int_compare(
+            IntPredicate::SGE,
+            pfd,
+            self.i32t().const_int(0, false),
+            "pfd_ok",
+        )?;
+        let is3 = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            fd,
+            self.i32t().const_int(3, false),
+            "is3",
+        )?;
+        let is_dir = self.builder.build_and(is3, pfd_ok, "is_dir")?;
+        let le2 = self.builder.build_int_compare(
+            IntPredicate::ULE,
+            fd,
+            self.i32t().const_int(2, false),
+            "le2",
+        )?;
+        let ftype = self
+            .builder
+            .build_select(
+                is_dir,
+                self.i32t().const_int(3, false),
+                self.i32t().const_int(4, false),
+                "ft_tmp",
+            )?
+            .into_int_value();
+        let ftype = self
+            .builder
+            .build_select(
+                le2,
+                self.i32t().const_int(2, false),
+                ftype,
+                "ft",
+            )?
+            .into_int_value();
+        let ft8 = self.builder.build_int_truncate(ftype, self.i8t(), "ft8")?;
+        self.wasi_store(buf, 0, self.i8t().into(), ft8.into())?;
+        self.wasi_store_u16(buf, 2, self.i32t().const_int(0, false))?;
+        let all = self.i64t().const_int(u64::MAX, false);
+        self.wasi_store_u64(buf, 8, all)?;
+        self.wasi_store_u64(buf, 16, all)?;
+        self.builder
+            .build_return(Some(&self.i32t().const_int(0, false)))?;
+        Ok(())
+    }
+    fn gen_wasi_seek(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let fd = p[0].into_int_value();
+        let offset = p[1].into_int_value();
+        let whence = p[2].into_int_value();
+        let out = p[3].into_int_value();
+        self.wasi_require_ptr(f, out, 8)?;
+        let lseek = self.libc("lseek")?;
+        let rc = self.call_i64(lseek, &[fd.into(), offset.into(), whence.into()], "lseek")?;
+        let ok = self.ctx.append_basic_block(f, "seek_ok");
+        let bad = self.ctx.append_basic_block(f, "seek_bad");
+        let neg = self.builder.build_int_compare(
+            IntPredicate::SLT,
+            rc,
+            self.i64t().const_int(0, false),
+            "seek_neg",
+        )?;
+        self.builder.build_conditional_branch(neg, bad, ok)?;
+        self.builder.position_at_end(ok);
+        self.wasi_store_u64(out, 0, rc)?;
+        self.builder
+            .build_return(Some(&self.i32t().const_int(0, false)))?;
+        self.builder.position_at_end(bad);
+        let e = self.wasi_errno(f)?;
+        self.builder.build_return(Some(&e))?;
+        Ok(())
+    }
+    fn gen_wasi_tell(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let fd = p[0].into_int_value();
+        let out = p[1].into_int_value();
+        self.wasi_require_ptr(f, out, 8)?;
+        let lseek = self.libc("lseek")?;
+        let rc = self.call_i64(
+            lseek,
+            &[
+                fd.into(),
+                self.i64t().const_int(0, false).into(),
+                self.i32t().const_int(1, false).into(),
+            ],
+            "tell",
+        )?;
+        let ok = self.ctx.append_basic_block(f, "tell_ok");
+        let bad = self.ctx.append_basic_block(f, "tell_bad");
+        let neg = self.builder.build_int_compare(
+            IntPredicate::SLT,
+            rc,
+            self.i64t().const_int(0, false),
+            "tell_neg",
+        )?;
+        self.builder.build_conditional_branch(neg, bad, ok)?;
+        self.builder.position_at_end(ok);
+        self.wasi_store_u64(out, 0, rc)?;
+        self.builder
+            .build_return(Some(&self.i32t().const_int(0, false)))?;
+        self.builder.position_at_end(bad);
+        let e = self.wasi_errno(f)?;
+        self.builder.build_return(Some(&e))?;
+        Ok(())
+    }
+    fn gen_wasi_filestat_get(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let fd = p[0].into_int_value();
+        let out = p[1].into_int_value();
+        let resolved = self.wasi_resolve_dirfd(f, fd)?;
+        self.wasi_filestat_emit(f, resolved, None, None, out)
+    }
+    fn gen_wasi_ftruncate(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let fd = p[0].into_int_value();
+        let size = p[1].into_int_value();
+        let ftruncate = self.libc("ftruncate")?;
+        let rc = self.call_i32(ftruncate, &[fd.into(), size.into()], "ftruncate")?;
+        self.wasi_ret_neg(f, rc)
+    }
+    fn gen_wasi_allocate(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let fd = p[0].into_int_value();
+        let off = p[1].into_int_value();
+        let len = p[2].into_int_value();
+        let pf = self.libc("posix_fallocate")?;
+        let rc = self.call_i32(pf, &[fd.into(), off.into(), len.into()], "fallocate")?;
+        let ok = self.ctx.append_basic_block(f, "ok");
+        let bad = self.ctx.append_basic_block(f, "bad");
+        let nz = self.builder.build_int_compare(
+            IntPredicate::NE,
+            rc,
+            self.i32t().const_int(0, false),
+            "nz",
+        )?;
+        self.builder.build_conditional_branch(nz, bad, ok)?;
+        self.builder.position_at_end(ok);
+        self.builder
+            .build_return(Some(&self.i32t().const_int(0, false)))?;
+        self.builder.position_at_end(bad);
+        self.builder.build_return(Some(&rc))?;
+        Ok(())
+    }
+    fn gen_wasi_prestat_get(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let fd = p[0].into_int_value();
+        let buf = p[1].into_int_value();
+        let pfd = match self.preopen_fd {
+            Some(g) => self.load_global_i32(g)?,
+            None => self.i32t().const_int(u32::MAX as u64, false),
+        };
+        let is3 = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            fd,
+            self.i32t().const_int(3, false),
+            "is3",
+        )?;
+        let ok = self.builder.build_int_compare(
+            IntPredicate::SGE,
+            pfd,
+            self.i32t().const_int(0, false),
+            "pfd_ok",
+        )?;
+        let good = self.builder.build_and(is3, ok, "good")?;
+        self.wasi_require(f, good, 8)?;
+        self.wasi_require_ptr(f, buf, 8)?;
+        let name_len = self
+            .opts
+            .preopen_dir
+            .as_deref()
+            .map(|s| s.len())
+            .unwrap_or(1) as u64;
+        self.wasi_store(buf, 0, self.i8t().into(), self.i8t().const_int(0, false).into())?;
+        self.wasi_store_u32(buf, 4, self.i32t().const_int(name_len, false))?;
+        self.builder
+            .build_return(Some(&self.i32t().const_int(0, false)))?;
+        Ok(())
+    }
+    fn gen_wasi_prestat_dir_name(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let fd = p[0].into_int_value();
+        let path = p[1].into_int_value();
+        let len = p[2].into_int_value();
+        let pfd = match self.preopen_fd {
+            Some(g) => self.load_global_i32(g)?,
+            None => self.i32t().const_int(u32::MAX as u64, false),
+        };
+        let is3 = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            fd,
+            self.i32t().const_int(3, false),
+            "is3",
+        )?;
+        let ok = self.builder.build_int_compare(
+            IntPredicate::SGE,
+            pfd,
+            self.i32t().const_int(0, false),
+            "pfd_ok",
+        )?;
+        let good = self.builder.build_and(is3, ok, "good")?;
+        self.wasi_require(f, good, 8)?;
+        let name_len = self
+            .opts
+            .preopen_dir
+            .as_deref()
+            .map(|s| s.len())
+            .unwrap_or(1);
+        let big_enough = self.builder.build_int_compare(
+            IntPredicate::UGE,
+            len,
+            self.i32t().const_int(name_len as u64, false),
+            "len_ok",
+        )?;
+        self.wasi_require(f, big_enough, 37)?;
+        self.wasi_require_ptr(f, path, name_len as u32)?;
+        let dst = self.wasi_guest_ptr(path)?;
+        let src_g = self.preopen_path.expect("preopen path");
+        let src = self
+            .builder
+            .build_pointer_cast(src_g.as_pointer_value(), self.i8pt(), "pp_src")?;
+        let memcpy = self.libc("memcpy")?;
+        self.call_ptr(
+            memcpy,
+            &[
+                dst.into(),
+                src.into(),
+                self.i64t().const_int(name_len as u64, false).into(),
+            ],
+            "preopen_copy",
+        )?;
+        self.builder
+            .build_return(Some(&self.i32t().const_int(0, false)))?;
+        Ok(())
+    }
+    fn gen_wasi_pio(&mut self, f: FunctionValue<'ctx>, write: bool) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        let header = self.ctx.append_basic_block(f, "loop");
+        let body = self.ctx.append_basic_block(f, "body");
+        let fault = self.ctx.append_basic_block(f, "fault");
+        let ioerr = self.ctx.append_basic_block(f, "ioerr");
+        let exit = self.ctx.append_basic_block(f, "exit");
+        self.builder.position_at_end(exit);
+        let result_phi = self.builder.build_phi(self.i32t(), "errno")?;
+        self.builder.position_at_end(fault);
+        result_phi.add_incoming(&[(&self.i32t().const_int(21, false), fault)]);
+        self.builder.build_unconditional_branch(exit)?;
+        self.builder.position_at_end(ioerr);
+        let ie = self.wasi_errno(f)?;
+        result_phi.add_incoming(&[(&ie, ioerr)]);
+        self.builder.build_unconditional_branch(exit)?;
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let fd = p[0].into_int_value();
+        let iovs = p[1].into_int_value();
+        let iovs_len = p[2].into_int_value();
+        let base_off = p[3].into_int_value();
+        let nwritten = p[4].into_int_value();
+        self.wasi_require_ptr(f, nwritten, 4)?;
+        let iovs_bytes64 = {
+            let l64 = self.wasi_zext(iovs_len)?;
+            self.builder
+                .build_int_mul(l64, self.i64t().const_int(8, false), "ivb")?
+        };
+        let limit = self.mem_limit_i64()?;
+        let ip64 = self.wasi_zext(iovs)?;
+        let iend = self.builder.build_int_add(ip64, iovs_bytes64, "ivend")?;
+        let in_range = self
+            .builder
+            .build_int_compare(IntPredicate::ULE, iend, limit, "iv_ok")?;
+        self.builder
+            .build_conditional_branch(in_range, header, fault)?;
+        self.builder.position_at_end(header);
+        let k_slot = self.builder.build_alloca(self.i32t(), "k2")?;
+        let tot_slot = self.builder.build_alloca(self.i32t(), "t2")?;
+        self.builder
+            .build_store(k_slot, self.i32t().const_int(0, false))?;
+        self.builder
+            .build_store(tot_slot, self.i32t().const_int(0, false))?;
+        let loop_bb = self.ctx.append_basic_block(f, "pio_loop");
+        self.builder.build_unconditional_branch(loop_bb)?;
+        self.builder.position_at_end(loop_bb);
+        let k_now = self
+            .builder
+            .build_load(self.i32t(), k_slot, "k_now")?
+            .into_int_value();
+        let more = self
+            .builder
+            .build_int_compare(IntPredicate::ULT, k_now, iovs_len, "more")?;
+        let body_bb = self.ctx.append_basic_block(f, "pio_body");
+        let done_bb = self.ctx.append_basic_block(f, "pio_done");
+        self.builder.build_conditional_branch(more, body_bb, done_bb)?;
+        self.builder.position_at_end(body_bb);
+        let koff = {
+            let k64 = self.wasi_zext(k_now)?;
+            let b = self
+                .builder
+                .build_int_mul(k64, self.i64t().const_int(8, false), "k8")?;
+            self.builder.build_int_add(ip64, b, "koff")?
+        };
+        let gptr = self.load_guest_i32_at(koff, 0)?;
+        let glen = self.load_guest_i32_at(koff, 4)?;
+        let ok = self.range_ok(gptr, glen)?;
+        self.wasi_require(f, ok, 21)?;
+        let gp = self.wasi_guest_ptr(gptr)?;
+        let gl64 = self.wasi_zext(glen)?;
+        let tot_now = self
+            .builder
+            .build_load(self.i32t(), tot_slot, "t_now")?
+            .into_int_value();
+        let tot64 = self.wasi_zext(tot_now)?;
+        let pos = self.builder.build_int_add(base_off, tot64, "pos")?;
+        let io_fn = self.libc(if write { "pwrite" } else { "pread" })?;
+        let got = self.call_i64(io_fn, &[fd.into(), gp.into(), gl64.into(), pos.into()], "pio")?;
+        let neg = self.builder.build_int_compare(
+            IntPredicate::SLT,
+            got,
+            self.i64t().const_int(0, false),
+            "pio_neg",
+        )?;
+        let accum_bb = self.ctx.append_basic_block(f, "pio_accum");
+        self.builder
+            .build_conditional_branch(neg, ioerr, accum_bb)?;
+        self.builder.position_at_end(accum_bb);
+        let got32 = self.builder.build_int_truncate(got, self.i32t(), "got32")?;
+        let tot2 = self.builder.build_int_add(tot_now, got32, "tot2")?;
+        self.builder.build_store(tot_slot, tot2)?;
+        let k2 = self
+            .builder
+            .build_int_add(k_now, self.i32t().const_int(1, false), "k2")?;
+        self.builder.build_store(k_slot, k2)?;
+        self.builder.build_unconditional_branch(loop_bb)?;
+        self.builder.position_at_end(done_bb);
+        let total_final = self
+            .builder
+            .build_load(self.i32t(), tot_slot, "tot_f")?
+            .into_int_value();
+        self.wasi_store_u32(nwritten, 0, total_final)?;
+        self.builder.build_unconditional_branch(exit)?;
+        result_phi.add_incoming(&[(&self.i32t().const_int(0, false), done_bb)]);
+        self.builder.position_at_end(exit);
+        self.builder
+            .build_return(Some(&result_phi.as_basic_value().into_int_value()))?;
+        Ok(())
+    }
+    fn gen_wasi_renumber(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let from = p[0].into_int_value();
+        let to = p[1].into_int_value();
+        let dup2 = self.libc("dup2")?;
+        let rc = self.call_i32(dup2, &[from.into(), to.into()], "dup2")?;
+        let bad = self.builder.build_int_compare(
+            IntPredicate::SLT,
+            rc,
+            self.i32t().const_int(0, false),
+            "dup_bad",
+        )?;
+        let err_bb = self.ctx.append_basic_block(f, "err");
+        let ok_bb = self.ctx.append_basic_block(f, "ok");
+        self.builder.build_conditional_branch(bad, err_bb, ok_bb)?;
+        self.builder.position_at_end(err_bb);
+        let e = self.wasi_errno(f)?;
+        self.builder.build_return(Some(&e))?;
+        self.builder.position_at_end(ok_bb);
+        let same = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            from,
+            to,
+            "same",
+        )?;
+        let close_bb = self.ctx.append_basic_block(f, "close");
+        let ret_bb = self.ctx.append_basic_block(f, "ret");
+        self.builder.build_conditional_branch(same, ret_bb, close_bb)?;
+        self.builder.position_at_end(close_bb);
+        let close = self.libc("close")?;
+        self.call_i32(close, &[from.into()], "close_from")?;
+        self.builder.build_unconditional_branch(ret_bb)?;
+        self.builder.position_at_end(ret_bb);
+        self.builder
+            .build_return(Some(&self.i32t().const_int(0, false)))?;
+        Ok(())
+    }
+    fn gen_wasi_path_open(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let dirfd = p[0].into_int_value();
+        let path = p[2].into_int_value();
+        let plen = p[3].into_int_value();
+        let oflags = p[4].into_int_value();
+        let rights = p[5].into_int_value();
+        let fdflags = p[7].into_int_value();
+        let out = p[8].into_int_value();
+        self.wasi_require_ptr(f, out, 4)?;
+        let resolved = self.wasi_resolve_dirfd(f, dirfd)?;
+        let cstr = self.wasi_cstr(f, path, plen)?;
+        let rmask = self.i64t().const_int(64, false);
+        let wbit = self.builder.build_and(rights, rmask, "wbit")?;
+        let is_write = self.builder.build_int_compare(
+            IntPredicate::NE,
+            wbit,
+            self.i64t().const_int(0, false),
+            "is_write",
+        )?;
+        let rmask2 = self.i64t().const_int(2, false);
+        let rbit = self.builder.build_and(rights, rmask2, "rbit")?;
+        let is_read = self.builder.build_int_compare(
+            IntPredicate::NE,
+            rbit,
+            self.i64t().const_int(0, false),
+            "is_read",
+        )?;
+        let rw = self
+            .builder
+            .build_select(
+                is_read,
+                self.i32t().const_int(2, false),
+                self.i32t().const_int(1, false),
+                "rw",
+            )?
+            .into_int_value();
+        let mut flags = self
+            .builder
+            .build_select(
+                is_write,
+                rw,
+                self.i32t().const_int(0, false),
+                "acc",
+            )?
+            .into_int_value();
+        for (bit, val) in [
+            (1u64, 0x40u64),      // CREAT
+            (2, 0x1_0000),        // DIRECTORY
+            (4, 0x80),            // EXCL
+            (8, 0x200),           // TRUNC
+        ] {
+            let fv = self.wasi_flag(oflags, bit, val)?;
+            flags = self.builder.build_or(flags, fv, "ofl")?;
+        }
+        for (bit, val) in [(2u64, 0x400u64), (32, 0x800)] {
+            let fv = self.wasi_flag(fdflags, bit, val)?;
+            flags = self.builder.build_or(flags, fv, "fdfl")?;
+        }
+        let openat = self.libc("openat")?;
+        let rc = self.call_i32(
+            openat,
+            &[
+                resolved.into(),
+                cstr.into(),
+                flags.into(),
+                self.i32t().const_int(438, false).into(), // 0o666
+            ],
+            "openat",
+        )?;
+        let free = self.libc("free")?;
+        self.call_void(free, &[cstr.into()], "free_cstr")?;
+        self.wasi_ret_neg_store(f, rc, out)
+    }
+    fn gen_wasi_path_simple(&mut self, f: FunctionValue<'ctx>, kind: &str) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let dirfd = p[0].into_int_value();
+        let path = p[1].into_int_value();
+        let plen = p[2].into_int_value();
+        let resolved = self.wasi_resolve_dirfd(f, dirfd)?;
+        let cstr = self.wasi_cstr(f, path, plen)?;
+        let rc = match kind {
+            "mkdir" => {
+                let m = self.libc("mkdirat")?;
+                self.call_i32(
+                    m,
+                    &[
+                        resolved.into(),
+                        cstr.into(),
+                        self.i32t().const_int(0o777, false).into(),
+                    ],
+                    "mkdirat",
+                )?
+            }
+            "rmdir" => {
+                let u = self.libc("unlinkat")?;
+                self.call_i32(
+                    u,
+                    &[
+                        resolved.into(),
+                        cstr.into(),
+                        self.i32t().const_int(0x200, false).into(),
+                    ],
+                    "rmdir",
+                )?
+            }
+            _ => {
+                let u = self.libc("unlinkat")?;
+                self.call_i32(
+                    u,
+                    &[
+                        resolved.into(),
+                        cstr.into(),
+                        self.i32t().const_int(0, false).into(),
+                    ],
+                    "unlink",
+                )?
+            }
+        };
+        let free = self.libc("free")?;
+        self.call_void(free, &[cstr.into()], "free_cstr")?;
+        self.wasi_ret_neg(f, rc)
+    }
+    fn gen_wasi_path_rename(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let ofd = p[0].into_int_value();
+        let opath = p[1].into_int_value();
+        let olen = p[2].into_int_value();
+        let nfd = p[3].into_int_value();
+        let npath = p[4].into_int_value();
+        let nlen = p[5].into_int_value();
+        let ofd = self.wasi_resolve_dirfd(f, ofd)?;
+        let nfd = self.wasi_resolve_dirfd(f, nfd)?;
+        let oc = self.wasi_cstr(f, opath, olen)?;
+        let nc = self.wasi_cstr(f, npath, nlen)?;
+        let rename = self.libc("renameat")?;
+        let rc = self.call_i32(
+            rename,
+            &[ofd.into(), oc.into(), nfd.into(), nc.into()],
+            "renameat",
+        )?;
+        let free = self.libc("free")?;
+        self.call_void(free, &[oc.into()], "free_o")?;
+        self.call_void(free, &[nc.into()], "free_n")?;
+        self.wasi_ret_neg(f, rc)
+    }
+    fn gen_wasi_path_link(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let ofd = p[0].into_int_value();
+        let opath = p[2].into_int_value();
+        let olen = p[3].into_int_value();
+        let nfd = p[4].into_int_value();
+        let npath = p[5].into_int_value();
+        let nlen = p[6].into_int_value();
+        let ofd = self.wasi_resolve_dirfd(f, ofd)?;
+        let nfd = self.wasi_resolve_dirfd(f, nfd)?;
+        let oc = self.wasi_cstr(f, opath, olen)?;
+        let nc = self.wasi_cstr(f, npath, nlen)?;
+        let link = self.libc("linkat")?;
+        let rc = self.call_i32(
+            link,
+            &[
+                ofd.into(),
+                oc.into(),
+                nfd.into(),
+                nc.into(),
+                self.i32t().const_int(0, false).into(),
+            ],
+            "linkat",
+        )?;
+        let free = self.libc("free")?;
+        self.call_void(free, &[oc.into()], "free_o")?;
+        self.call_void(free, &[nc.into()], "free_n")?;
+        self.wasi_ret_neg(f, rc)
+    }
+    fn gen_wasi_path_symlink(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let opath = p[0].into_int_value();
+        let olen = p[1].into_int_value();
+        let nfd = p[2].into_int_value();
+        let npath = p[3].into_int_value();
+        let nlen = p[4].into_int_value();
+        let nfd = self.wasi_resolve_dirfd(f, nfd)?;
+        let oc = self.wasi_cstr(f, opath, olen)?;
+        let nc = self.wasi_cstr(f, npath, nlen)?;
+        let symlink = self.libc("symlinkat")?;
+        let rc = self.call_i32(
+            symlink,
+            &[oc.into(), nfd.into(), nc.into()],
+            "symlinkat",
+        )?;
+        let free = self.libc("free")?;
+        self.call_void(free, &[oc.into()], "free_o")?;
+        self.call_void(free, &[nc.into()], "free_n")?;
+        self.wasi_ret_neg(f, rc)
+    }
+    fn gen_wasi_path_readlink(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let dirfd = p[0].into_int_value();
+        let path = p[1].into_int_value();
+        let plen = p[2].into_int_value();
+        let buf = p[3].into_int_value();
+        let buflen = p[4].into_int_value();
+        let used = p[5].into_int_value();
+        self.wasi_require_ptr(f, used, 4)?;
+        let resolved = self.wasi_resolve_dirfd(f, dirfd)?;
+        let cstr = self.wasi_cstr(f, path, plen)?;
+        let ok = self.range_ok(buf, buflen)?;
+        self.wasi_require(f, ok, 21)?;
+        let dst = self.wasi_guest_ptr(buf)?;
+        let len64 = self.wasi_zext(buflen)?;
+        let rl = self.libc("readlinkat")?;
+        let rc = self.call_i64(
+            rl,
+            &[resolved.into(), cstr.into(), dst.into(), len64.into()],
+            "readlinkat",
+        )?;
+        let free = self.libc("free")?;
+        self.call_void(free, &[cstr.into()], "free_cstr")?;
+        let ok_bb = self.ctx.append_basic_block(f, "ok");
+        let bad_bb = self.ctx.append_basic_block(f, "bad");
+        let neg = self.builder.build_int_compare(
+            IntPredicate::SLT,
+            rc,
+            self.i64t().const_int(0, false),
+            "rl_neg",
+        )?;
+        self.builder.build_conditional_branch(neg, bad_bb, ok_bb)?;
+        self.builder.position_at_end(ok_bb);
+        let n32 = self.builder.build_int_truncate(rc, self.i32t(), "rl32")?;
+        self.wasi_store_u32(used, 0, n32)?;
+        self.builder
+            .build_return(Some(&self.i32t().const_int(0, false)))?;
+        self.builder.position_at_end(bad_bb);
+        let e = self.wasi_errno(f)?;
+        self.builder.build_return(Some(&e))?;
+        Ok(())
+    }
+    fn gen_wasi_path_filestat_get(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let dirfd = p[0].into_int_value();
+        let flags = p[1].into_int_value();
+        let path = p[2].into_int_value();
+        let plen = p[3].into_int_value();
+        let out = p[4].into_int_value();
+        let resolved = self.wasi_resolve_dirfd(f, dirfd)?;
+        let cstr = self.wasi_cstr(f, path, plen)?;
+        let fbit = self.builder.build_and(
+            flags,
+            self.i32t().const_int(1, false),
+            "follow_bit",
+        )?;
+        let follow1 = self.builder.build_int_compare(
+            IntPredicate::NE,
+            fbit,
+            self.i32t().const_int(0, false),
+            "follow",
+        )?;
+        let follow = self.builder.build_int_z_extend(follow1, self.i32t(), "follow32")?;
+        self.wasi_filestat_emit_path(f, resolved, cstr, follow, out)
+    }
+    fn gen_wasi_sock_accept(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let fd = p[0].into_int_value();
+        let out = p[2].into_int_value();
+        self.wasi_require_ptr(f, out, 4)?;
+        let accept = self.libc("accept")?;
+        let rc = self.call_i32(
+            accept,
+            &[
+                fd.into(),
+                self.i8pt().const_null().into(),
+                self.i8pt().const_null().into(),
+            ],
+            "accept",
+        )?;
+        self.wasi_ret_neg_store(f, rc, out)
+    }
+    fn gen_wasi_sock_io(&mut self, f: FunctionValue<'ctx>, write: bool) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        let loop_bb = self.ctx.append_basic_block(f, "loop");
+        let body = self.ctx.append_basic_block(f, "body");
+        let fault = self.ctx.append_basic_block(f, "fault");
+        let ioerr = self.ctx.append_basic_block(f, "ioerr");
+        let done_bb = self.ctx.append_basic_block(f, "done");
+        let exit = self.ctx.append_basic_block(f, "exit");
+        self.builder.position_at_end(exit);
+        let result_phi = self.builder.build_phi(self.i32t(), "errno")?;
+        self.builder.position_at_end(fault);
+        result_phi.add_incoming(&[(&self.i32t().const_int(21, false), fault)]);
+        self.builder.build_unconditional_branch(exit)?;
+        self.builder.position_at_end(ioerr);
+        let ie = self.wasi_errno(f)?;
+        result_phi.add_incoming(&[(&ie, ioerr)]);
+        self.builder.build_unconditional_branch(exit)?;
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let fd = p[0].into_int_value();
+        let iovs = p[1].into_int_value();
+        let iovs_len = p[2].into_int_value();
+        let sflags = p[3].into_int_value();
+        let count_ptr = if write { p[4].into_int_value() } else { p[4].into_int_value() };
+        let ro_flags_ptr = if write { None } else { Some(p[5].into_int_value()) };
+        self.wasi_require_ptr(f, count_ptr, 4)?;
+        if let Some(rf) = ro_flags_ptr {
+            self.wasi_require_ptr(f, rf, 2)?;
+        }
+        let iovs_bytes64 = {
+            let l64 = self.wasi_zext(iovs_len)?;
+            self.builder
+                .build_int_mul(l64, self.i64t().const_int(8, false), "ivb")?
+        };
+        let limit = self.mem_limit_i64()?;
+        let ip64 = self.wasi_zext(iovs)?;
+        let iend = self.builder.build_int_add(ip64, iovs_bytes64, "ivend")?;
+        let in_range = self
+            .builder
+            .build_int_compare(IntPredicate::ULE, iend, limit, "iv_ok")?;
+        self.builder
+            .build_conditional_branch(in_range, loop_bb, fault)?;
+        self.builder.position_at_end(loop_bb);
+        let k_slot = self.builder.build_alloca(self.i32t(), "sk")?;
+        let tot_slot = self.builder.build_alloca(self.i32t(), "st")?;
+        self.builder.build_store(k_slot, self.i32t().const_int(0, false))?;
+        self.builder.build_store(tot_slot, self.i32t().const_int(0, false))?;
+        let loop2 = self.ctx.append_basic_block(f, "sloop");
+        self.builder.build_unconditional_branch(loop2)?;
+        self.builder.position_at_end(loop2);
+        let k_now = self
+            .builder
+            .build_load(self.i32t(), k_slot, "skv")?
+            .into_int_value();
+        let more = self
+            .builder
+            .build_int_compare(IntPredicate::ULT, k_now, iovs_len, "more")?;
+        self.builder.build_conditional_branch(more, body, done_bb)?;
+        self.builder.position_at_end(body);
+        let koff = {
+            let k64 = self.wasi_zext(k_now)?;
+            let b = self
+                .builder
+                .build_int_mul(k64, self.i64t().const_int(8, false), "k8")?;
+            self.builder.build_int_add(ip64, b, "koff")?
+        };
+        let gptr = self.load_guest_i32_at(koff, 0)?;
+        let glen = self.load_guest_i32_at(koff, 4)?;
+        let ok = self.range_ok(gptr, glen)?;
+        self.wasi_require(f, ok, 21)?;
+        let gp = self.wasi_guest_ptr(gptr)?;
+        let gl64 = self.wasi_zext(glen)?;
+        let msgflags = if write {
+            self.wasi_flag(sflags, 1, 0x4000)?
+        } else {
+            let peek = self.wasi_flag(sflags, 1, 2)?;
+            let waitall = self.wasi_flag(sflags, 2, 0x100)?;
+            self.builder.build_or(peek, waitall, "msgfl")?
+        };
+        let io_fn = self.libc(if write { "send" } else { "recv" })?;
+        let got = self.call_i64(
+            io_fn,
+            &[fd.into(), gp.into(), gl64.into(), msgflags.into()],
+            "sock_io",
+        )?;
+        let neg = self.builder.build_int_compare(
+            IntPredicate::SLT,
+            got,
+            self.i64t().const_int(0, false),
+            "sneg",
+        )?;
+        let accum = self.ctx.append_basic_block(f, "saccum");
+        self.builder.build_conditional_branch(neg, ioerr, accum)?;
+        self.builder.position_at_end(accum);
+        let got32 = self.builder.build_int_truncate(got, self.i32t(), "sg32")?;
+        let tot_now = self
+            .builder
+            .build_load(self.i32t(), tot_slot, "st_now")?
+            .into_int_value();
+        let tot2 = self.builder.build_int_add(tot_now, got32, "st2")?;
+        self.builder.build_store(tot_slot, tot2)?;
+        let k2 = self
+            .builder
+            .build_int_add(k_now, self.i32t().const_int(1, false), "sk2")?;
+        self.builder.build_store(k_slot, k2)?;
+        self.builder.build_unconditional_branch(loop2)?;
+        self.builder.position_at_end(done_bb);
+        let tot_final = self
+            .builder
+            .build_load(self.i32t(), tot_slot, "st_f")?
+            .into_int_value();
+        self.wasi_store_u32(count_ptr, 0, tot_final)?;
+        if let Some(rf) = ro_flags_ptr {
+            self.wasi_store_u16(rf, 0, self.i32t().const_int(0, false))?;
+        }
+        self.builder.build_unconditional_branch(exit)?;
+        result_phi.add_incoming(&[(&self.i32t().const_int(0, false), done_bb)]);
+        self.builder.position_at_end(exit);
+        self.builder
+            .build_return(Some(&result_phi.as_basic_value().into_int_value()))?;
+        Ok(())
+    }
+    fn gen_wasi_sock_shutdown(&mut self, f: FunctionValue<'ctx>) -> LResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let p = f.get_params();
+        let fd = p[0].into_int_value();
+        let how = p[1].into_int_value();
+        let is_rd = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            how,
+            self.i32t().const_int(1, false),
+            "rd",
+        )?;
+        let is_wr = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            how,
+            self.i32t().const_int(2, false),
+            "wr",
+        )?;
+        let t1 = self
+            .builder
+            .build_select(
+                is_rd,
+                self.i32t().const_int(0, false),
+                self.i32t().const_int(2, false),
+                "sd1",
+            )?
+            .into_int_value();
+        let t2 = self
+            .builder
+            .build_select(
+                is_wr,
+                self.i32t().const_int(1, false),
+                t1,
+                "sd2",
+            )?
+            .into_int_value();
+        let shutdown = self.libc("shutdown")?;
+        let rc = self.call_i32(shutdown, &[fd.into(), t2.into()], "shutdown")?;
+        self.wasi_ret_neg(f, rc)
+    }
+    /// Same as `wasi_filestat_emit` but with a checked guest path already
+    /// converted to a host C string; frees the string after statx returns.
+    fn wasi_filestat_emit_path(
+        &mut self,
+        f: FunctionValue<'ctx>,
+        dirfd: IntValue<'ctx>,
+        cstr: PointerValue<'ctx>,
+        follow: IntValue<'ctx>,
+        out: IntValue<'ctx>,
+    ) -> LResult<()> {
+        self.wasi_require_ptr(f, out, 64)?;
+        let stx = self
+            .builder
+            .build_alloca(self.i8t().array_type(256), "stx")?;
+        let one = self.builder.build_int_compare(
+            IntPredicate::NE,
+            follow,
+            self.i32t().const_int(0, false),
+            "fl",
+        )?;
+        let flags = self
+            .builder
+            .build_select(
+                one,
+                self.i32t().const_int(0, false),
+                self.i32t().const_int(0x100, false),
+                "atfl",
+            )?
+            .into_int_value();
+        let statx = self.libc("statx")?;
+        let rc = self.call_i32(
+            statx,
+            &[
+                dirfd.into(),
+                cstr.into(),
+                flags.into(),
+                self.i32t().const_int(0x7ff, false).into(),
+                stx.into(),
+            ],
+            "statx",
+        )?;
+        let free = self.libc("free")?;
+        self.call_void(free, &[cstr.into()], "free_cstr")?;
+        let ok_bb = self.ctx.append_basic_block(f, "stat_ok");
+        let err_bb = self.ctx.append_basic_block(f, "stat_err");
+        let bad = self.builder.build_int_compare(
+            IntPredicate::NE,
+            rc,
+            self.i32t().const_int(0, false),
+            "stat_bad",
+        )?;
+        self.builder.build_conditional_branch(bad, err_bb, ok_bb)?;
+        self.builder.position_at_end(err_bb);
+        let e = self.wasi_errno(f)?;
+        self.builder.build_return(Some(&e))?;
+        self.builder.position_at_end(ok_bb);
+        let load_at = |this: &Self, ty: BasicTypeEnum<'ctx>, off: u64| -> LResult<BasicValueEnum<'ctx>> {
+            let p = unsafe {
+                this.builder.build_gep(
+                    this.i8t(),
+                    stx,
+                    &[this.i64t().const_int(off, false).into()],
+                    "stx_p",
+                )
+            }?;
+            Ok(this.builder.build_load(ty, p, "stx_v")?)
+        };
+        let mode16 = load_at(self, self.ctx.i16_type().into(), 28)?.into_int_value();
+        let mode = self.builder.build_int_z_extend(mode16, self.i32t(), "mode")?;
+        let ftype = self.map_filetype(mode)?;
+        let nlink = load_at(self, self.i32t().into(), 16)?.into_int_value();
+        let ino = load_at(self, self.i64t().into(), 32)?.into_int_value();
+        let size = load_at(self, self.i64t().into(), 40)?.into_int_value();
+        let at_s = load_at(self, self.i64t().into(), 64)?.into_int_value();
+        let at_ns = load_at(self, self.i64t().into(), 72)?.into_int_value();
+        let mt_s = load_at(self, self.i64t().into(), 80)?.into_int_value();
+        let mt_ns = load_at(self, self.i64t().into(), 88)?.into_int_value();
+        let ct_s = load_at(self, self.i64t().into(), 96)?.into_int_value();
+        let ct_ns = load_at(self, self.i64t().into(), 104)?.into_int_value();
+        let billion = self.i64t().const_int(1_000_000_000, false);
+        let at = self
+            .builder
+            .build_int_add(self.builder.build_int_mul(at_s, billion, "at")?, at_ns, "at2")?;
+        let mt = self
+            .builder
+            .build_int_add(self.builder.build_int_mul(mt_s, billion, "mt")?, mt_ns, "mt2")?;
+        let ct = self
+            .builder
+            .build_int_add(self.builder.build_int_mul(ct_s, billion, "ct")?, ct_ns, "ct2")?;
+        let nlink64 = self.builder.build_int_z_extend(nlink, self.i64t(), "nl64")?;
+        let ftype64 = self.builder.build_int_z_extend(ftype, self.i64t(), "ft64")?;
+        self.wasi_store_u64(out, 0, self.i64t().const_int(0, false))?;
+        self.wasi_store_u64(out, 8, ino)?;
+        let ft8 = self.builder.build_int_truncate(ftype64, self.i8t(), "ft8")?;
+        self.wasi_store(out, 16, self.i8t().into(), ft8.into())?;
+        self.wasi_store_u64(out, 24, nlink64)?;
+        self.wasi_store_u64(out, 32, size)?;
+        self.wasi_store_u64(out, 40, at)?;
+        self.wasi_store_u64(out, 48, mt)?;
+        self.wasi_store_u64(out, 56, ct)?;
         self.builder
             .build_return(Some(&self.i32t().const_int(0, false)))?;
         Ok(())
@@ -3339,7 +4968,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             {
                 return type_err(
                     "lower",
-                    format!("function {funcidx} uses an unsupported type (v128/externref)"),
+                    format!("function {funcidx} uses an unsupported type (externref/typed-ref)"),
                 );
             }
             let func = self.func_values[funcidx as usize];
@@ -4877,11 +6506,609 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             Op::I64Extend8S => self.extend_small(st, 8, WTy::I64),
             Op::I64Extend16S => self.extend_small(st, 16, WTy::I64),
             Op::I64Extend32S => self.extend_small(st, 32, WTy::I64),
+            other => self.lower_simd_op(st, other),
+        }
+    }
+
+    /// SIMD lane view helpers. v128 sits on the stack as `<4 x i32>`; every
+    /// lane operation bitcasts to its view (`<16 x i8>`, `<8 x i16>`, ...),
+    /// runs the LLVM vector op, and bitcasts back. This covers the proposal
+    /// without SIMD intrinsics; unsupported SIMD ops stay named lower-stage
+    /// rejections.
+    fn v128_ty(&self) -> VectorType<'ctx> {
+        self.i32t().vec_type(4)
+    }
+    fn vec_of(&self, v: BasicValueEnum<'ctx>, ty: VectorType<'ctx>, n: &str) -> LResult<VectorValue<'ctx>> {
+        Ok(self.builder.build_bit_cast(v, ty, n)?.into_vector_value())
+    }
+    fn back_to_v128(&self, v: VectorValue<'ctx>) -> LResult<BasicValueEnum<'ctx>> {
+        Ok(self.builder.build_bit_cast(v, self.v128_ty(), "v128")?)
+    }
+    fn splat_lanes(
+        &self,
+        ty: VectorType<'ctx>,
+        elem: BasicValueEnum<'ctx>,
+        lanes: u32,
+    ) -> LResult<VectorValue<'ctx>> {
+        let mut v = ty.const_zero();
+        for i in 0..lanes {
+            v = self.builder.build_insert_element(
+                v,
+                elem,
+                self.i32t().const_int(i as u64, false),
+                "splat",
+            )?;
+        }
+        Ok(v)
+    }
+    fn lower_simd_op(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        op: wasmparser::Operator<'_>,
+    ) -> LResult<()> {
+        use wasmparser::Operator as Op;
+        let i8v = self.ctx.i8_type().vec_type(16);
+        let i16v = self.ctx.i16_type().vec_type(8);
+        let i32v = self.i32t().vec_type(4);
+        let i64v = self.i64t().vec_type(2);
+        let f32v = self.ctx.f32_type().vec_type(4);
+        let f64v = self.ctx.f64_type().vec_type(2);
+        let pop_v = |this: &mut Self, st: &mut FnState<'ctx>| -> BasicValueEnum<'ctx> {
+            this.pop_ty(st, WTy::V128)
+        };
+        macro_rules! ibin {
+            ($view:expr, $method:ident) => {{
+                let (a, b) = { let b = pop_v(self, st); let a = pop_v(self, st); (a, b) };
+                let av = self.vec_of(a, $view, "sv_a")?;
+                let bv = self.vec_of(b, $view, "sv_b")?;
+                let r = self.builder.$method(av, bv, "sv_r")?;
+                let out = self.back_to_v128(r)?;
+                self.push(st, out);
+                Ok(())
+            }};
+        }
+        macro_rules! icmp {
+            ($view:expr, $pred:expr) => {{
+                let (a, b) = { let b = pop_v(self, st); let a = pop_v(self, st); (a, b) };
+                let av = self.vec_of(a, $view, "sc_a")?;
+                let bv = self.vec_of(b, $view, "sc_b")?;
+                let m = self.builder.build_int_compare($pred, av, bv, "sc_m")?;
+                let full = self.builder.build_int_s_extend_or_bit_cast(m, $view, "sc_f")?;
+                let out = self.back_to_v128(full)?;
+                self.push(st, out);
+                Ok(())
+            }};
+        }
+        macro_rules! iun {
+            ($view:expr, $method:ident) => {{
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, $view, "su_a")?;
+                let r = self.builder.$method(av, "su_r")?;
+                let out = self.back_to_v128(r)?;
+                self.push(st, out);
+                Ok(())
+            }};
+        }
+        macro_rules! fbin {
+            ($view:expr, $method:ident) => {{
+                let b = pop_v(self, st);
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, $view, "sf_a")?;
+                let bv = self.vec_of(b, $view, "sf_b")?;
+                let r = self.builder.$method(av, bv, "sf_r")?;
+                let out = self.back_to_v128(r)?;
+                self.push(st, out);
+                Ok(())
+            }};
+        }
+        macro_rules! fun {
+            ($view:expr, $method:ident) => {{
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, $view, "sfu_a")?;
+                let r = self.builder.$method(av, "sfu_r")?;
+                let out = self.back_to_v128(r)?;
+                self.push(st, out);
+                Ok(())
+            }};
+        }
+        macro_rules! fcmp {
+            ($view:expr, $pred:expr) => {{
+                let b = pop_v(self, st);
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, $view, "sfc_a")?;
+                let bv = self.vec_of(b, $view, "sfc_b")?;
+                let m = self.builder.build_float_compare($pred, av, bv, "sfc_m")?;
+                let full = self.builder.build_int_s_extend_or_bit_cast(m, $view, "sfc_f")?;
+                let out = self.back_to_v128(full)?;
+                self.push(st, out);
+                Ok(())
+            }};
+        }
+        // Convert a boolean vector reduction (`all_true`/`any_true`).
+        let to_bool_i32 = |this: &mut Self, st: &mut FnState<'ctx>, v: BasicValueEnum<'ctx>, view: VectorType<'ctx>, lanes: u32, all: bool| -> LResult<()> {
+            let vec = this.vec_of(v, view, "red_v")?;
+            let zero = view.const_zero();
+            let mask = this.builder.build_int_compare(IntPredicate::NE, vec, zero, "red_m")?;
+            let mut acc: Option<inkwell::values::IntValue<'ctx>> = None;
+            for i in 0..lanes {
+                let bit = this.builder.build_extract_element(mask, this.i32t().const_int(i as u64, false), "red_b")?;
+                let bi = bit.into_int_value();
+                acc = Some(match acc {
+                    None => bi,
+                    Some(a) if all => this.builder.build_and(a, bi, "red_and")?,
+                    Some(a) => this.builder.build_or(a, bi, "red_or")?,
+                });
+            }
+            let r = acc.expect("lanes > 0");
+            let out = this.builder.build_int_z_extend(r, this.i32t(), "red_i32")?;
+            this.push(st, out.into());
+            Ok(())
+        };
+        match op {
+            Op::V128Const { value } => {
+                let b = value.bytes();
+                let lanes: Vec<IntValue<'ctx>> = (0..4)
+                    .map(|i| {
+                        let w = u32::from_le_bytes([b[i*4], b[i*4+1], b[i*4+2], b[i*4+3]]);
+                        self.i32t().const_int(w as u64, false)
+                    })
+                    .collect();
+                self.push(st, VectorType::const_vector(&lanes).into());
+                Ok(())
+            }
+            Op::V128Load { memarg } => {
+                let offset = self.check_memarg(&memarg)?;
+                let addr = as_int(self.pop_ty(st, WTy::I32));
+                let ptr = self.mem_ptr(st, addr, offset, 16)?;
+                let v = self.builder.build_load(self.v128_ty(), ptr, "vload")?;
+                self.push(st, v);
+                Ok(())
+            }
+            Op::V128Store { memarg } => {
+                let offset = self.check_memarg(&memarg)?;
+                let v = self.pop_ty(st, WTy::V128);
+                let addr = as_int(self.pop_ty(st, WTy::I32));
+                let ptr = self.mem_ptr(st, addr, offset, 16)?;
+                self.builder.build_store(ptr, v)?;
+                Ok(())
+            }
+            Op::V128Not => {
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, i32v, "n_a")?;
+                let r = self.builder.build_not(av, "not")?;
+                let out = self.back_to_v128(r)?;
+                self.push(st, out);
+                Ok(())
+            }
+            Op::V128And => ibin!(i32v, build_and),
+            Op::V128Or => ibin!(i32v, build_or),
+            Op::V128Xor => ibin!(i32v, build_xor),
+            Op::V128AndNot => {
+                let b = pop_v(self, st);
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, i32v, "an_a")?;
+                let bv = self.vec_of(b, i32v, "an_b")?;
+                let nb = self.builder.build_not(bv, "an_nb")?;
+                let r = self.builder.build_and(av, nb, "an_r")?;
+                let out = self.back_to_v128(r)?;
+                self.push(st, out);
+                Ok(())
+            }
+            Op::V128Bitselect => {
+                let c = pop_v(self, st);
+                let b = pop_v(self, st);
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, i32v, "bs_a")?;
+                let bv = self.vec_of(b, i32v, "bs_b")?;
+                let cv = self.vec_of(c, i32v, "bs_c")?;
+                let ab = self.builder.build_xor(av, bv, "bs_x")?;
+                let m = self.builder.build_and(cv, ab, "bs_m")?;
+                let r = self.builder.build_xor(bv, m, "bs_r")?;
+                let out = self.back_to_v128(r)?;
+                self.push(st, out);
+                Ok(())
+            }
+            Op::V128AnyTrue => {
+                let a = pop_v(self, st);
+                to_bool_i32(self, st, a, i32v, 4, false)
+            }
+            // splat
+            Op::I8x16Splat => {
+                let x = as_int(self.pop_ty(st, WTy::I32));
+                let x8 = self.builder.build_int_truncate(x, self.i8t(), "s8")?;
+                let v = self.splat_lanes(i8v, x8.into(), 16)?;
+                let out = self.back_to_v128(v)?;
+                self.push(st, out);
+                Ok(())
+            }
+            Op::I16x8Splat => {
+                let x = as_int(self.pop_ty(st, WTy::I32));
+                let x16 = self.builder.build_int_truncate(x, self.ctx.i16_type(), "s16")?;
+                let v = self.splat_lanes(i16v, x16.into(), 8)?;
+                let out = self.back_to_v128(v)?;
+                self.push(st, out);
+                Ok(())
+            }
+            Op::I32x4Splat => {
+                let x = self.pop_ty(st, WTy::I32);
+                let v = self.splat_lanes(i32v, x, 4)?;
+                let out = self.back_to_v128(v)?;
+                self.push(st, out);
+                Ok(())
+            }
+            Op::I64x2Splat => {
+                let x = self.pop_ty(st, WTy::I64);
+                let v = self.splat_lanes(i64v, x, 2)?;
+                let out = self.back_to_v128(v)?;
+                self.push(st, out);
+                Ok(())
+            }
+            Op::F32x4Splat => {
+                let x = self.pop_ty(st, WTy::F32);
+                let v = self.splat_lanes(f32v, x, 4)?;
+                let out = self.back_to_v128(v)?;
+                self.push(st, out);
+                Ok(())
+            }
+            Op::F64x2Splat => {
+                let x = self.pop_ty(st, WTy::F64);
+                let v = self.splat_lanes(f64v, x, 2)?;
+                let out = self.back_to_v128(v)?;
+                self.push(st, out);
+                Ok(())
+            }
+            // extract / replace
+            Op::I8x16ExtractLaneS { lane } => {
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, i8v, "e8")?;
+                let x = self.builder.build_extract_element(av, self.i32t().const_int(lane as u64, false), "e")?.into_int_value();
+                let r = self.builder.build_int_s_extend(x, self.i32t(), "e8s")?;
+                self.push(st, r.into());
+                Ok(())
+            }
+            Op::I8x16ExtractLaneU { lane } => {
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, i8v, "e8")?;
+                let x = self.builder.build_extract_element(av, self.i32t().const_int(lane as u64, false), "e")?.into_int_value();
+                let r = self.builder.build_int_z_extend(x, self.i32t(), "e8u")?;
+                self.push(st, r.into());
+                Ok(())
+            }
+            Op::I16x8ExtractLaneS { lane } => {
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, i16v, "e16")?;
+                let x = self.builder.build_extract_element(av, self.i32t().const_int(lane as u64, false), "e")?.into_int_value();
+                let r = self.builder.build_int_s_extend(x, self.i32t(), "e16s")?;
+                self.push(st, r.into());
+                Ok(())
+            }
+            Op::I16x8ExtractLaneU { lane } => {
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, i16v, "e16")?;
+                let x = self.builder.build_extract_element(av, self.i32t().const_int(lane as u64, false), "e")?.into_int_value();
+                let r = self.builder.build_int_z_extend(x, self.i32t(), "e16u")?;
+                self.push(st, r.into());
+                Ok(())
+            }
+            Op::I32x4ExtractLane { lane } => {
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, i32v, "e32")?;
+                let x = self.builder.build_extract_element(av, self.i32t().const_int(lane as u64, false), "e")?;
+                self.push(st, x);
+                Ok(())
+            }
+            Op::I64x2ExtractLane { lane } => {
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, i64v, "e64")?;
+                let x = self.builder.build_extract_element(av, self.i32t().const_int(lane as u64, false), "e")?;
+                self.push(st, x);
+                Ok(())
+            }
+            Op::F32x4ExtractLane { lane } => {
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, f32v, "ef32")?;
+                let x = self.builder.build_extract_element(av, self.i32t().const_int(lane as u64, false), "e")?;
+                self.push(st, x);
+                Ok(())
+            }
+            Op::F64x2ExtractLane { lane } => {
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, f64v, "ef64")?;
+                let x = self.builder.build_extract_element(av, self.i32t().const_int(lane as u64, false), "e")?;
+                self.push(st, x);
+                Ok(())
+            }
+            Op::I8x16ReplaceLane { lane } => {
+                let x = as_int(self.pop_ty(st, WTy::I32));
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, i8v, "r8")?;
+                let x8 = self.builder.build_int_truncate(x, self.i8t(), "r8t")?;
+                let r = self.builder.build_insert_element(av, x8, self.i32t().const_int(lane as u64, false), "r")?;
+                let out = self.back_to_v128(r)?;
+                self.push(st, out);
+                Ok(())
+            }
+            Op::I16x8ReplaceLane { lane } => {
+                let x = as_int(self.pop_ty(st, WTy::I32));
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, i16v, "r16")?;
+                let x16 = self.builder.build_int_truncate(x, self.ctx.i16_type(), "r16t")?;
+                let r = self.builder.build_insert_element(av, x16, self.i32t().const_int(lane as u64, false), "r")?;
+                let out = self.back_to_v128(r)?;
+                self.push(st, out);
+                Ok(())
+            }
+            Op::I32x4ReplaceLane { lane } => {
+                let x = self.pop_ty(st, WTy::I32);
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, i32v, "r32")?;
+                let r = self.builder.build_insert_element(av, x, self.i32t().const_int(lane as u64, false), "r")?;
+                let out = self.back_to_v128(r)?;
+                self.push(st, out);
+                Ok(())
+            }
+            Op::I64x2ReplaceLane { lane } => {
+                let x = self.pop_ty(st, WTy::I64);
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, i64v, "r64")?;
+                let r = self.builder.build_insert_element(av, x, self.i32t().const_int(lane as u64, false), "r")?;
+                let out = self.back_to_v128(r)?;
+                self.push(st, out);
+                Ok(())
+            }
+            Op::F32x4ReplaceLane { lane } => {
+                let x = self.pop_ty(st, WTy::F32);
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, f32v, "rf32")?;
+                let r = self.builder.build_insert_element(av, x, self.i32t().const_int(lane as u64, false), "r")?;
+                let out = self.back_to_v128(r)?;
+                self.push(st, out);
+                Ok(())
+            }
+            Op::F64x2ReplaceLane { lane } => {
+                let x = self.pop_ty(st, WTy::F64);
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, f64v, "rf64")?;
+                let r = self.builder.build_insert_element(av, x, self.i32t().const_int(lane as u64, false), "r")?;
+                let out = self.back_to_v128(r)?;
+                self.push(st, out);
+                Ok(())
+            }
+            Op::I8x16Shuffle { lanes } => {
+                let b = pop_v(self, st);
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, i8v, "sh_a")?;
+                let bv = self.vec_of(b, i8v, "sh_b")?;
+                let tips: Vec<IntValue<'ctx>> = lanes.iter().map(|l| self.i32t().const_int(*l as u64, false)).collect();
+                let mask = VectorType::const_vector(&tips);
+                let r = self.builder.build_shuffle_vector(av, bv, mask, "shuf")?;
+                let out = self.back_to_v128(r)?;
+                self.push(st, out);
+                Ok(())
+            }
+            Op::I8x16Swizzle => {
+                let b = pop_v(self, st);
+                let a = pop_v(self, st);
+                let av = self.vec_of(a, i8v, "sw_a")?;
+                let bv = self.vec_of(b, i8v, "sw_b")?;
+                let mut acc = i8v.const_zero();
+                let zero8 = self.i8t().const_int(0, false);
+                for i in 0..16u32 {
+                    let idx8 = self.builder.build_extract_element(bv, self.i32t().const_int(i as u64, false), "sw_i")?.into_int_value();
+                    let idx32 = self.builder.build_int_z_extend(idx8, self.i32t(), "sw_idx")?;
+                    let in_range = self.builder.build_int_compare(IntPredicate::ULT, idx32, self.i32t().const_int(16, false), "sw_ok")?;
+                    let masked = self.builder.build_and(idx32, self.i32t().const_int(15, false), "sw_m")?;
+                    let elem = self.builder.build_extract_element(av, masked, "sw_e")?;
+                    let chosen = self.builder.build_select(in_range, elem, BasicValueEnum::IntValue(zero8), "sw_s")?;
+                    acc = self.builder.build_insert_element(acc, chosen, self.i32t().const_int(i as u64, false), "sw_acc")?;
+                }
+                let out = self.back_to_v128(acc)?;
+                self.push(st, out);
+                Ok(())
+            }
+            // bitwise reducers
+            Op::I8x16AllTrue => { let a = pop_v(self, st); to_bool_i32(self, st, a, i8v, 16, true) }
+            Op::I16x8AllTrue => { let a = pop_v(self, st); to_bool_i32(self, st, a, i16v, 8, true) }
+            Op::I32x4AllTrue => { let a = pop_v(self, st); to_bool_i32(self, st, a, i32v, 4, true) }
+            Op::I64x2AllTrue => { let a = pop_v(self, st); to_bool_i32(self, st, a, i64v, 2, true) }
+            // integer comparisons
+            Op::I8x16Eq => icmp!(i8v, IntPredicate::EQ),
+            Op::I8x16Ne => icmp!(i8v, IntPredicate::NE),
+            Op::I8x16LtS => icmp!(i8v, IntPredicate::SLT),
+            Op::I8x16LtU => icmp!(i8v, IntPredicate::ULT),
+            Op::I8x16GtS => icmp!(i8v, IntPredicate::SGT),
+            Op::I8x16GtU => icmp!(i8v, IntPredicate::UGT),
+            Op::I8x16LeS => icmp!(i8v, IntPredicate::SLE),
+            Op::I8x16LeU => icmp!(i8v, IntPredicate::ULE),
+            Op::I8x16GeS => icmp!(i8v, IntPredicate::SGE),
+            Op::I8x16GeU => icmp!(i8v, IntPredicate::UGE),
+            Op::I16x8Eq => icmp!(i16v, IntPredicate::EQ),
+            Op::I16x8Ne => icmp!(i16v, IntPredicate::NE),
+            Op::I16x8LtS => icmp!(i16v, IntPredicate::SLT),
+            Op::I16x8LtU => icmp!(i16v, IntPredicate::ULT),
+            Op::I16x8GtS => icmp!(i16v, IntPredicate::SGT),
+            Op::I16x8GtU => icmp!(i16v, IntPredicate::UGT),
+            Op::I16x8LeS => icmp!(i16v, IntPredicate::SLE),
+            Op::I16x8LeU => icmp!(i16v, IntPredicate::ULE),
+            Op::I16x8GeS => icmp!(i16v, IntPredicate::SGE),
+            Op::I16x8GeU => icmp!(i16v, IntPredicate::UGE),
+            Op::I32x4Eq => icmp!(i32v, IntPredicate::EQ),
+            Op::I32x4Ne => icmp!(i32v, IntPredicate::NE),
+            Op::I32x4LtS => icmp!(i32v, IntPredicate::SLT),
+            Op::I32x4LtU => icmp!(i32v, IntPredicate::ULT),
+            Op::I32x4GtS => icmp!(i32v, IntPredicate::SGT),
+            Op::I32x4GtU => icmp!(i32v, IntPredicate::UGT),
+            Op::I32x4LeS => icmp!(i32v, IntPredicate::SLE),
+            Op::I32x4LeU => icmp!(i32v, IntPredicate::ULE),
+            Op::I32x4GeS => icmp!(i32v, IntPredicate::SGE),
+            Op::I32x4GeU => icmp!(i32v, IntPredicate::UGE),
+            Op::I64x2Eq => icmp!(i64v, IntPredicate::EQ),
+            Op::I64x2Ne => icmp!(i64v, IntPredicate::NE),
+            Op::I64x2LtS => icmp!(i64v, IntPredicate::SLT),
+            Op::I64x2GtS => icmp!(i64v, IntPredicate::SGT),
+            Op::I64x2LeS => icmp!(i64v, IntPredicate::SLE),
+            Op::I64x2GeS => icmp!(i64v, IntPredicate::SGE),
+            // floats
+            Op::F32x4Add => fbin!(f32v, build_float_add),
+            Op::F32x4Sub => fbin!(f32v, build_float_sub),
+            Op::F32x4Mul => fbin!(f32v, build_float_mul),
+            Op::F32x4Div => fbin!(f32v, build_float_div),
+            Op::F32x4Abs => self.simd_fabs(st, f32v, self.i32t(), 0x7fff_ffff),
+            Op::F32x4Neg => fun!(f32v, build_float_neg),
+            Op::F64x2Add => fbin!(f64v, build_float_add),
+            Op::F64x2Sub => fbin!(f64v, build_float_sub),
+            Op::F64x2Mul => fbin!(f64v, build_float_mul),
+            Op::F64x2Div => fbin!(f64v, build_float_div),
+            Op::F64x2Abs => self.simd_fabs(st, f64v, self.i64t(), 0x7fff_ffff_ffff_ffff),
+            Op::F64x2Neg => fun!(f64v, build_float_neg),
+            Op::F32x4Eq => fcmp!(f32v, FloatPredicate::OEQ),
+            Op::F32x4Ne => fcmp!(f32v, FloatPredicate::UNE),
+            Op::F32x4Lt => fcmp!(f32v, FloatPredicate::OLT),
+            Op::F32x4Gt => fcmp!(f32v, FloatPredicate::OGT),
+            Op::F32x4Le => fcmp!(f32v, FloatPredicate::OLE),
+            Op::F32x4Ge => fcmp!(f32v, FloatPredicate::OGE),
+            Op::F64x2Eq => fcmp!(f64v, FloatPredicate::OEQ),
+            Op::F64x2Ne => fcmp!(f64v, FloatPredicate::UNE),
+            Op::F64x2Lt => fcmp!(f64v, FloatPredicate::OLT),
+            Op::F64x2Gt => fcmp!(f64v, FloatPredicate::OGT),
+            Op::F64x2Le => fcmp!(f64v, FloatPredicate::OLE),
+            Op::F64x2Ge => fcmp!(f64v, FloatPredicate::OGE),
+            // integer arithmetic
+            Op::I8x16Add => ibin!(i8v, build_int_add),
+            Op::I8x16Sub => ibin!(i8v, build_int_sub),
+            Op::I8x16Neg => iun!(i8v, build_int_neg),
+            Op::I16x8Add => ibin!(i16v, build_int_add),
+            Op::I16x8Sub => ibin!(i16v, build_int_sub),
+            Op::I16x8Mul => ibin!(i16v, build_int_mul),
+            Op::I16x8Neg => iun!(i16v, build_int_neg),
+            Op::I32x4Add => ibin!(i32v, build_int_add),
+            Op::I32x4Sub => ibin!(i32v, build_int_sub),
+            Op::I32x4Mul => ibin!(i32v, build_int_mul),
+            Op::I32x4Neg => iun!(i32v, build_int_neg),
+            Op::I64x2Add => ibin!(i64v, build_int_add),
+            Op::I64x2Sub => ibin!(i64v, build_int_sub),
+            Op::I64x2Mul => ibin!(i64v, build_int_mul),
+            Op::I64x2Neg => iun!(i64v, build_int_neg),
+            Op::I8x16Abs => self.simd_iabs(st, i8v),
+            Op::I16x8Abs => self.simd_iabs(st, i16v),
+            Op::I32x4Abs => self.simd_iabs(st, i32v),
+            Op::I64x2Abs => self.simd_iabs(st, i64v),
+            // shifts (count is scalar i32, masked to lane width)
+            Op::I8x16Shl => self.simd_shift(st, i8v, self.i8t(), 8, false, false),
+            Op::I8x16ShrS => self.simd_shift(st, i8v, self.i8t(), 8, true, false),
+            Op::I8x16ShrU => self.simd_shift(st, i8v, self.i8t(), 8, false, true),
+            Op::I16x8Shl => self.simd_shift(st, i16v, self.ctx.i16_type(), 16, false, false),
+            Op::I16x8ShrS => self.simd_shift(st, i16v, self.ctx.i16_type(), 16, true, false),
+            Op::I16x8ShrU => self.simd_shift(st, i16v, self.ctx.i16_type(), 16, false, true),
+            Op::I32x4Shl => self.simd_shift(st, i32v, self.i32t(), 32, false, false),
+            Op::I32x4ShrS => self.simd_shift(st, i32v, self.i32t(), 32, true, false),
+            Op::I32x4ShrU => self.simd_shift(st, i32v, self.i32t(), 32, false, true),
+            Op::I64x2Shl => self.simd_shift(st, i64v, self.i64t(), 64, false, false),
+            Op::I64x2ShrS => self.simd_shift(st, i64v, self.i64t(), 64, true, false),
+            Op::I64x2ShrU => self.simd_shift(st, i64v, self.i64t(), 64, false, true),
+            // min/max
+            Op::I8x16MinS => self.simd_minmax(st, i8v, IntPredicate::SLT, true),
+            Op::I8x16MinU => self.simd_minmax(st, i8v, IntPredicate::ULT, true),
+            Op::I8x16MaxS => self.simd_minmax(st, i8v, IntPredicate::SLT, false),
+            Op::I8x16MaxU => self.simd_minmax(st, i8v, IntPredicate::ULT, false),
+            Op::I16x8MinS => self.simd_minmax(st, i16v, IntPredicate::SLT, true),
+            Op::I16x8MinU => self.simd_minmax(st, i16v, IntPredicate::ULT, true),
+            Op::I16x8MaxS => self.simd_minmax(st, i16v, IntPredicate::SLT, false),
+            Op::I16x8MaxU => self.simd_minmax(st, i16v, IntPredicate::ULT, false),
+            Op::I32x4MinS => self.simd_minmax(st, i32v, IntPredicate::SLT, true),
+            Op::I32x4MinU => self.simd_minmax(st, i32v, IntPredicate::ULT, true),
+            Op::I32x4MaxS => self.simd_minmax(st, i32v, IntPredicate::SLT, false),
+            Op::I32x4MaxU => self.simd_minmax(st, i32v, IntPredicate::ULT, false),
             other => type_err(
                 "lower",
-                format!("unsupported operator in the wasm-aot lane: {other:?}"),
+                format!("unsupported SIMD operator in the wasm-aot lane: {other:?}"),
             ),
         }
+    }
+    fn simd_shift(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        view: VectorType<'ctx>,
+        lane_ty: inkwell::types::IntType<'ctx>,
+        bits: u64,
+        arithmetic: bool,
+        unsigned: bool,
+    ) -> LResult<()> {
+        let cnt = as_int(self.pop_ty(st, WTy::I32));
+        let a = self.pop_ty(st, WTy::V128);
+        let av = self.vec_of(a, view, "sh_a")?;
+        // wasm masks the shift count to log2(lane bits)
+        let mask = self.i32t().const_int(bits - 1, false);
+        let masked = self.builder.build_and(cnt, mask, "sh_c")?;
+        let cnt_lane = if lane_ty.get_bit_width() < 32 {
+            self.builder.build_int_truncate(masked, lane_ty, "sh_ct")?
+        } else if lane_ty.get_bit_width() == 32 {
+            masked
+        } else {
+            self.builder.build_int_z_extend(masked, lane_ty, "sh_c64")?
+        };
+        let lanes: u32 = (128 / bits) as u32;
+        let cnt_v = self.splat_lanes(view, cnt_lane.into(), lanes)?;
+        let r = if unsigned {
+            self.builder.build_right_shift(av, cnt_v, false, "sh_r")?
+        } else if arithmetic {
+            self.builder.build_right_shift(av, cnt_v, true, "sh_r")?
+        } else {
+            self.builder.build_left_shift(av, cnt_v, "sh_r")?
+        };
+        let out = self.back_to_v128(r)?;
+        self.push(st, out);
+        Ok(())
+    }
+    fn simd_minmax(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        view: VectorType<'ctx>,
+        pred: IntPredicate,
+        is_min: bool,
+    ) -> LResult<()> {
+        let b = self.pop_ty(st, WTy::V128);
+        let a = self.pop_ty(st, WTy::V128);
+        let av = self.vec_of(a, view, "mm_a")?;
+        let bv = self.vec_of(b, view, "mm_b")?;
+        let cmp = self.builder.build_int_compare(pred, av, bv, "mm_c")?;
+        let r = if is_min {
+            self.builder.build_select(cmp, av, bv, "mm_min")?
+        } else {
+            self.builder.build_select(cmp, bv, av, "mm_max")?
+        };
+        let out = self.back_to_v128(r.into_vector_value())?;
+        self.push(st, out);
+        Ok(())
+    }
+    fn simd_iabs(&mut self, st: &mut FnState<'ctx>, view: VectorType<'ctx>) -> LResult<()> {
+        let a = self.pop_ty(st, WTy::V128);
+        let av = self.vec_of(a, view, "ab_a")?;
+        let zero_v = view.const_zero();
+        let neg = self.builder.build_int_compare(IntPredicate::SLT, av, zero_v, "ab_c")?;
+        let negated = self.builder.build_int_neg(av, "ab_n")?;
+        let r = self.builder.build_select(neg, negated, av, "ab_r")?;
+        let out = self.back_to_v128(r.into_vector_value())?;
+        self.push(st, out);
+        Ok(())
+    }
+    fn simd_fabs(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        fview: VectorType<'ctx>,
+        iview: inkwell::types::IntType<'ctx>,
+        mask: u64,
+    ) -> LResult<()> {
+        let a = self.pop_ty(st, WTy::V128);
+        let n = 128 / iview.get_bit_width() as u32;
+        let iv = iview.vec_type(n);
+        let av = self.vec_of(a, iv, "fa_a")?;
+        let m = VectorType::const_vector(&vec![iview.const_int(mask, false); n as usize]);
+        let r = self.builder.build_and(av, m, "fa_r")?;
+        let fr = self.builder.build_bit_cast(r, fview, "fa_f")?;
+        let out = self.back_to_v128(fr.into_vector_value())?;
+        self.push(st, out);
+        Ok(())
     }
     fn extend_small(&mut self, st: &mut FnState<'ctx>, bits: u32, dst: WTy) -> LResult<()> {
         let v = as_int(self.pop_ty(st, dst));
@@ -4937,13 +7164,13 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         let argc = p[1].into_int_value();
         let out_ptr = p[2].into_pointer_value();
         self.builder.position_at_end(entry);
-        let unsupported = sig.params.iter().any(|t| *t == WTy::Unsupported)
-            || sig.results.iter().any(|t| *t == WTy::Unsupported)
+        let unsupported = sig.params.iter().any(|t| *t == WTy::Unsupported || *t == WTy::V128)
+            || sig.results.iter().any(|t| *t == WTy::Unsupported || *t == WTy::V128)
             || sig.results.len() > 1;
         if unsupported {
             let msg = self.builder.build_global_string_ptr(
                 "wasm-aot export signature is not callable through the press ABI (multi-result or v128/externref)\0",
-                &format!("{}_stub_msg", sanitize(export_name)),
+                &format!("{}${}_stub_msg", self.prefix(), sanitize(export_name)),
             )?;
             let v = self.tagged_error_val(msg.as_pointer_value())?;
             self.store_out(out_ptr, v)?;
@@ -4973,7 +7200,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         self.builder.position_at_end(inst_fail);
         let msg = self.builder.build_global_string_ptr(
             "wasm-aot instantiation trapped\0",
-            &format!("{}_inst_msg", sanitize(export_name)),
+            &format!("{}${}_inst_msg", self.prefix(), sanitize(export_name)),
         )?;
         let v = self.tagged_error_val(msg.as_pointer_value())?;
         self.store_out(out_ptr, v)?;
@@ -4992,7 +7219,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         self.builder.position_at_end(arity_fail);
         let msg = self.builder.build_global_string_ptr(
             "wasm-aot export arity mismatch\0",
-            &format!("{}_arity_msg", sanitize(export_name)),
+            &format!("{}${}_arity_msg", self.prefix(), sanitize(export_name)),
         )?;
         let v = self.tagged_error_val(msg.as_pointer_value())?;
         self.store_out(out_ptr, v)?;
@@ -5064,7 +7291,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                         }
                     }
                 }
-                WTy::Unsupported => unreachable!("stubbed above"),
+                WTy::V128 | WTy::Unsupported => unreachable!("stubbed above"),
             };
             guest_args.push(converted);
         }
@@ -5101,14 +7328,14 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         let mut msg_val: BasicValueEnum<'ctx> = {
             let g = self.builder.build_global_string_ptr(
                 TRAP_MESSAGES[0].1,
-                &format!("{}_trap{}", sanitize(export_name), TRAP_MESSAGES[0].0),
+                &format!("{}${}_trap{}", self.prefix(), sanitize(export_name), TRAP_MESSAGES[0].0),
             )?;
             g.as_pointer_value().into()
         };
         for (code, text) in TRAP_MESSAGES.iter().skip(1) {
             let g = self.builder.build_global_string_ptr(
                 text,
-                &format!("{}_trap{}", sanitize(export_name), code),
+                &format!("{}${}_trap{}", self.prefix(), sanitize(export_name), code),
             )?;
             let is_this = self.builder.build_int_compare(
                 IntPredicate::EQ,
@@ -5224,7 +7451,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                             )?
                             .into_int_value()
                     }
-                    WTy::Unsupported => unreachable!("stubbed above"),
+                    WTy::V128 | WTy::Unsupported => unreachable!("stubbed above"),
                 }
             }
             _ => unreachable!("stubbed above"),
@@ -5266,6 +7493,42 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         {
             let bb = self.ctx.append_basic_block(shim_fini, "entry");
             self.builder.position_at_end(bb);
+            // Release fixed runtime resources: preopen fd, mmap'd guest
+            // memory, and table storage. Guest tables/segments use malloc.
+            if let Some(fd_g) = self.preopen_fd {
+                let fd = self.load_global_i32(fd_g)?;
+                let ok = self.builder.build_int_compare(
+                    IntPredicate::SGE,
+                    fd,
+                    self.i32t().const_int(0, false),
+                    "fini_fd_ok",
+                )?;
+                let close_bb = self.ctx.append_basic_block(shim_fini, "close_preopen");
+                let after_bb = self.ctx.append_basic_block(shim_fini, "after_close");
+                self.builder.build_conditional_branch(ok, close_bb, after_bb)?;
+                self.builder.position_at_end(close_bb);
+                let close = self.libc("close")?;
+                self.call_i32(close, &[fd.into()], "close_preopen")?;
+                self.builder.build_unconditional_branch(after_bb)?;
+                self.builder.position_at_end(after_bb);
+            }
+            if !self.info.memories.is_empty() {
+                if let (Some(base_g), Some(_)) = (self.mem_base, self.mem_pages) {
+                    let base = self.load_global_ptr(base_g)?;
+                    let reserve = self.mem_maximum.map(|m| m * PAGE).unwrap_or(1u64 << 32);
+                    let munmap = self.libc("munmap")?;
+                    self.call_i32(
+                        munmap,
+                        &[base.into(), self.i64t().const_int(reserve, false).into()],
+                        "munmap",
+                    )?;
+                }
+            }
+            for i in 0..self.table_ptrs.len() {
+                let ptr = self.load_global_ptr(self.table_ptrs[i])?;
+                let free = self.libc("free")?;
+                self.call_void(free, &[ptr.into()], "free_table")?;
+            }
             self.builder.build_return(None)?;
         }
         // descriptor tables (const-initialized, the codegen/core.rs pattern)
@@ -5418,6 +7681,8 @@ pub fn lower_module<'ctx>(
         cached_table_init: None,
         cached_table_grow: None,
         cached_mem_grow: None,
+        preopen_path: None,
+        preopen_fd: None,
     };
     dbg_stage("setup");
     lo.setup()?;
@@ -5463,6 +7728,19 @@ pub fn lower_to_object(bytes: &[u8], opts: &LowerOptions, path: &std::path::Path
     let module = lower_module(&ctx, bytes, opts)?;
     if std::env::var_os("PRESS_WASM_LOWER_DEBUG_IR").is_some() {
         eprintln!("{}", module.print_to_string().to_string_lossy());
+    }
+    // Stable IR dump (plan stage 3.8): gated by LowerOptions::dump_ir or
+    // `PRESS_WASM_DUMP_IR=1`; written beside the object as `<name>.ll`.
+    let dump = opts.dump_ir
+        || std::env::var_os("PRESS_WASM_DUMP_IR").is_some_and(|v| {
+            let v = v.to_string_lossy();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        });
+    if dump {
+        let ll_path = path.with_extension("ll");
+        module
+            .print_to_file(&ll_path)
+            .map_err(|e| LowerError::lower(format!("IR dump failed ({}): {e}", ll_path.display())))?;
     }
     dbg_stage("emit object");
     let r = crate::emit::write_object(&module, path);

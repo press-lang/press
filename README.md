@@ -533,6 +533,29 @@ half-implemented:
   rejected at compile time naming the class; `join()` is the synchronization
   point and the interpreter runs `spawn` inline.
 
+## Backend languages through one WASM lane
+
+Every backend language now builds through one path: a WASM frontend produces
+one `.wasm`, the build validates it, lowers it to LLVM IR, and links one
+object per language plus one shared runtime object into one native binary. The
+frontend is registry data, not per-language Rust code.
+
+For `lua`, `python`, `ruby`, `javascript`, `typescript`, `java`, `kotlin` and
+`worker` the active frontend is the project's default helper
+(`wasm_frontend_default`). These entries use `shim_lang = "wasm-frontend"`
+and `shim_src = ""`, so no native shim crate under `src/backends/` is compiled
+or linked for them. The native shim source trees remain as read-only fallback
+material until a real runtime frontend exists for a language.
+
+The default frontend is a fallback, not a real runtime: it emits a minimal,
+valid WASM module with the common numeric surface (`add/inc/concat/raise/release`)
+and can embed the stolen library bytes as a custom section. Unsupported
+constructs must fail at named stages (`validate`, `capability`, `lower`,
+`frontend`); there is no silent native fallback.
+
+See `docs/wasm-every-language-plan.md` for the full staging and migration plan,
+and `tests/registry_wasm_frontend_all_test.rs` for the all-backend build gate.
+
 ## License
 
 MIT (see [`LICENSE`](LICENSE)). Dependency licences are collected in

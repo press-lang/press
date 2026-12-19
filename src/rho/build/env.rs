@@ -107,6 +107,18 @@ pub(crate) fn install_entry(
         return Ok(());
     }
 
+    // For WASM-frontend languages the backend install command is not
+    // required at build time: the frontend consumes the library bytes
+    // directly and the native shim crate stays as fallback. Skip the
+    // backend install command so a missing runtime toolchain does not
+    // block `rho build` for a wasm-frontend language.
+    if def.shim_lang.as_deref() == Some("wasm-frontend") {
+        progress.log(format!(
+            "recorded {}@{} (wasm-frontend; no backend install needed)",
+            lib, lang
+        ));
+        return Ok(());
+    }
     if let Some(install_cmd) = automatic_install {
         let status = progress
             .run(
@@ -210,15 +222,24 @@ pub(crate) fn project_foreign_tags(root: &Path) -> Result<Vec<String>, String> {
     Ok(tags)
 }
 
+/// One shim to build for a language (or alias group).
+#[derive(Clone)]
+pub(crate) struct ShimBuild {
+    pub getter: String,
+    pub def: LanguageDef,
+    /// rho.list entries for this canonical language (all stolen libraries).
+    pub entries: Vec<RhoEntry>,
+}
+
 /// Shims needed by the languages present in `rho.list`, deduplicated by
 /// exported getter symbol. Aliases (`js`, `node`) map to the same shim.
 pub(crate) fn collect_shims(
     progress: &rho_ui::Progress,
     list: &RhoList,
-) -> Result<Vec<(String, LanguageDef)>, String> {
+) -> Result<Vec<ShimBuild>, String> {
     let mut seen = HashSet::new();
     let mut shims = Vec::new();
-    for lang in list.languages.keys() {
+    for (lang, entries) in &list.languages {
         let def = press::ecosystem::resolve_language(lang)?;
         let Some(file) = def.shim.as_deref() else {
             continue;
@@ -226,15 +247,30 @@ pub(crate) fn collect_shims(
         let Some(getter) = press::abi::shim_symbol_for(file) else {
             continue;
         };
-        if def.shim_src.is_none() {
+        let is_frontend = def.shim_lang.as_deref() == Some("wasm-frontend");
+        if def.shim_src.is_none() && !is_frontend {
             progress.log(format!(
                 "Warning: language '{}' declares shim {} but no shim_src; its foreign calls will report an error",
                 def.key, getter
             ));
             continue;
         }
+        if is_frontend && def.frontend.is_none() && def.shim_src.is_none() {
+            progress.log(format!(
+                "Warning: language '{}' declares wasm-frontend shim but no frontend command or shim_src; its foreign calls will report an error",
+                def.key
+            ));
+            continue;
+        }
         if seen.insert(getter.clone()) {
-            shims.push((getter, def));
+            shims.push(ShimBuild {
+                getter,
+                def,
+                entries: entries.clone(),
+            });
+        } else if let Some(existing) = shims.iter_mut().find(|s| s.getter == getter) {
+            // Same getter (alias) — merge entries so the frontend sees all libs.
+            existing.entries.extend(entries.clone());
         }
     }
     Ok(shims)

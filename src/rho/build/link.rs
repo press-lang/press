@@ -39,7 +39,7 @@ pub(crate) fn build_with_llvm(
     root: &Path,
     entry: Option<&Path>,
     binary: &str,
-    shims: &[(String, LanguageDef)],
+    shims: &[ShimBuild],
     plugins: &[press::plugins::PluginBinding],
     jobs: usize,
     codegen_units: usize,
@@ -171,29 +171,44 @@ pub(crate) fn build_with_llvm(
     // `collect` keeps input order, so link order stays deterministic.
     let built: Vec<PathBuf> = shims
         .par_iter()
-        .map(|(getter, def)| {
-            progress.step(format!("Build shim {}", getter), || {
-                build_shim(progress, root, getter, def)
+        .map(|shim| {
+            progress.step(format!("Build shim {}", shim.getter), || {
+                build_shim(progress, root, shim)
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
     let mut objects: Vec<PathBuf> = unit_objects.clone();
     objects.extend(built);
+    // One shared runtime object for every WASM-lane module in this binary.
+    if shims.iter().any(|s| {
+        matches!(
+            s.def.shim_lang.as_deref(),
+            Some("wasm-aot") | Some("wasm-frontend")
+        )
+    }) {
+        let rt = progress.step("Build shared wasm runtime", || build_wasm_runtime(progress))?;
+        objects.push(rt);
+    }
     let mut ldflags = Vec::new();
-    for (getter, def) in shims {
-        if let Some(flags) = &def.shim_ldflags {
-            let flags = expand_env_vars(flags)?;
-            ldflags.extend(flags.split_whitespace().map(str::to_string));
-        }
-        // A Rust shim is a cargo archive: the linker only pulls members that
-        // resolve an undefined symbol, and the weak getter reference is
-        // satisfied by the archive's index copy before the real members are
-        // considered. `-u <getter>` forces the getter's member in, which
-        // drags in the whole shim (plan §18.4, spike D). wasm-aot objects
-        // are plain `.o`s and need no such forcing.
-        if def.shim_lang.as_deref() == Some("rust") {
-            ldflags.push("-u".to_string());
-            ldflags.push(getter.clone());
+    for shim in shims {
+        let def = &shim.def;
+        let getter = &shim.getter;
+        let is_wasm = matches!(def.shim_lang.as_deref(), Some("wasm-aot") | Some("wasm-frontend"));
+        if !is_wasm {
+            if let Some(flags) = &def.shim_ldflags {
+                let flags = expand_env_vars(flags)?;
+                ldflags.extend(flags.split_whitespace().map(str::to_string));
+            }
+            // A Rust shim is a cargo archive: the linker only pulls members that
+            // resolve an undefined symbol, and the weak getter reference is
+            // satisfied by the archive's index copy before the real members are
+            // considered. `-u <getter>` forces the getter's member in, which
+            // drags in the whole shim (plan §18.4, spike D). wasm-aot objects
+            // are plain `.o`s and need no such forcing.
+            if def.shim_lang.as_deref() == Some("rust") {
+                ldflags.push("-u".to_string());
+                ldflags.push(getter.clone());
+            }
         }
     }
 

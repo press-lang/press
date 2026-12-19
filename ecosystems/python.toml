@@ -16,7 +16,12 @@ shim = "libpress_shim_python.so"
 # or libpython are needed at build time: one runtime per process, no
 # per-call spawn (Part 9). Rust staticlib shim (§18.4); no C++ runtime to
 # link, so no shim_ldflags.
-shim_lang = "rust"
-shim_src = "src/backends/python"
+shim_lang = "wasm-frontend"
+shim_src = ""
+frontend = "wasm_frontend_default python {lib} {sandbox} {output}"
+frontend_tool = "wasm_frontend_default --version"
+frontend_version = "wasm_frontend_default --version"
+frontend_imports = []
+
 # Thread class for §3.4 (D2): one runtime per process, calls are serialized.
 threadsafe = "serialized"

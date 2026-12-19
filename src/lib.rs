@@ -12,6 +12,7 @@ pub mod resolve;
 pub mod rho_scan;
 pub mod value;
 pub mod wasm_lower;
+pub mod wasm_runtime;
 
 pub use codegen::Codegen;
 pub use eval::{ForeignRegistry, Interp};

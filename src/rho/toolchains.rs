@@ -23,23 +23,38 @@ pub(super) fn ensure_toolchains(root: &Path) -> Result<(), String> {
         let Ok(def) = press::ecosystem::resolve_language(&lang) else {
             continue;
         };
-        let Some(check) = def.tool_check.clone() else {
-            continue;
-        };
-        // A shim whose flags resolve through a detected home (the JVM shim
-        // via ${JAVA_HOME}) does not need the tool binary on PATH - the
-        // headers and library it links are already there. Only demand the
-        // PATH check when no such home was found.
-        if def
-            .shim_ldflags
-            .as_deref()
-            .is_some_and(|flags| flags.contains("${JAVA_HOME}"))
-            && detect_java_home().is_some()
-        {
-            continue;
+        // For WASM-frontend languages, the backend tool check is not
+        // required to build the project; the frontend_tool is the build-time
+        // requirement. Keep the native shim crate as fallback for when a
+        // real runtime frontend exists, but do not block rho build on the
+        // backend toolchain for languages whose shim_lang is "wasm-frontend".
+        if def.shim_lang.as_deref() != Some("wasm-frontend") {
+            if let Some(check) = def.tool_check.clone() {
+                // A shim whose flags resolve through a detected home (the JVM shim
+                // via ${JAVA_HOME}) does not need the tool binary on PATH - the
+                // headers and library it links are already there. Only demand the
+                // PATH check when no such home was found.
+                let skip_java_home = def
+                    .shim_ldflags
+                    .as_deref()
+                    .is_some_and(|flags| flags.contains("${JAVA_HOME}"))
+                    && detect_java_home().is_some();
+                if !skip_java_home && !tool_present(&check) {
+                    install_toolchain(&def, &check)?;
+                }
+            }
         }
-        if !tool_present(&check) {
-            install_toolchain(&def, &check)?;
+
+        // WASM frontends (docs/wasm-the-plan.md / wasm-every-language-plan): the frontend
+        // runs at build time, so its tool must be present before the build
+        // starts. It uses the same confirm/install path as `tool`, and
+        // non-interactive builds error instead of installing.
+        if def.shim_lang.as_deref() == Some("wasm-frontend") {
+            if let Some(frontend_tool) = def.frontend_tool.clone() {
+                if !tool_present(&frontend_tool) {
+                    install_toolchain(&def, &frontend_tool)?;
+                }
+            }
         }
     }
     Ok(())

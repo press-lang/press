@@ -10,13 +10,20 @@ backend and the correctness oracle.
 
 `validate (wasmparser, lane features) → lower (inkwell) → emit
 (in-process TargetMachine) → link (ld.lld)`, all inside `rho build`'s
-`wasm-aot` shim branch. The lowered module exports exactly one symbol,
-`press_shim_wasm_aot()`, returning the usual `press_shim` descriptor;
+WASM shim branch. The lowered module exports exactly one symbol,
+`press_shim_<lang>()`, returning the usual `press_shim` descriptor;
 every guest function is a thin `press_fn` wrapper (arity check,
 press_val ↔ wasm conversion, trap → `TAG_ERROR` + `PRESS_STATUS_THROW`).
 Guest traps travel through a hidden trap-code out-parameter: OOB
 access (1), div-by-zero (2), div overflow (3), bad float truncation
 (4), unreachable (5), bad `call_indirect` (6), table OOB (7).
+
+Two registry modes feed the same lowerer (`docs/wasm-every-language-plan.md`):
+- `shim_lang = "wasm-aot"` + `shim_src = "<file>.wasm"`: lower a static guest module (the original lane).
+- `shim_lang = "wasm-frontend"` + `frontend = "..."`: run a build-time frontend command
+  (placeholders `{lib}`, `{sandbox}`, `{output}`, `{language}`, `{root}`) to produce
+  a `.wasm`, then validate/lower/emit it. `frontend_tool` is checked before build;
+  `frontend_version` joins the shim cache key.
 
 Memory is an `mmap(PROT_NONE)` reservation of the declared maximum
 (or the full 4 GiB space when unbounded) with `mprotect` commits at
@@ -28,25 +35,36 @@ structurally at `call_indirect`.
 
 ## Lane scope (named rejections, never silent miscompilation)
 
-- Types: i32/i64/f32/f64, funcref tables. One i32 memory.
+- Types: i32/i64/f32/f64/v128, funcref tables. One i32 memory (documented
+  single-memory rule; multi-memory rejected).
 - Proposals on: multi-value, sign-extension, saturating truncation,
-  bulk memory, reference-types (funcref), extended const, GC_TYPES
-  *encoding* (rec groups of func types, as modern toolchains emit).
-- Proposals off (validate stage): SIMD/relaxed-SIMD, threads/shared
-  memory, tail calls, multi-memory, exceptions, memory64, GC ops,
+  bulk memory/data segments (`memory.copy/fill/init`), reference-types
+  (funcref), extended const, SIMD lowered as LLVM vectors (splat, lane
+  extract/replace, shuffle, swizzle, bitwise/bitselect, integer/float
+  lane arithmetic/comparisons; remaining SIMD ops are named lower-stage
+  rejections), GC_TYPES *encoding* (rec groups of func types).
+- Proposals off (validate stage): relaxed-SIMD, threads/shared memory,
+  tail calls, multi-memory, exceptions, memory64, GC ops,
   function-references, component model, wide arithmetic. Struct/array
   types and non-function imports are lower-stage rejections.
-- Imports: WASI p1 subset implemented in-module (`fd_write`,
-  `fd_read`, `proc_exit`, `clock_time_get`, `random_get`,
-  `sched_yield`, `args_*`, `environ_*`), each gated by the §21.1
-  capability `wasi:<name>` (granted via the registry `capabilities`
-  key, checked with `LanguageDef::grants` semantics). Denied imports
-  fail at `stage: "capability"`. Any other function import is declared
-  external (`press_wasm_import$<n>$<module>$<name>`, sanitized) for the
-  embedder to link. `fd_write`/`fd_read` only serve stdio fds — file
-  access is not in the subset at any capability level in v1.
+- Imports: WASI p1 surface implemented in-module (`fd_*` file/fd calls,
+  `path_*` filesystem calls, `sock_accept/recv/send/shutdown`, stdio,
+  clock/random, args/environ), each gated by the §21.1 capability
+  `wasi:<name>` (granted via the registry `capabilities` key, checked
+  with `LanguageDef::grants` semantics). Denied imports fail at
+  `stage: "capability"`. File calls resolve relative to a preopened fd 3:
+  `rho build` bakes the language sandbox (`LowerOptions::preopen_dir`);
+  standalone lowering defaults to `.` only when filesystem imports exist.
+  Any other function import must be bound to a static runtime symbol via
+  `LowerOptions::bind_host_import` (registry `frontend_imports =
+  ["module.name=symbol"]`); otherwise lowering fails with a named
+  missing-import error (`stage: "lower"`). The shared runtime object
+  (`press::wasm_runtime`) is linked once per executable and provides the
+  fixed `press_rt_*` / `press_runtime_*` symbols.
 - Multi-result and v128/externref exports get ERR stubs at the press
   ABI boundary (single-out `press_fn` cannot carry them), not crashes.
+- `shim_fini` releases the preopen fd, guest mmap reservation and table
+  storage. `--dump-ir` / `PRESS_WASM_DUMP_IR=1` writes `<obj>.ll`.
 
 ## ABI notes
 

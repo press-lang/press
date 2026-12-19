@@ -10,6 +10,9 @@ target_test/
 /smoke/
 /smoke-ui/
 
+# Integration-test scratch projects (CARGO_TARGET_DIR/tmp_test/...)
+target_test/tmp_test/
+
 # Nested backend crates under src/backends/*/ and src/press-rt/ carry their
 # own Cargo.lock files (committed with each crate, like the root lock).
 

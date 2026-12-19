@@ -14,7 +14,12 @@ shim = "libpress_shim_node.so"
 # Rust staticlib shim (§18.4): a persistent `node` child process speaks a
 # tagged protocol over pipes (same precedent as src/backends/python), so no
 # libnode/V8 development files and no C++ runtime to link.
-shim_lang = "rust"
-shim_src = "src/backends/node"
+shim_lang = "wasm-frontend"
+shim_src = ""
+frontend = "wasm_frontend_default javascript {lib} {sandbox} {output}"
+frontend_tool = "wasm_frontend_default --version"
+frontend_version = "wasm_frontend_default --version"
+frontend_imports = []
+
 # Thread class for §3.4 (D2): one runtime per process, calls are serialized.
 threadsafe = "serialized"

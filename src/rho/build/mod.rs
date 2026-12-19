@@ -93,12 +93,13 @@ pub(super) fn cmd_build(args: &[String]) {
     let json = wants_json(args);
     let timings = wants_timings(args);
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("Usage: rho build [<path to main.pressl or project directory>] [--json] [--jobs N] [--codegen-units N] [--arc] [--timings=json]");
+        println!("Usage: rho build [<path to main.pressl or project directory>] [--json] [--jobs N] [--codegen-units N] [--arc] [--timings=json] [--dump-ir]");
         println!("  --jobs N: parallel stages (env installs, shim compiles); function codegen stays serial until §3.2 gate");
         println!("  --codegen-units N: deterministic codegen partition count (§19.3); default 1 preserves serial output");
         println!("  --arc: reference-counted heap blocks with 16-byte headers (§20); default off = legacy leaking allocations, byte-identical output");
         println!("  --debug: with --arc, poison freed blocks (§20.5) and print a leak report at exit (§20.4); diagnostic only, exit code unchanged");
         println!("  --timings=json: write one JSON timing line per build stage to stderr (§21.4)");
+        println!("  --dump-ir: write the lowered WASM LLVM IR next to each cached object (.ll)");
         return;
     }
     let mut path_arg: Option<&str> = None;
@@ -106,9 +107,14 @@ pub(super) fn cmd_build(args: &[String]) {
     let mut codegen_units: Option<usize> = None;
     let mut arc = false;
     let mut debug = false;
+    let mut dump_ir = false;
     let mut iter = args.iter().peekable();
     while let Some(arg) = iter.next() {
         if arg == "--json" || arg == "--timings" || arg == "--timings=json" {
+            continue;
+        }
+        if arg == "--dump-ir" || arg == "--dump-wasm-ir" {
+            dump_ir = true;
             continue;
         }
         if arg.starts_with("--timings") {
@@ -177,6 +183,15 @@ pub(super) fn cmd_build(args: &[String]) {
         Ok(resolved) => resolved,
         Err(e) => fail_build(None, None, &e),
     };
+    if dump_ir {
+        std::env::set_var("PRESS_WASM_DUMP_IR", "1");
+    }
+    // A project may ship its own registry overrides (`ecosystems/*.toml`);
+    // resolve languages against them for this build.
+    let local_registry = root.join("ecosystems");
+    if local_registry.is_dir() && std::env::var_os("PRESS_RHO_REGISTRY").is_none() {
+        std::env::set_var("PRESS_RHO_REGISTRY", &local_registry);
+    }
     if let Err(e) = ensure_toolchains(&root) {
         fail_build(Some(&root), None, &e);
     }
@@ -238,7 +253,19 @@ pub(super) fn cmd_build(args: &[String]) {
             }
         }
         Some(Err(e)) => {
-            let stage = monitor.failed_stage();
+            // Prefer the named lane stage carried by the error (`validate`,
+            // `capability`, `lower`, `frontend`) over the pipeline step label
+            // so failure JSON always names the failing stage (plan gates).
+            let prefix_stage = e
+                .split_once(": ")
+                .map(|(p, _)| p)
+                .filter(|p| matches!(*p, "validate" | "capability" | "lower" | "frontend"))
+                .map(str::to_string)
+                .or_else(|| {
+                    e.starts_with("frontend")
+                        .then(|| "frontend".to_string())
+                });
+            let stage = prefix_stage.or_else(|| monitor.failed_stage());
             if has_diagnostics {
                 if interactive {
                     let _ = rho_ui::run_diagnostics_pager(queue);
