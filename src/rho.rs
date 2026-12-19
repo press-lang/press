@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn main() {
+    prepend_exe_dir_to_path();
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && args[1] == "--agent" {
         cmd_agent_mode(&args[2..]);
@@ -45,6 +46,25 @@ fn main() {
         }
     } else {
         print_usage();
+    }
+}
+
+/// Make companion tools built next to `rho` (such as the default WASM
+/// frontend `wasm_frontend_default`) visible to the registry tool checks and
+/// to the child processes that run them, without requiring the build
+/// directory on the caller's PATH.
+fn prepend_exe_dir_to_path() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let old = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![dir.to_path_buf()];
+    paths.extend(std::env::split_paths(&old));
+    if let Ok(joined) = std::env::join_paths(paths) {
+        std::env::set_var("PATH", joined);
     }
 }
 

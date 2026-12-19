@@ -5,12 +5,21 @@
 //! Each backend language now builds through `shim_lang = "wasm-frontend"`
 //! with `shim_src = ""`, so no native shim crate is compiled or linked.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn temp_project(name: &str) -> PathBuf {
-    let dir = PathBuf::from("/tmp/press_test").join(name);
-    let _ = std::fs::create_dir_all(&dir);
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "press_wasm_frontend_{}_{}_{}",
+        name,
+        std::process::id(),
+        n
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("pressSRC");
+    std::fs::create_dir_all(&src).unwrap();
     dir
 }
 
@@ -27,11 +36,28 @@ fn main_presses() -> Vec<&'static str> {
     ]
 }
 
+fn run_rho_build(dir: &Path) -> std::process::Output {
+    let rho = env!("CARGO_BIN_EXE_rho");
+    let bin_dir = Path::new(rho).parent().unwrap();
+    let path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let home = dir.join(".rho");
+    Command::new(rho)
+        .args(["build", "--json"])
+        .current_dir(dir)
+        .env("PATH", path)
+        .env("PRESS_RHO_HOME", &home)
+        .output()
+        .unwrap()
+}
+
 #[test]
 fn every_backend_language_builds_through_one_wasm_lane() {
     let dir = temp_project("all_languages");
     let src = dir.join("pressSRC");
-    std::fs::create_dir_all(&src).unwrap();
 
     let mut main = String::new();
     for line in main_presses() {
@@ -56,21 +82,9 @@ fn every_backend_language_builds_through_one_wasm_lane() {
         std::fs::write(dir.join(format!("lib.{lib}")), "").unwrap();
     }
 
-    let rho = std::env::var("RHO_BIN").unwrap_or_else(|_| "../target/debug/rho".into());
-    let home = std::env::var("PRESS_RHO_HOME").unwrap_or_else(|_| "../target/debug/.rho".into());
-    let env = vec![
-        ("PATH".to_owned(), "../target/debug:.:".to_owned() + &std::env::var("PATH").unwrap()),
-        ("PRESS_RHO_HOME".to_owned(), home),
-    ];
-
     eprintln!("TEST_CWD: {:?}", std::env::current_dir().unwrap());
     // RECOMPILE_MARKER_2026_12_19_XYZ
-    let build = Command::new(&rho)
-        .args(["build", "--json"])
-        .current_dir(&dir)
-        .envs(env)
-        .output()
-        .unwrap();
+    let build = run_rho_build(&dir);
 
     let stdout = String::from_utf8_lossy(&build.stdout);
     let stderr = String::from_utf8_lossy(&build.stderr);
@@ -97,5 +111,10 @@ fn every_backend_language_builds_through_one_wasm_lane() {
         !ll_text.contains("src/backends/"),
         "press.ll references a native shim path under src/backends/"
     );
-    assert!(ll_text.contains("press_shim_"), "press.ll should reference WASM-lane shim objects");
+    assert!(
+        ll_text.contains("press_shim_"),
+        "press.ll should reference WASM-lane shim objects"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
