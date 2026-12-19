@@ -488,9 +488,9 @@ a source checkout on Debian/Ubuntu, Fedora and Arch Linux. On Fedora it needs
 `rpm-build`; on Arch it needs `pacman`, `bsdtar` and `zstd`.
 
 The Fedora and Arch jobs run in `fedora:latest` and `archlinux:latest`
-containers and install the pinned LLVM 21.1.0 release tarball through
-`.github/scripts/install-llvm21.sh`, so they do not depend on the LLVM
-version in the distro repositories.
+containers and install each distro's LLVM 21 development package through
+`.github/scripts/install-llvm21.sh`. They link to the distro shared
+`libLLVM`, and their packages require the matching runtime library.
 
 ### CI test workflow
 

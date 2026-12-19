@@ -9,6 +9,12 @@ edition = "2021"
 repository = "https://github.com/jason/press"
 default-run = "rho"
 
+[features]
+# Link against the distro shared libLLVM instead of static archives. The
+# Fedora and Arch CI jobs enable this because those distros do not ship a
+# complete static LLVM 21 archive set.
+llvm-force-dynamic = ["inkwell/llvm21-1-force-dynamic"]
+
 [lib]
 name = "press"
 path = "src/lib.rs"
