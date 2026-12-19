@@ -38,6 +38,7 @@ pub(crate) fn build_with_llvm(
     progress: &rho_ui::Progress,
     root: &Path,
     entry: Option<&Path>,
+    binary: &str,
     shims: &[(String, LanguageDef)],
     plugins: &[press::plugins::PluginBinding],
     jobs: usize,
@@ -65,7 +66,7 @@ pub(crate) fn build_with_llvm(
 
     let ll = root.join("press.ll");
     let o = root.join("press.o");
-    let out = root.join("press");
+    let out = root.join(binary);
 
     // §20.4/§20.5: a --debug ARC build compiles press_rt with poisoning and
     // the exit-time leak report. The feature set joins the cache key, so the

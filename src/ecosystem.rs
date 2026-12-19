@@ -414,12 +414,18 @@ pub struct RhoEntry {
 /// A project view written into `rho.list`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RhoList {
+    /// Optional output executable name set by the user in `rho.list`.
+    /// `rho build` keeps this field when it rewrites the file. When absent,
+    /// the executable is named `press`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
     pub languages: std::collections::BTreeMap<String, Vec<RhoEntry>>,
 }
 
 impl RhoList {
     pub fn new() -> Self {
         RhoList {
+            binary: None,
             languages: std::collections::BTreeMap::new(),
         }
     }

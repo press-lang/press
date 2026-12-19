@@ -47,9 +47,23 @@ press-dictionary.md
 # Scratch verification toolchains (downloaded JDK/Ruby/wasmtime roots)
 /tmp_verify/
 
-# Release packaging output (`.github/scripts/build-deb.sh`, workflows)
+# Release packaging output (`.github/scripts/build-deb.sh`, workflows) and
+# other packaged or compiled binaries
 /presslang.deb
 *.deb
+*.rpm
+*.AppImage
+*.msi
+*.dmg
+*.pkg
+*.tar.gz
+*.tgz
+*.zip
+
+# Built binaries placed at the repo root (Cargo output goes to target/)
+/presslang
+/rho
+*.exe
 
 # IDE / editor / agent tooling
 .idea/

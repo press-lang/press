@@ -289,6 +289,7 @@ pub(super) fn run_build(
         write_press_index(&root, &entries)?;
         write_rho_list(&root, &entries)
     })?;
+    let binary = binary_name(&list)?;
 
     if list.languages.is_empty() {
         progress.log("No dependencies recorded. Building press sources directly with LLVM.");
@@ -312,6 +313,7 @@ pub(super) fn run_build(
         progress,
         root,
         entry,
+        &binary,
         &shims,
         &plugins,
         jobs,

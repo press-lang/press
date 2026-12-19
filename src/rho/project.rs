@@ -116,8 +116,35 @@ pub(super) fn write_press_index(root: &Path, entries: &[RhoEntry]) -> Result<(),
     Ok(())
 }
 
+/// Read the existing `rho.list`, if present and valid. A build keeps the
+/// user-set `binary` field across the regenerated dependency list.
+pub(super) fn read_existing_rho_list(root: &Path) -> Option<RhoList> {
+    let text = fs::read_to_string(root.join("rho.list")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Output executable name from `rho.list` (default `press`). Only a plain
+/// file name is allowed, so the binary stays inside the project root.
+pub(super) fn binary_name(list: &RhoList) -> Result<String, String> {
+    let name = list.binary.as_deref().unwrap_or("press").trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return Err(format!(
+            "invalid binary name '{}' in rho.list: use a plain file name",
+            name
+        ));
+    }
+    Ok(name.to_string())
+}
+
 pub(super) fn write_rho_list(root: &Path, entries: &[RhoEntry]) -> Result<RhoList, String> {
+    let binary = read_existing_rho_list(root).and_then(|list| list.binary);
     let mut list = RhoList::new();
+    list.binary = binary;
     for e in entries {
         list.add(e.language.clone(), e.library.clone(), e.command.clone());
     }
