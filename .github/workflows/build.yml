@@ -120,7 +120,8 @@ jobs:
         run: |
           dnf install -y git curl ca-certificates tar xz gcc gcc-c++ make \
             rpm-build python3 nodejs npm ruby-devel lua-devel lua \
-            java-21-openjdk-devel lld
+            java-25-openjdk-devel lld zlib-devel libxml2-devel libffi-devel \
+            ncurses-devel libzstd-devel
 
       - name: Install LLVM 21
         run: sh .github/scripts/install-llvm21.sh
