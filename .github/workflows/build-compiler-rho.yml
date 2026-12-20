@@ -197,12 +197,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build release binaries
-        run: |
-          set -o pipefail
-          cargo build --release --features llvm-force-dynamic 2>&1 | tee /tmp/build.log || {
-            echo "::error title=build tail::$(tail -n 25 /tmp/build.log | tr '\n' '|' | sed 's/%/%25/g')"
-            exit 1
-          }
+        run: cargo build --release --quiet --features llvm-force-dynamic
 
       - name: Verify binaries
         run: |
@@ -273,12 +268,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build release binaries
-        run: |
-          set -o pipefail
-          cargo build --release --features llvm-force-dynamic 2>&1 | tee /tmp/build.log || {
-            echo "::error title=build tail::$(tail -n 25 /tmp/build.log | tr '\n' '|' | sed 's/%/%25/g')"
-            exit 1
-          }
+        run: cargo build --release --quiet --features llvm-force-dynamic
 
       - name: Verify binaries
         run: |

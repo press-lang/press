@@ -10,8 +10,9 @@
 //! Verified against the pinned libLLVM 21 on this platform: every
 //! per-target symbol below is exported (`nm -D libLLVM.so`, spike C).
 //! Target lists mirror LLVM 21's `llvm/Config/{Targets,AsmPrinters,
-//! AsmParsers,Disassemblers}.def`. When bumping the pinned LLVM,
-//! regenerate from those `.def` files.
+//! AsmParsers,Disassemblers}.def`. Fedora and Arch build LLVM 21 without
+//! M68k and Xtensa, so those two targets are left out; press does not use
+//! them. When bumping the pinned LLVM, regenerate from those `.def` files.
 //!
 //! The `LLVM_Initialize*` names keep the old vendors' spelling: inkwell
 //! and press call them through `llvm_sys::target`.
@@ -40,8 +41,6 @@ extern "C" {
     fn LLVMInitializeWebAssemblyTargetInfo();
     fn LLVMInitializeX86TargetInfo();
     fn LLVMInitializeXCoreTargetInfo();
-    fn LLVMInitializeM68kTargetInfo();
-    fn LLVMInitializeXtensaTargetInfo();
     fn LLVMInitializeAArch64Target();
     fn LLVMInitializeAMDGPUTarget();
     fn LLVMInitializeARMTarget();
@@ -62,8 +61,6 @@ extern "C" {
     fn LLVMInitializeWebAssemblyTarget();
     fn LLVMInitializeX86Target();
     fn LLVMInitializeXCoreTarget();
-    fn LLVMInitializeM68kTarget();
-    fn LLVMInitializeXtensaTarget();
     fn LLVMInitializeAArch64TargetMC();
     fn LLVMInitializeAMDGPUTargetMC();
     fn LLVMInitializeARMTargetMC();
@@ -84,8 +81,6 @@ extern "C" {
     fn LLVMInitializeWebAssemblyTargetMC();
     fn LLVMInitializeX86TargetMC();
     fn LLVMInitializeXCoreTargetMC();
-    fn LLVMInitializeM68kTargetMC();
-    fn LLVMInitializeXtensaTargetMC();
     fn LLVMInitializeAArch64AsmPrinter();
     fn LLVMInitializeAMDGPUAsmPrinter();
     fn LLVMInitializeARMAsmPrinter();
@@ -106,8 +101,6 @@ extern "C" {
     fn LLVMInitializeWebAssemblyAsmPrinter();
     fn LLVMInitializeX86AsmPrinter();
     fn LLVMInitializeXCoreAsmPrinter();
-    fn LLVMInitializeM68kAsmPrinter();
-    fn LLVMInitializeXtensaAsmPrinter();
     fn LLVMInitializeAArch64AsmParser();
     fn LLVMInitializeAMDGPUAsmParser();
     fn LLVMInitializeARMAsmParser();
@@ -125,8 +118,6 @@ extern "C" {
     fn LLVMInitializeVEAsmParser();
     fn LLVMInitializeWebAssemblyAsmParser();
     fn LLVMInitializeX86AsmParser();
-    fn LLVMInitializeM68kAsmParser();
-    fn LLVMInitializeXtensaAsmParser();
     fn LLVMInitializeAArch64Disassembler();
     fn LLVMInitializeAMDGPUDisassembler();
     fn LLVMInitializeARMDisassembler();
@@ -145,8 +136,6 @@ extern "C" {
     fn LLVMInitializeWebAssemblyDisassembler();
     fn LLVMInitializeX86Disassembler();
     fn LLVMInitializeXCoreDisassembler();
-    fn LLVMInitializeM68kDisassembler();
-    fn LLVMInitializeXtensaDisassembler();
 }
 
 #[cfg(not(feature = "disable-alltargets-init"))]
@@ -172,8 +161,6 @@ pub unsafe extern "C" fn LLVM_InitializeAllTargetInfos() {
         unsafe { LLVMInitializeWebAssemblyTargetInfo() }
         unsafe { LLVMInitializeX86TargetInfo() }
         unsafe { LLVMInitializeXCoreTargetInfo() }
-        unsafe { LLVMInitializeM68kTargetInfo() }
-        unsafe { LLVMInitializeXtensaTargetInfo() }
 }
 
 #[cfg(not(feature = "disable-alltargets-init"))]
@@ -199,8 +186,6 @@ pub unsafe extern "C" fn LLVM_InitializeAllTargets() {
         unsafe { LLVMInitializeWebAssemblyTarget() }
         unsafe { LLVMInitializeX86Target() }
         unsafe { LLVMInitializeXCoreTarget() }
-        unsafe { LLVMInitializeM68kTarget() }
-        unsafe { LLVMInitializeXtensaTarget() }
 }
 
 #[cfg(not(feature = "disable-alltargets-init"))]
@@ -226,8 +211,6 @@ pub unsafe extern "C" fn LLVM_InitializeAllTargetMCs() {
         unsafe { LLVMInitializeWebAssemblyTargetMC() }
         unsafe { LLVMInitializeX86TargetMC() }
         unsafe { LLVMInitializeXCoreTargetMC() }
-        unsafe { LLVMInitializeM68kTargetMC() }
-        unsafe { LLVMInitializeXtensaTargetMC() }
 }
 
 #[cfg(not(feature = "disable-alltargets-init"))]
@@ -253,8 +236,6 @@ pub unsafe extern "C" fn LLVM_InitializeAllAsmPrinters() {
         unsafe { LLVMInitializeWebAssemblyAsmPrinter() }
         unsafe { LLVMInitializeX86AsmPrinter() }
         unsafe { LLVMInitializeXCoreAsmPrinter() }
-        unsafe { LLVMInitializeM68kAsmPrinter() }
-        unsafe { LLVMInitializeXtensaAsmPrinter() }
 }
 
 #[cfg(not(feature = "disable-alltargets-init"))]
@@ -277,8 +258,6 @@ pub unsafe extern "C" fn LLVM_InitializeAllAsmParsers() {
         unsafe { LLVMInitializeVEAsmParser() }
         unsafe { LLVMInitializeWebAssemblyAsmParser() }
         unsafe { LLVMInitializeX86AsmParser() }
-        unsafe { LLVMInitializeM68kAsmParser() }
-        unsafe { LLVMInitializeXtensaAsmParser() }
 }
 
 #[cfg(not(feature = "disable-alltargets-init"))]
@@ -302,8 +281,6 @@ pub unsafe extern "C" fn LLVM_InitializeAllDisassemblers() {
         unsafe { LLVMInitializeWebAssemblyDisassembler() }
         unsafe { LLVMInitializeX86Disassembler() }
         unsafe { LLVMInitializeXCoreDisassembler() }
-        unsafe { LLVMInitializeM68kDisassembler() }
-        unsafe { LLVMInitializeXtensaDisassembler() }
 }
 
 /// Initialize the native target (compile-time `target_arch`).

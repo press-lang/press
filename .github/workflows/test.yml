@@ -130,12 +130,7 @@ jobs:
         run: cargo check --all-targets --features llvm-force-dynamic
 
       - name: Run tests
-        run: |
-          set -o pipefail
-          cargo test --no-fail-fast --features llvm-force-dynamic 2>&1 | tee /tmp/test.log || {
-            echo "::error title=test tail::$(tail -n 25 /tmp/test.log | tr '\n' '|' | sed 's/%/%25/g')"
-            exit 1
-          }
+        run: cargo test --no-fail-fast --features llvm-force-dynamic
 
   test-arch:
     name: Test on Arch Linux
@@ -161,9 +156,4 @@ jobs:
         run: cargo check --all-targets --features llvm-force-dynamic
 
       - name: Run tests
-        run: |
-          set -o pipefail
-          cargo test --no-fail-fast --features llvm-force-dynamic 2>&1 | tee /tmp/test.log || {
-            echo "::error title=test tail::$(tail -n 25 /tmp/test.log | tr '\n' '|' | sed 's/%/%25/g')"
-            exit 1
-          }
+        run: cargo test --no-fail-fast --features llvm-force-dynamic
