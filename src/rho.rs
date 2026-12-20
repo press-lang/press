@@ -277,6 +277,50 @@ mod tests {
     }
 
     #[test]
+    fn rho_list_keeps_runtime_pins_bridge_and_binary() {
+        let root = std::env::temp_dir().join(format!(
+            "press_rho_list_keep_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).expect("create root");
+        let existing = serde_json::json!({
+            "binary": "game",
+            "languages": {},
+            "runtimes": {
+                "python": { "version": "3.12.4", "url": "https://example.invalid/py.tar.gz", "sha256": "abc" }
+            },
+            "bridge": ["python:requests"]
+        });
+        fs::write(
+            root.join("rho.list"),
+            serde_json::to_string_pretty(&existing).unwrap(),
+        )
+        .unwrap();
+        let entry = RhoEntry {
+            language: "python".to_string(),
+            library: "requests".to_string(),
+            command: None,
+        };
+        let list = write_rho_list(&root, &[entry]).expect("rewrite rho.list");
+        assert_eq!(list.binary.as_deref(), Some("game"));
+        assert_eq!(
+            list.runtimes.get("python").map(|p| p.version.as_str()),
+            Some("3.12.4")
+        );
+        assert_eq!(list.bridge, vec!["python:requests".to_string()]);
+        assert!(list.bridge_requested("python", "requests"));
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join("rho.list")).unwrap()).unwrap();
+        assert_eq!(on_disk["runtimes"]["python"]["sha256"], "abc");
+        assert_eq!(on_disk["bridge"][0], "python:requests");
+        fs::remove_dir_all(root).expect("remove test root");
+    }
+
+    #[test]
     fn installed_library_is_reused_in_the_global_environment() {
         let root = std::env::temp_dir().join(format!(
             "press_rho_environment_test_{}_{}",

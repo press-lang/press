@@ -1,17 +1,37 @@
 # Plan: one WASM → LLVM IR → native pipeline for every language
 
-Status: the WASM→LLVM lane is implemented for `wasm` and `wasm-aot`. The
-backend languages Lua, Python, Ruby, JavaScript, TypeScript, Java, Kotlin and
-worker use their real Rust runtime shims under `src/backends/` again
-(`shim_lang = "rust"`); these are working runtimes, not the fallback helper.
+Status: the WASM→LLVM lane is implemented for `wasm-aot`, and its lowering
+coverage is complete for the standard proposals: all 236 SIMD operators lower,
+bulk memory/data segments, funcref tables, extended const, saturating
+conversions/truncations and the WASI p1 file/socket surface are in-module,
+and anything else fails with a named stage.
+The backend languages Lua, Python (and binary/wheel variants), Ruby,
+JavaScript, TypeScript, Java, Kotlin, C, C++, Rust, Go, C#, PHP and Swift
+build through the WASM lane with `shim_lang = "wasm-frontend"`.
+`press_wasm_frontend` emits a deterministic guest module that exposes the
+shim surface (`inc`, `add`, `concat`, `print`, `raise`, `release`, without the
+removed `eval`), marks native packages for the automatic host bridge, and
+passes scanned member lists to `pressINDEX`.
+Runtime pins live in `rho.list` (`runtimes` with `version`/`url`/`sha256`),
+cached under `$HOME/.rho/runtime/<language>/<version>/`; non-terminal builds
+fail with the exact install command when a pinned runtime is missing, and
+terminal builds ask before installing. With no pin, `rho` looks up the newest
+upstream release (or `PRESS_RUNTIME_MANIFEST`), offers it in a terminal and
+writes the pin after install. Native packages run through the host bridge
+(`bridge` in `rho.list` can force it): the shared runtime starts one
+persistent host process per language on the main thread, a spawned thread
+uses a short-lived host process, and loader scripts live in
+`src/bridge_scripts.rs`. Every stolen library lowers to its own object, and
+each language links one shared runtime object.
+`worker`, `custom`, the `any`/`fallback` aliases and `wasm.toml` are removed,
+old Rust shim crates under `src/backends/` are deleted, and all guest modules
+get full host access (the WASI capability gate is removed everywhere).
 The `wasm-frontend` lane and `wasm_frontend_default` remain available for
-registry experiments only. The default frontend emits a minimal, deterministic
-WASM module with the common numeric surface (`add/inc/concat/raise/release`)
-for empty-library builds, and refuses non-empty libraries with a named error;
-it is a fallback, not a real language runtime. Proposals outside the lane
-(relaxed SIMD, threads, tail calls, multi-memory, exceptions, memory64,
-GC/function-refs) stay named rejections. Languages with no frontend stay
-install-only.
+registry experiments. The default fallback frontend emits a minimal,
+deterministic WASM module for empty-library builds and refuses non-empty
+libraries with a named error. Proposals outside the lane (relaxed SIMD,
+threads, tail calls, multi-memory, exceptions, memory64, GC/function-refs)
+stay named rejections.
 
 ## Goal
 
@@ -23,95 +43,154 @@ Press source
   -> language frontend compiles the stolen library to WASM
   -> validate WASM
   -> lower WASM to LLVM IR
-  -> compiler pass edits the IR for the Press ABI, capabilities and names
+  -> compiler pass edits the IR for the Press ABI and names
   -> link with ld.lld
   -> native executable
 ```
 
-No per-language runtime shim is linked into the binary. Python, Node, JVM, Ruby,
-Lua and the worker backend stop using embedded Rust runtimes. The binary carries
-only lowered native code and the small fixed runtime that the lowered modules
-need.
+No per-language runtime shim crate is linked into the binary. The binary
+carries only lowered native code and the shared runtime modules that the
+lowered modules need.
 
-## Where the code is today
+## Scope for beta
 
-- `press::wasm_lower` already implements `validate -> lower -> emit` for one
-  registry backend, `wasm-aot` (`docs/wasm-aot.md`).
-- `rho build` selects that branch in `src/rho/build/shim.rs` from the registry
-  key `shim_lang = "wasm-aot"`.
-- Every other backend is a Rust `staticlib` built by cargo (`shim_lang = "rust"`)
-  or, for `wasm`, a wasmtime engine embedded in a Rust shim.
-- The remaining 14 languages have no backend and only install their libraries.
-- Codegen already has the right boundary: a private shim table, `extern_weak`
-  getters, `press_shim` descriptors, and `press_foreign` dispatch. That contract
-  does not need to change.
+- Every registry language must pass the gates before beta. There is no fixed
+  migration order.
+- Remove `worker` and `custom` fully: TOML files, aliases (`any`, `fallback`),
+  backend code, tests and docs.
+- Drop `wasm.toml` as a duplicate of `wasm-aot`.
+- Delete the old Rust shim crates under `src/backends/` after the last language
+  migrates.
+- Drop `eval` from the shim surface because nothing uses it.
+- Update docs, tests and `README.md` with each migration step.
 
-So the target is not a new ABI. It is to make the WASM lane the only backend
-implementation, and to feed it a WASM module for every stolen language.
+## Frontends and runtimes
+
+`rho` auto-installs the runtime of each language that compiles to WASM. It
+uses that runtime to compile stolen libraries into WASM. The WASM then goes
+through the same validate → lower → link lane.
+
+### Script languages
+
+Python, Ruby, Lua and JS/TS use the official small WASM interpreters:
+
+- Python: CPython wasm32-wasi.
+- Ruby: `ruby.wasm`.
+- Lua: reference Lua built to wasm32-wasi.
+- JavaScript and TypeScript: QuickJS. TypeScript is transpiled to JavaScript
+  at build time before QuickJS; the transpiler tool is still open.
+
+Each stolen library becomes its own WASM module. The interpreter is one shared
+runtime module per language. The shared module is linked once into the binary,
+not once per library.
+
+### Java and Kotlin
+
+`rho` asks to install TeaVM plus a JDK and `kotlinc`. The build compiles the
+stolen classes to WASM at build time. No JVM is in the final binary.
+
+### Compiled languages
+
+C, C++, Rust, Go, C#, PHP and Swift: the install must produce a wasm32-wasi
+library or source. System-native packages go through the host bridge.
+
+### Exports and member lists
+
+- Each library module emits one WASM export per member, plus one generic
+  dispatcher for dynamic calls.
+- The member list comes from the existing source scan of the library. The
+  scan result goes to the frontend and is written to `pressINDEX`.
+
+## Runtime install and pins
+
+`rho.list` gains a `runtimes` map. Each entry is a full record:
+
+```json
+"runtimes": {
+  "python": {
+    "version": "3.12.4",
+    "url": "https://...",
+    "sha256": "..."
+  }
+}
+```
+
+- `rho build` reads the map on every build, so each project can use different
+  runtime versions.
+- `rho` writes a record when it installs a runtime. It must not overwrite a
+  record that the user changed.
+- When no runtime is installed, `rho` looks up the newest upstream release of
+  the official runtime, offers it in a terminal, and writes the pin after the
+  install.
+- When a terminal is present, `rho build` asks before installing a missing
+  runtime. A non-terminal build fails and prints the exact command.
+- Runtimes come from pinned upstream release downloads with a checksum.
+- Runtime files are cached in the global store at
+  `$HOME/.rho/runtime/<language>/<version>/` and shared by all projects.
+  Different pinned versions coexist.
+
+## Native-package bridge
+
+The bridge is automatic when a package contains native files. The build tells
+the user when it uses the bridge. A user can force the bridge for a package
+with a string list in `rho.list`:
+
+```json
+"bridge": ["python:requests", "ruby:nokogiri"]
+```
+
+- Any language may use the bridge, including a package that can compile to
+  WASM when the user forces it.
+- Each language gets one persistent host process, started by the shared
+  runtime.
+- The generic loader scripts live inside the `rho` binary and are passed to
+  the host interpreter.
+- On a spawned thread, a bridge call uses a separate short-lived host process.
+
+## Threads
+
+`spawn()` creates a fresh guest instance per thread for threadsafe runtimes.
+Module state stays with each instance. `spawn()` stays rejected for lanes the
+registry marks as not threadsafe.
+
+## Permissions
+
+Guest modules get full host access. Remove the WASI capability gate
+everywhere, including raw `wasm-aot` modules. This replaces the earlier rule
+that WASI v1 grants only declared capabilities.
 
 ## Stages
 
-### 1. Language frontend (new)
+### 1. Language frontend
 
-A frontend turns `(language, library, packages)` into one or more `.wasm`
-modules plus metadata:
+A frontend turns `(language, library, packages)` into one `.wasm` module per
+stolen library. It is registry data, not Rust code per language. A registry
+entry names the frontend and its tool check. The frontend version, runtime
+version and library bytes join the shim cache key.
 
-- Exported function names and signatures.
-- Required host imports (WASI and others).
-- Required capabilities.
-- Start/init function and data segments.
+### 2. WASM validation and lowering
 
-A frontend runs at build time, never in the executable. It is either:
+`press::wasm_lower` stays the only WASM → LLVM IR implementation. Anything
+outside the lane stays a named rejection at a named stage. It must never fall
+back silently to a native shim.
 
-- a system toolchain that targets `wasm32-wasi` (C, C++, Rust, Go, Swift, ...),
-- a project-specific wasm build of the language runtime (for example a
-  CPython wasm build, `ruby.wasm`, a Lua C build, a QuickJS build), or
-- a documented unsupported result when the library needs native code.
+### 3. Compiler auto-edit pass
 
-Frontends are registry data, not Rust code per language. A registry entry names
-the frontend and its tool check, like `tool`/`pkg_*` today. The frontend version
-and its output hash join the shim cache key.
-
-### 2. WASM validation and lowering (extend existing lane)
-
-`press::wasm_lower` stays the only WASM → LLVM IR implementation. Before real
-language runtimes can pass it, the lane must cover:
-
-- SIMD (scalarise or lower), bulk memory, data segments, `memory.copy/fill/init`.
-- Multiple memories or a documented single-memory rule.
-- Exceptions, or a lowering rule for runtimes that raise them.
-- Tail calls, threads/shared memory, or named rejections with no fallback.
-- Struct/array (GC) types if a chosen runtime emits them.
-- Saturating/trapping float-to-int conversions with exact trap semantics.
-- Full WASI p1 file and socket surface behind `wasi:<name>` capabilities; today
-  only stdio and clock/random calls exist.
-- Arbitrary host imports declared by a frontend and bound to static runtime
-  functions at link time.
-
-Anything outside the lane stays a named rejection at a named stage. It must
-never fall back silently to a native shim.
-
-### 3. Compiler auto-edit pass (extend existing lowering output)
-
-The lowerer already produces one exported getter `press_shim_<lang>()` whose
-descriptor lists `press_fn` wrappers. The auto-edit pass sits on that IR before
-object emission and must:
+The lowerer produces the exported getter `press_shim_<lang>()` whose
+descriptor lists `press_fn` wrappers. The auto-edit pass must:
 
 1. Wrap each guest export as a `press_fn` (arity check, `press_val` ↔ WASM
-   value conversion, trap → `TAG_ERROR` + `PRESS_STATUS_THROW`). This exists for
-   the current lane and must cover all signatures, including multi-value.
-2. Insert capability checks at module start and at every gated import.
-3. Resolve imports: bind statically known runtime symbols, or reject the module
-   with a missing-import error.
-4. Rewrite guest symbol names with a per-language prefix so two ecosystems
-   cannot collide; hide everything except the single getter (already done for
-   `wasm-aot`).
-5. Emit `init`/`fini` hooks for instantiation, memory and data segments.
-6. Replace guest memory with the reserved-mmap model already specified in
+   value conversion, trap → `TAG_ERROR` + `PRESS_STATUS_THROW`).
+2. Resolve imports: bind statically known runtime symbols, or reject the
+   module with a missing-import error.
+3. Rewrite guest symbol names with a per-language prefix so two ecosystems
+   cannot collide; hide everything except the single getter.
+4. Emit `init`/`fini` hooks for instantiation, memory and data segments.
+5. Replace guest memory with the reserved-mmap model in
    `docs/wasm-llvm-spike-2.md`.
-7. Drop or stub exports that cannot cross the ABI (for example `v128`), and
+6. Drop or stub exports that cannot cross the ABI (for example `v128`), and
    record a diagnostic instead of a crash.
-8. Keep a stable IR dump (`press.ll`-style) for inspection, gated by a flag.
+7. Keep a stable IR dump (`press.ll`-style) for inspection, gated by a flag.
 
 The pass edits IR, not source. It must be deterministic: the same inputs and
 frontend version produce identical bitcode/objects.
@@ -123,85 +202,73 @@ frontend version produce identical bitcode/objects.
 - `collect_shims` selects languages with a WASM frontend. Languages without one
   remain install-only until their frontend exists.
 - `build_shim` runs frontend → cache → validate → lower → auto-edit → object.
-  The cache key covers frontend version, library bytes, lowering options and
-  lane version.
-- Link stays `ld.lld` with one object per language module. No `-u` forcing of
-  Rust archives, no `shim_ldflags` for JVM/Ruby/Lua system libraries.
-- One shared runtime object provides WASI imports and the `press_shim` dispatch
-  support. It contains no language runtime.
-- The baked sandbox path remains available to WASI file calls, so a binary finds
-  installed data without environment variables.
-
-## Language migration order
-
-Each language moves only when its module passes the same gates as the current
-native shim. Until then it keeps its existing backend. Suggested order, easiest
-to hardest:
-
-1. **Lua** — small C runtime, clean WASM build, small surface.
-2. **Python** — pure-Python and wasm-wheel packages; CPython wasm runtime. C
-   extension packages that cannot build to WASM are rejected with a clear error.
-3. **Ruby** — `ruby.wasm`; same rejection rule for native gems.
-4. **JavaScript/TypeScript** — QuickJS-class engine compiled to WASM for pure
-   packages; npm packages with native addons or Node-only APIs are rejected.
-   TypeScript gets a build-time transpile step first.
-5. **Java/Kotlin** — a JVM bytecode → WASM frontend. JNI/native libraries are
-   rejected.
-6. **worker / fallback** — only if an arbitrary external process can be replaced
-   by a WASM runtime. Otherwise it stays a documented non-WASM exception.
-7. **Install-only languages** (Rust, Go, C, C++, C#, PHP, Swift) — add
-   `wasm32-wasi` frontends where the toolchain supports them; otherwise keep them
-   install-only and say so.
+  One object is produced per library, plus one shared runtime object per
+  language linked once.
+- The cache key covers frontend version, runtime version, library bytes,
+  lowering options and lane version.
+- Link stays `ld.lld` with one object per library module and one shared runtime
+  object per language.
+- One shared runtime object provides the host imports and `press_shim`
+  dispatch support. It contains the shared language runtime module and the
+  loader scripts, not one runtime per library.
 
 ## Gates
 
-- `tests/wasm_lower_test.rs` stays the lane gate. Extend its fixture coverage for
-  every newly supported proposal and import kind.
+- `tests/wasm_lower_test.rs` stays the lane gate. Extend its fixture coverage
+  for every newly supported proposal and import kind.
 - `tests/import_all_languages_test.rs` stays the registry/compile gate.
-- For each migrated language, a differential test compares the WASM pipeline
-  against the old shim (or wasmtime oracle) on numeric calls, string calls,
-  thrown exceptions, and a long call loop.
-- `rho build` projects from the existing test set (including Pong) build and run
-  with no native shim objects in the link line.
-- `BENCH.md` records the crossing cost and binary size for each migrated
-  language. A migration must not regress the crossing cost beyond the existing
-  `wasm-aot` gate.
-- Failure tests: unsupported proposal, denied capability, missing import and
-  native-only library each fail at a named stage with a useful message.
+- For each migrated language, differential tests compare the WASM pipeline
+  against its native runtime on numeric calls, string calls, thrown
+  exceptions and a long call loop.
+- One Pong build per registry language must build and run with no native shim
+  object in the link line.
+- `BENCH.md` records crossing cost and binary size for each migrated language.
+- Failure tests: unsupported proposal, missing runtime, failed checksum, missing
+  import and native-only package each fail at a named stage with a useful
+  message.
 
 ## Risks and constraints
 
-- **Native extensions.** Most real libraries in these ecosystems contain native
-  code. Those cannot be lowered from WASM without a WASM build of the native
-  part. The plan treats this as an explicit rejection, not a hidden fallback.
+- **Native extensions.** Most real libraries in script ecosystems contain
+  native code. Those go through the host bridge, and the build tells the user.
 - **Runtime size and startup.** Bundling a language runtime into WASM increases
-  binary size and startup time. Each module should be instantiated lazily on
-  first call, and the runtime should be shared once per language.
+  binary size and startup time. Each language has one shared runtime module,
+  instantiated lazily on first call.
 - **Toolchains.** Frontends need external compilers at build time. `rho build`
-  already detects and asks to install host toolchains; the same mechanism must
-  cover WASM frontends. Non-interactive builds never install.
-  The default WASM frontend for backend languages without a runtime here
-  (`wasm_frontend_default`) shells out to `wat2wasm` (available in this
-  environment) and emits a minimal deterministic module; it does not require
-  the backend runtime toolchain.
-- **Threading.** One guest instance per process stays the rule until per-instance
-  guests exist. `spawn()` stays rejected for `free` lanes.
+  asks before installing them. Non-interactive builds never install.
+- **Threading.** One guest instance per thread for threadsafe lanes. Module
+  state stays per instance.
 - **Exceptions and traps.** Guest failures must map to `PRESS_STATUS_THROW`,
-  never a host crash. This is the current contract and must hold after lowering.
+  never a host crash.
 - **Linux, 64-bit only.** Same as the rest of the project.
 
 ## Decisions
 
-1. The native Rust shims under `src/backends/` are the active runtime path
-   for the eight backend languages. They stay until a real WASM runtime
-   frontend for that language exists and passes the same tests.
-2. The shared runtime is one object per executable, built once per build and
-   linked once with the lowered language objects.
-3. WASI v1 grants only the capabilities declared in each registry entry
-   (`capabilities`). A missing capability is a named `capability` rejection;
-   no default file or socket surface is implied.
-4. `worker` is not exempt from the WASM rule: it uses the same WASM lane as
-   every other backend.
-5. The default fallback frontend refuses non-empty libraries instead of
-   embedding them and pretending to run them. Builds fail until a real
-   frontend is configured.
+1. The backend languages use `shim_lang = "wasm-frontend"` with registry
+   frontends. `press_wasm_frontend` emits one guest module per stolen library;
+   the shared interpreter runtime module per language is linked once.
+2. Script languages use the official minimal WASM interpreters: CPython
+   wasm32-wasi, `ruby.wasm`, reference Lua built to wasm32-wasi, and QuickJS.
+   Java and Kotlin compile with auto-installed TeaVM, a JDK and `kotlinc` at
+   build time. Compiled languages need a wasm32-wasi library or source.
+3. `rho.list` holds a `runtimes` map with full `version`/`url`/`sha256`
+   records. `rho` writes pins and preserves user edits. On first use it offers
+   the newest upstream release. Runtimes are cached in
+   `$HOME/.rho/runtime/<language>/<version>/`.
+4. `rho build` asks before installing a missing runtime in a terminal.
+   Non-terminal builds fail with the exact command.
+5. Native packages use the host bridge automatically. `rho.list` can force it
+   with `"bridge": ["language:library"]`. The bridge uses one persistent host
+   process per language, loader scripts inside `rho`, and a short-lived host
+   process for calls on spawned threads.
+6. Each library emits one export per member plus one generic dispatcher.
+   Member lists come from the existing source scan and feed both the frontend
+   and `pressINDEX`.
+7. `spawn()` creates a fresh guest instance per thread for threadsafe runtimes.
+8. Guest modules get full host access. The WASI capability gate is removed
+   everywhere.
+9. `worker` and `custom` are removed fully. `wasm.toml` is dropped as a
+   duplicate of `wasm-aot`. Old Rust shim crates are deleted after the last
+   language migrates. `eval` is dropped from the shim surface.
+10. Beta requires differential tests, one Pong per registry language with no
+    native shim in the link line, and `BENCH.md` numbers for each language.

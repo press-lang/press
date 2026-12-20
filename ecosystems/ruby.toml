@@ -11,17 +11,19 @@ pkg_pacman = "ruby"
 backend = "engine"
 import_t = "require '{lib}'"
 shim = "libpress_shim_ruby.so"
-shim_lang = "rust"
-shim_src = "src/backends/ruby"
-shim_ldflags = "${RUBY_LDFLAGS}"
+shim_lang = "wasm-frontend"
+shim_src = ""
+# WASM frontend (docs/wasm-every-language-plan.md stage 1): runs at build
+# time, emits one guest module for the stolen library, and lowers it through
+# press::wasm_lower instead of compiling a native Rust shim crate.
+frontend = "press_wasm_frontend ruby {lib} {sandbox} {output}"
+frontend_tool = "press_wasm_frontend --version"
+frontend_version = "press_wasm_frontend --version"
+frontend_imports = ["env.press_rt_concat_raw=press_rt_concat_raw", "env.press_rt_put_raw=press_rt_put_raw"]
 # Rust staticlib shim (§18.4): the Ruby C API is declared by hand (no
 # bindgen, no cc), libruby is still linked through shim_ldflags. No C++
 # runtime is needed, so -lstdc++ is gone.
-# Thread class for §3.4 (D2): NONE. The shim embeds MRI in-process and
-# `rb_protect` is only safe on the thread that initialised the interpreter
-# (in practice the main thread); `spawn` threads must not call it — a lock
-# cannot fix a thread-affinity constraint. Codegen therefore keeps the
-# compile-time rejection for spawn targets reaching @ruby. Revisit only if
-# the backend moves to a child process (like python/worker), which *can*
-# be serialized safely.
+# Thread class for §3.4 (D2): NONE. The guest lane marks MRI as main-thread
+# bound, so codegen keeps the compile-time rejection for spawn targets that
+# reach @ruby. The host bridge uses a short-lived process for spawned threads.
 threadsafe = "none"

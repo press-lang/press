@@ -1,4 +1,6 @@
 pub mod abi;
+pub mod bridge;
+pub mod bridge_scripts;
 pub mod codegen;
 pub mod ecosystem;
 pub mod emit;
@@ -10,6 +12,7 @@ pub mod parser;
 pub mod plugins;
 pub mod resolve;
 pub mod rho_scan;
+pub mod runtime;
 pub mod value;
 pub mod wasm_lower;
 pub mod wasm_runtime;

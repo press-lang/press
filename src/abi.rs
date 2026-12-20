@@ -280,22 +280,16 @@ mod tests {
     }
 
     #[test]
-    fn wasm_and_worker_declare_shim_getters() {
+    fn wasm_aot_declares_its_shim_getter() {
         let specs = shim_specs();
         assert!(specs
             .iter()
-            .any(|s| s.language == "wasm" && s.getter == "press_shim_wasm"));
+            .any(|s| s.language == "wasm-aot" && s.getter == "press_shim_wasm_aot"));
         assert!(specs
             .iter()
-            .any(|s| s.language == "wat" && s.getter == "press_shim_wasm"));
-        assert!(specs
+            .any(|s| s.language == "wasmaot" && s.getter == "press_shim_wasm_aot"));
+        assert!(!specs
             .iter()
-            .any(|s| s.language == "worker" && s.getter == "press_shim_worker"));
-        assert!(specs
-            .iter()
-            .any(|s| s.language == "any" && s.getter == "press_shim_worker"));
-        assert!(specs
-            .iter()
-            .any(|s| s.language == "fallback" && s.getter == "press_shim_worker"));
+            .any(|s| s.language == "worker" || s.language == "any" || s.language == "fallback"));
     }
 }

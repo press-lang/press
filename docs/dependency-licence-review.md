@@ -54,45 +54,20 @@ Notes:
 |---|---|---|---|
 | `wasm-smith` | 0.264.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | **adopted (rev 15)** as a dev-dependency of the root `press` crate for the §21.5 fuzz gate (`tests/wasm_lower_test.rs`), now that the production §4 `wasm_lower` exists. Never linked into shipped binaries. In the root lock, so its texts are in `license/` like every root-lock crate. |
 | `wasmparser` | 0.264.0 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | **adopted (rev 15)** as a normal dependency of the root `press` crate (§18.2 stage 2: parse + validate in `src/wasm_lower.rs`). MIT/Apache election as above; in the root lock and `license/` tree. Its closure (`bitflags`/`hashbrown`/`indexmap`/`foldhash`/`semver`…) is MIT/Apache per the same scan. |
-| `wasmtime` | — (system C API for the wasm shim) | Apache-2.0 WITH LLVM-exception (upstream) | superseded: the wasm shim is now a Rust `staticlib` embedding the `wasmtime` crate — see "wasm-rs shim crate" below. The system-C-API path no longer exists. |
+| `wasmtime` | — | Apache-2.0 WITH LLVM-exception | removed with the old wasmtime shim crate; no wasmtime dependency remains in the root lock or shipped binaries. |
 
-## wasm-rs shim crate (§18.4, added after the press-rt review)
+## Old Rust shim crates (deleted)
 
-`src/backends/wasm` is a nested crate like `press-rt`: its `Cargo.lock`
-(115 packages incl. the root) is not part of the root press lock, so these
-crates do not enter press's generated `license/` tree; this section is
-their review record under the same §16.2 rules. `wasmtime` is a **real
-dependency** of the shipped `libpress_shim_wasm.a` (unlike the dev-only
-press-rt crates above): `rho build` compiles it into every binary that
-uses `steal( lib @ wasm )`. Features are trimmed to
-`runtime, cranelift, std, wat, anyhow, parallel-compilation` — no
-component-model, gc, threads, async, cache or profiling.
-
-Method: `cargo metadata` licence fields for the full 115-package closure,
-cross-checked against `src/backends/wasm/Cargo.lock`.
-
-| SPDX family | count | verdict |
-|---|---|---|
-| `MIT OR Apache-2.0` (+ spelling variants `MIT/Apache-2.0`, `Apache-2.0 / MIT`) | 62 | adopt — same dual family as the press tree |
-| `Apache-2.0` / `Apache-2.0 WITH LLVM-exception` (+ `OR MIT` variants) | 40 | adopt — wasmtime's own licence family; LLVM-exception covers LLVM-derived code |
-| `MIT` | 4 | adopt |
-| `Unlicense OR MIT` (`aho-corasick`, `memchr`, `regex-*`) | 3 | adopt — MIT elected |
-| `Zlib` | 1 | adopt |
-| `BSD-2-Clause OR MIT OR Apache-2.0` | 1 | adopt |
-| `(MIT OR Apache-2.0) AND Unicode-3.0` (`unicode-ident`) | 1 | adopt — Unicode-3.0 is a data licence, not copyleft |
-
-No package in the closure declares a licence outside these families; no
-package lacks a licence field. `*-sys` crates: `linux-raw-sys` (same class
-as already accepted in the press tree) and `windows-sys` (target-gated,
-not compiled on Linux). The remaining shim crates (`jvm-rs`, `lua-rs`,
-`node-rs`, `python-rs`, `ruby-rs`, `worker-rs`) declare **zero** external
-dependencies and need no review rows.
+The Rust shim crates that used to live under `src/backends/` (including the
+wasmtime shim) are deleted: every backend language now builds through the
+WASM lane and `wasm-aot`. The old `jvm-rs`, `lua-rs`, `node-rs`, `python-rs`,
+`ruby-rs` and `worker-rs` crates declared **zero** external dependencies and
+needed no review rows. The `src/backends/wasm-aot/` directory keeps only the
+static guest module used by the `wasm-aot` registry entry.
 
 ## Operating rule
 
-Any change to press-rt's dev-dependencies or to a `src/backends/*` crate's
-dependencies re-runs this review: re-read the
+Any change to press-rt's dev-dependencies re-runs this review: re-read the
 new closure from `cargo metadata`, confirm no copyleft election and no new
-unreviewed `*-sys`, and update this table. The root press lock/`license/`
-tree is unaffected unless a crate moves from dev-dependency of the nested
-crate into the root workspace.
+unreviewed `*-sys`, and update this table. Runtime downloads used by the host
+bridge are covered by `license/system/optional-shims.md`.

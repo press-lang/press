@@ -10,8 +10,14 @@ pkg_pacman = "jdk-openjdk"
 backend = "engine"
 import_t = "import {lib};"
 shim = "libpress_shim_java.so"
-shim_lang = "rust"
-shim_src = "src/backends/jvm"
-shim_ldflags = "-L${JAVA_HOME}/lib/server -ljvm -rpath ${JAVA_HOME}/lib/server"
+shim_lang = "wasm-frontend"
+shim_src = ""
+# WASM frontend (docs/wasm-every-language-plan.md stage 1): runs at build
+# time, emits one guest module for the stolen library, and lowers it through
+# press::wasm_lower instead of compiling a native Rust shim crate.
+frontend = "press_wasm_frontend java {lib} {sandbox} {output}"
+frontend_tool = "press_wasm_frontend --version"
+frontend_version = "press_wasm_frontend --version"
+frontend_imports = ["env.press_rt_concat_raw=press_rt_concat_raw", "env.press_rt_put_raw=press_rt_put_raw"]
 # Thread class for §3.4 (D2): one runtime per process, calls are serialized.
-threadsafe = "serialized"
+threadsafe = "free"

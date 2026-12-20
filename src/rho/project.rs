@@ -117,6 +117,57 @@ pub(super) fn write_press_index(root: &Path, entries: &[RhoEntry]) -> Result<(),
     Ok(())
 }
 
+/// Scan installed library sandboxes for member names and fill empty
+/// `pressINDEX` member lists. Hand-curated lists are never overwritten.
+pub(super) fn fill_press_index_members(
+    root: &Path,
+    store: &EnvironmentStore,
+    list: &RhoList,
+) -> Result<(), String> {
+    for (language, entries) in &list.languages {
+        let canonical = press::ecosystem::resolve_language(language)
+            .map(|def| def.key)
+            .unwrap_or_else(|_| language.clone());
+        let sandbox = store.language_dir(&canonical);
+        for entry in entries {
+            let members = press::bridge::scan_library_members(&canonical, &sandbox, &entry.library);
+            if members.is_empty() {
+                continue;
+            }
+            let mut dirs = vec![entry.language.clone()];
+            if canonical != entry.language {
+                dirs.push(canonical.clone());
+            }
+            for lang in dirs {
+                let lang_dir = root.join("pressINDEX").join(&lang);
+                fs::create_dir_all(&lang_dir)
+                    .map_err(|e| format!("failed to create {}: {e}", lang_dir.display()))?;
+                let path = lang_dir.join(format!("{}.json", entry.library));
+                let existing = fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+                let already = existing
+                    .as_ref()
+                    .and_then(|doc| doc.get("members").and_then(|m| m.as_array()))
+                    .is_some_and(|m| !m.is_empty());
+                if already {
+                    continue;
+                }
+                let doc = serde_json::json!({
+                    "library": entry.library,
+                    "language": lang,
+                    "members": members,
+                });
+                let text = serde_json::to_string_pretty(&doc)
+                    .map_err(|e| format!("failed to serialize index: {e}"))?;
+                fs::write(&path, text)
+                    .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Read the existing `rho.list`, if present and valid. A build keeps the
 /// user-set `binary` field across the regenerated dependency list.
 pub(super) fn read_existing_rho_list(root: &Path) -> Option<RhoList> {
@@ -143,9 +194,15 @@ pub(super) fn binary_name(list: &RhoList) -> Result<String, String> {
 }
 
 pub(super) fn write_rho_list(root: &Path, entries: &[RhoEntry]) -> Result<RhoList, String> {
-    let binary = read_existing_rho_list(root).and_then(|list| list.binary);
+    // Keep every user-owned field in `rho.list`: the output name, runtime
+    // pins and the native-bridge force list.
+    let existing = read_existing_rho_list(root);
     let mut list = RhoList::new();
-    list.binary = binary;
+    if let Some(existing) = existing {
+        list.binary = existing.binary;
+        list.runtimes = existing.runtimes;
+        list.bridge = existing.bridge;
+    }
     for e in entries {
         list.add(e.language.clone(), e.library.clone(), e.command.clone());
     }

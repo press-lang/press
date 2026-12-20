@@ -113,6 +113,50 @@ fn python_native_shim_supports_spawn() {
 }
 
 #[test]
+fn native_package_uses_the_automatic_host_bridge() {
+    let dir = temp_project("bridge");
+    let src = dir.join("pressSRC");
+    std::fs::write(
+        src.join("main.pressl"),
+        "steal( lib @ python \"true\" )\nprint(inc(1)@python)@python\n",
+    )
+    .unwrap();
+    let native_dir = dir.join(".rho/python/lib");
+    std::fs::create_dir_all(&native_dir).unwrap();
+    std::fs::write(native_dir.join("_speedups.so"), b"native").unwrap();
+    let rho = env!("CARGO_BIN_EXE_rho");
+    let bin_dir = Path::new(rho).parent().unwrap();
+    let path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let home = dir.join(".rho");
+    let build = Command::new(rho)
+        .args(["build"])
+        .current_dir(&dir)
+        .env("PATH", path)
+        .env("PRESS_RHO_HOME", &home)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(build.status.success(), "bridge build failed: {combined}");
+    assert!(
+        combined.contains("using host bridge for python:lib"),
+        "build did not tell the user about the bridge: {combined}"
+    );
+    let run = Command::new(dir.join("press")).output().expect("run binary");
+    assert!(run.status.success());
+    assert!(String::from_utf8_lossy(&run.stdout).contains('2'));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn fallback_frontend_refuses_non_empty_library() {
     let dir = temp_project("non_empty");
     let lib = dir.join("lib.lua");

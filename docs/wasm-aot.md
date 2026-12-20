@@ -3,8 +3,8 @@
 Production WASM→LLVM lowering (`press::wasm_lower`, revision 15). The
 spike reports (`wasm-llvm-spike.md`, `wasm-llvm-spike-2.md`) approved
 proceeding; this lane is the production implementation behind the
-`wasm-aot` registry backend. The wasmtime shim stays the default `wasm`
-backend and the correctness oracle.
+`wasm-aot` registry backend. Node's `WebAssembly` stays the differential
+oracle, and the old wasmtime shim has been deleted.
 
 ## Shape
 
@@ -39,20 +39,24 @@ structurally at `call_indirect`.
   single-memory rule; multi-memory rejected).
 - Proposals on: multi-value, sign-extension, saturating truncation,
   bulk memory/data segments (`memory.copy/fill/init`), reference-types
-  (funcref), extended const, SIMD lowered as LLVM vectors (splat, lane
-  extract/replace, shuffle, swizzle, bitwise/bitselect, integer/float
-  lane arithmetic/comparisons; remaining SIMD ops are named lower-stage
-  rejections), GC_TYPES *encoding* (rec groups of func types).
+  (funcref), extended const, and full SIMD: all 236 standard SIMD
+  operators lower (loads with splat/widen/zero/lane, stores with lane,
+  splat/extract/replace/shuffle/swizzle, bitmask/popcnt/all_true/
+  any_true, comparisons, integer lane arithmetic incl. saturating/
+  avgr/narrow/extend/extmul/pairwise/q15mulr/dot, float rounding/
+  min/max/pmin/pmax, all trunc-sat/convert/demote/promote forms), plus
+  GC_TYPES *encoding* (rec groups of func types).
 - Proposals off (validate stage): relaxed-SIMD, threads/shared memory,
   tail calls, multi-memory, exceptions, memory64, GC ops,
   function-references, component model, wide arithmetic. Struct/array
-  types and non-function imports are lower-stage rejections.
+  types and non-function imports are lower-stage rejections. Every
+  standard SIMD operator is now lowered; relaxed-SIMD stays a named
+  validate-stage rejection.
 - Imports: WASI p1 surface implemented in-module (`fd_*` file/fd calls,
   `path_*` filesystem calls, `sock_accept/recv/send/shutdown`, stdio,
-  clock/random, args/environ), each gated by the §21.1 capability
-  `wasi:<name>` (granted via the registry `capabilities` key, checked
-  with `LanguageDef::grants` semantics). Denied imports fail at
-  `stage: "capability"`. File calls resolve relative to a preopened fd 3:
+  clock/random, args/environ), with full host access (the old
+  capability gate is removed everywhere). File calls resolve relative
+  to a preopened fd 3:
   `rho build` bakes the language sandbox (`LowerOptions::preopen_dir`);
   standalone lowering defaults to `.` only when filesystem imports exist.
   Any other function import must be bound to a static runtime symbol via
@@ -73,21 +77,21 @@ structurally at `call_indirect`.
 - i32 results become press numbers; funcref results become null or
   the numeric func index. i64 results keep raw press_val bits
   (matching the wasmtime shim).
-- One guest instance per process (like every shim): `threadsafe =
-  "free"` in the registry keeps `spawn` rejection until per-instance
-  guests exist.
+- `spawn()` creates a fresh guest instance per thread for thread-safe
+  lanes (the registry `threadsafe = "free"` class). `none` lanes stay
+  rejected at compile time.
 
 ## Gates
 
 - `tests/wasm_lower_test.rs`: differential vs Node over arith/control/
-  floats/memory/tables/globals fixtures incl. trap cases; WASI
-  capability gate (denied without grant, `wasi-ok` on stdout with it);
+  floats/memory/tables/globals fixtures incl. trap cases, and the
+  `simd-ext` fixture covering the extended SIMD surface; full-host-access
+  WASI (`wasi-ok` on stdout without any grant);
   multi-result stub; unsupported-import-kind rejection; and the §21.5
   `wasm-smith` fuzz gate (400 seeds: lane-valid modules must lower to
   verified modules/objects or fail with a named stage).
 - Crossing row: `BENCH.md` revision-15 table (~5 ns vs ~0.29 µs for
   the wasmtime shim, same host/method) — adoption gate met, so
-  `wasm-aot` stays available as a selectable backend while `wasm`
-  (wasmtime) remains the default.
-- `press-test/pong/wasm-aot` covers the lane end-to-end through
-  `rho build` (strict) like every other registry language.
+  `wasm-aot` stays available as a selectable backend.
+- The per-language Pong builds cover the lane end-to-end through
+  `rho build` (strict), with no native shim object in the link line.

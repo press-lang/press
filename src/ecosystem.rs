@@ -41,13 +41,12 @@ pub struct LanguageDef {
     #[serde(default)]
     pub toolchain_packages: BTreeMap<String, String>,
 
-    /// Backend kind for the future shim (`engine` = embedded in-process,
-    /// `process` = persistent worker, `wasm` = wasmtime guest). Only `python`
-    /// names one today; the rest land with their Part 9 shims.
+    /// Legacy backend marker kept for old ecosystem TOMLs; the WASM lane is
+    /// the only build path now, so this field is informational.
     #[serde(default)]
     pub backend: Option<String>,
-    /// Import snippet template (`import {lib}`). Used when building an index file (via `rho build`) when an
-    /// `index` template exists; informational until Part 9.
+    /// Import snippet template (`import {lib}`). Used when building an index
+    /// file (via `rho build`) when an `index` template exists.
     #[serde(default)]
     pub import_t: Option<String>,
     /// Shim shared object name implementing `press_shim_<lang>`. The getter
@@ -64,10 +63,9 @@ pub struct LanguageDef {
     /// Extra linker flags needed by the shim runtime (`-lnode`, ...).
     #[serde(default)]
     pub shim_ldflags: Option<String>,
-    /// Shim implementation language (plan §18.4): `rust` (a cargo
-    /// `staticlib` crate whose directory is named by `shim_src`, e.g.
-    /// `src/backends/lua`) or `wasm-aot` (a guest `.wasm` file named by
-    /// `shim_src`, lowered at build time by `press::wasm_lower`, §4).
+    /// Shim implementation language (plan §18.4): `wasm-aot` (a guest `.wasm`
+    /// file named by `shim_src`, lowered at build time by
+    /// `press::wasm_lower`, §4).
     /// `wasm-frontend` runs a build-time frontend command to produce a
     /// `.wasm` module, then lowers it through the same WASM lane (plan
     /// docs/wasm-every-language-plan.md).
@@ -82,10 +80,9 @@ pub struct LanguageDef {
     /// stays the compile-time rejection in `codegen.rs` until D2 lands.
     #[serde(default)]
     pub threadsafe: Option<String>,
-    /// Capabilities granted to this language's guests (plan §21.1): strings
-    /// such as `"fs:read:<dir>"` or `"net"`. Absent/empty = no ambient
-    /// authority: file and network access stay off, and an unlisted
-    /// capability request fails with `stage: "capability"`.
+    /// Legacy capability declarations. Kept for registry compatibility and
+    /// ignored: guest modules get full host access (the WASI capability gate
+    /// was removed in docs/wasm-every-language-plan.md).
     #[serde(default)]
     pub capabilities: Vec<String>,
 
@@ -127,10 +124,8 @@ impl LanguageDef {
         self.threadsafe.as_deref().unwrap_or("none")
     }
 
-    /// Whether this language's guests hold `capability` (plan §21.1).
-    /// Matching is exact, or a prefix entry ending in `:*` covers the whole
-    /// family (`"fs:*"` grants `"fs:read:/tmp"`). An empty list grants
-    /// nothing: guests have no ambient authority.
+    /// Legacy capability check. Kept for callers of the old API; the lowerer
+    /// no longer consults it because guests have full host access.
     pub fn grants(&self, capability: &str) -> bool {
         self.capabilities.iter().any(|c| {
             c == capability
@@ -337,10 +332,7 @@ pub fn environment_languages() -> Vec<LanguageDef> {
         "lua.toml",
         "kotlin.toml",
         "csharp.toml",
-        "custom.toml",
-        "wasm.toml",
-        "wasm-aot.toml",
-        "worker.toml"
+        "wasm-aot.toml"
     )
 }
 
@@ -395,9 +387,10 @@ pub fn resolve_language_in(languages: &[LanguageDef], key: &str) -> Result<Langu
     if key == "." || key == ".." || key.contains('/') || key.contains('\\') {
         return Err("language name must not contain path separators".to_string());
     }
-    // `shims` is the shared compiled-shim directory in the store, and dot-names
-    // are hidden from the store listing, so neither can be a language environment.
-    if key == "shims" || key.starts_with('.') {
+    // `shims` is the shared compiled-shim directory in the store, `runtime`
+    // holds cached language runtimes, and dot-names are hidden from the store
+    // listing, so none of them can be a language environment.
+    if key == "shims" || key == "runtime" || key.starts_with('.') {
         return Err(format!(
             "language name '{}' is reserved for the press store; choose another name",
             key
@@ -467,6 +460,16 @@ pub struct RhoEntry {
     pub command: Option<String>,
 }
 
+/// A pinned language runtime recorded in `rho.list` (plan frontends and
+/// runtimes). Each record carries the upstream release URL and checksum, and
+/// is cached under `$HOME/.rho/runtime/<language>/<version>/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimePin {
+    pub version: String,
+    pub url: String,
+    pub sha256: String,
+}
+
 /// A project view written into `rho.list`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RhoList {
@@ -476,6 +479,13 @@ pub struct RhoList {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary: Option<String>,
     pub languages: std::collections::BTreeMap<String, Vec<RhoEntry>>,
+    /// Runtime pins keyed by language. `rho build` reads this on every build
+    /// and keeps user edits when it rewrites `rho.list`.
+    #[serde(default)]
+    pub runtimes: std::collections::BTreeMap<String, RuntimePin>,
+    /// `language:library` entries that force the native-package host bridge.
+    #[serde(default)]
+    pub bridge: Vec<String>,
 }
 
 impl RhoList {
@@ -483,6 +493,8 @@ impl RhoList {
         RhoList {
             binary: None,
             languages: std::collections::BTreeMap::new(),
+            runtimes: std::collections::BTreeMap::new(),
+            bridge: Vec::new(),
         }
     }
 
@@ -495,6 +507,19 @@ impl RhoList {
                 library,
                 command,
             });
+    }
+
+    /// True when `language:library` is listed in the `bridge` force list.
+    pub fn bridge_requested(&self, language: &str, library: &str) -> bool {
+        self.bridge.iter().any(|entry| {
+            entry == &format!("{language}:{library}")
+                || entry == library
+        })
+    }
+
+    /// Runtime pin for a language, if any.
+    pub fn runtime_pin(&self, language: &str) -> Option<&RuntimePin> {
+        self.runtimes.get(language)
     }
 }
 

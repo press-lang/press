@@ -222,8 +222,8 @@ fn registry_toml_alias_resolves_without_rust_changes() {
     )
     .unwrap();
     let registry = press::ecosystem::load_registry_from_dir(&dir).unwrap();
-    // Fixture extends the 19 built-ins.
-    assert!(registry.len() >= 20);
+    // Fixture extends the 17 built-ins.
+    assert!(registry.len() >= 18);
     let def = press::ecosystem::resolve_language_in(&registry, "qx").unwrap();
     assert_eq!(def.key, "quux");
     assert_eq!(def.name, "Quux");
@@ -237,10 +237,22 @@ fn registry_toml_alias_resolves_without_rust_changes() {
 
 #[test]
 fn builtin_registry_matches_toml_sources() {
-    // The compiled default registry is exactly the 20 embedded TOML files:
-    // no per-language Rust constructors remain.
+    // The compiled default registry is exactly the 17 embedded TOML files:
+    // no per-language Rust constructors remain, and worker/custom/wasm are gone.
     let registry = press::ecosystem::environment_languages();
-    assert_eq!(registry.len(), 20);
+    assert_eq!(registry.len(), 17);
+    for removed in ["worker", "custom", "wasm"] {
+        assert!(
+            !registry.iter().any(|d| d.key == removed),
+            "removed language {removed} is still registered"
+        );
+    }
+    for alias in ["any", "fallback"] {
+        assert!(
+            !registry.iter().any(|d| d.aliases.iter().any(|a| a == alias)),
+            "removed alias {alias} is still registered"
+        );
+    }
     let py = press::ecosystem::resolve_language_in(&registry, "py").unwrap();
     assert_eq!(py.key, "python");
     assert!(py.aliases.contains(&"py3".to_string()));

@@ -95,6 +95,8 @@ fn run_wasm_frontend(
     root: &Path,
     shim: &ShimBuild,
     store: &EnvironmentStore,
+    bridge_forced: bool,
+    members: &str,
 ) -> Result<Vec<u8>, String> {
     let def = &shim.def;
     let template = def
@@ -137,13 +139,16 @@ fn run_wasm_frontend(
         "running {} frontend: {}",
         def.key, command
     ));
+    let mut frontend = Command::new("sh");
+    frontend.arg("-c").arg(&command).current_dir(root);
+    if bridge_forced {
+        frontend.env("PRESS_WASM_BRIDGE", "1");
+    }
+    if !members.is_empty() {
+        frontend.env("PRESS_WASM_MEMBERS", members);
+    }
     let status = progress
-        .run(
-            Command::new("sh")
-                .arg("-c")
-                .arg(&command)
-                .current_dir(root),
-        )
+        .run(&mut frontend)
         .map_err(|e| format!("frontend failed to start for {}: {}", def.key, e))?;
     if !status.success() {
         let _ = fs::remove_file(&output);
@@ -164,27 +169,39 @@ fn run_wasm_frontend(
     bytes
 }
 
-/// Build (or reuse) the one shared runtime object linked once per executable
-/// when any WASM-lane module is present. It has no language runtime; it only
-/// provides the fixed host-import/drive symbols (plan stage 4).
-pub(crate) fn build_wasm_runtime(progress: &rho_ui::Progress) -> Result<PathBuf, String> {
+/// Build (or reuse) the one shared runtime object for a language (or the
+/// generic object for wasm-aot). `None` emits the unsuffixed generic object.
+pub(crate) fn build_wasm_runtime(
+    progress: &rho_ui::Progress,
+    language: Option<&str>,
+) -> Result<PathBuf, String> {
     let store = EnvironmentStore::from_env();
     let out_dir = store.shims_dir();
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("cannot create {}: {}", out_dir.display(), e))?;
-    let digest = sha256_of_parts(&[press::wasm_runtime::RUNTIME_VERSION.as_bytes()])?;
+    let label = language
+        .map(|l| press::bridge::symbol_part(l))
+        .unwrap_or_else(|| "generic".to_string());
+    let mut digest_parts: Vec<&[u8]> = vec![
+        press::wasm_runtime::RUNTIME_VERSION.as_bytes(),
+        label.as_bytes(),
+    ];
+    if let Some(lang) = language {
+        digest_parts.push(lang.as_bytes());
+    }
+    let digest = sha256_of_parts(&digest_parts)?;
     let short: String = digest.chars().take(16).collect();
-    let object = out_dir.join(format!("press_wasm_runtime.{short}.o"));
+    let object = out_dir.join(format!("press_wasm_runtime_{label}.{short}.o"));
     if object.is_file() && shim_object_intact(&object) {
         return Ok(object);
     }
     let counter = BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temporary = out_dir.join(format!(
-        ".press_wasm_runtime.{}.{}.o",
+        ".press_wasm_runtime_{label}.{}.{}.o",
         std::process::id(),
         counter
     ));
-    press::wasm_runtime::emit_runtime_object(&temporary)?;
+    press::wasm_runtime::emit_runtime_object_for(&temporary, language)?;
     let built = fs::read(&temporary)
         .map_err(|e| format!("cannot read built wasm runtime: {e}"))?;
     let recorded = sha256_of_parts(&[built.as_slice()])?;
@@ -203,18 +220,443 @@ pub(crate) fn build_wasm_runtime(progress: &rho_ui::Progress) -> Result<PathBuf,
     Ok(object)
 }
 
-/// Compile one shim to a localized object file. Only its getter stays global;
-/// everything else is hidden and localized so two shims cannot collide.
+/// Run the registry frontend for exactly one library and return the produced
+/// `.wasm` bytes. `member_sigs` carries scanned arities so member exports use
+/// the right wasm signature.
+fn run_frontend_one(
+    progress: &rho_ui::Progress,
+    root: &Path,
+    shim: &ShimBuild,
+    store: &EnvironmentStore,
+    library: &str,
+    bridge_forced: bool,
+    member_sigs: &[(String, usize)],
+) -> Result<Vec<u8>, String> {
+    let def = &shim.def;
+    let template = def
+        .frontend
+        .as_deref()
+        .ok_or_else(|| format!("language '{}' has no frontend command", def.key))?;
+    let part = press::bridge::symbol_part(library);
+    let output = store.shims_dir().join(format!(
+        ".frontend-{}-{}-{}.wasm",
+        def.key,
+        part,
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&output);
+    let sandbox = store.language_dir(&def.key);
+    let quote = |s: &str| -> String {
+        let mut out = String::from("'");
+        for b in s.bytes() {
+            if b == b'\'' {
+                out.push('\'');
+                out.push('\'');
+            } else {
+                out.push(b as char);
+            }
+        }
+        out.push('\'');
+        out
+    };
+    let command = template
+        .replace("{lib}", &quote(library))
+        .replace("{sandbox}", &quote(&sandbox.display().to_string()))
+        .replace("{output}", &quote(&output.display().to_string()))
+        .replace("{language}", &quote(&def.key))
+        .replace("{root}", &quote(&root.display().to_string()));
+    progress.log(format!("running {} frontend: {}", def.key, command));
+    let mut frontend = Command::new("sh");
+    frontend.arg("-c").arg(&command).current_dir(root);
+    if bridge_forced {
+        frontend.env("PRESS_WASM_BRIDGE", "1");
+    }
+    let names: Vec<String> = member_sigs.iter().map(|(n, _)| n.clone()).collect();
+    if !names.is_empty() {
+        frontend.env("PRESS_WASM_MEMBERS", names.join(","));
+        let sigs: Vec<String> = member_sigs
+            .iter()
+            .map(|(n, a)| format!("{n}:{a}"))
+            .collect();
+        frontend.env("PRESS_WASM_MEMBER_SIGS", sigs.join(","));
+    }
+    let status = progress
+        .run(&mut frontend)
+        .map_err(|e| format!("frontend failed to start for {}: {}", def.key, e))?;
+    if !status.success() {
+        let _ = fs::remove_file(&output);
+        return Err(format!(
+            "frontend command failed for {}: {}",
+            def.key, command
+        ));
+    }
+    let bytes = fs::read(&output).map_err(|e| {
+        format!(
+            "frontend for {} did not produce {}: {}",
+            def.key,
+            output.display(),
+            e
+        )
+    });
+    let _ = fs::remove_file(&output);
+    bytes
+}
+
+/// Build per-library objects for one wasm-frontend language, plus an
+/// aggregate getter object whose descriptor lists every library's members.
+fn build_wasm_frontend_shim(
+    progress: &rho_ui::Progress,
+    root: &Path,
+    shim: &ShimBuild,
+) -> Result<Vec<PathBuf>, String> {
+    let def = &shim.def;
+    let getter = &shim.getter;
+    let store = EnvironmentStore::from_env();
+    let out_dir = store.shims_dir();
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("cannot create {}: {}", out_dir.display(), e))?;
+    let sandbox = store.language_dir(&def.key);
+    let native = press::bridge::native_files(&def.key, &sandbox);
+    let dump_ir = std::env::var_os("PRESS_WASM_DUMP_IR").is_some_and(|v| {
+        let v = v.to_string_lossy();
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    });
+    let frontend_version = frontend_version_string(def)?;
+    let frontend_cmd = def.frontend.clone().unwrap_or_default();
+    let lane_version = press::wasm_lower::LOWERING_VERSION.to_string();
+    let baked_sandbox = fs::canonicalize(&sandbox).unwrap_or_else(|_| sandbox.clone());
+
+    let mut objects: Vec<PathBuf> = Vec::new();
+    let mut aggregate_entries: Vec<(String, String)> = Vec::new();
+    let mut aggregate_inits: Vec<String> = Vec::new();
+    let mut aggregate_finis: Vec<String> = Vec::new();
+    let mut logged_loader = false;
+    let mut seen_libraries: HashSet<String> = HashSet::new();
+
+    for entry in &shim.entries {
+        let library = &entry.library;
+        if !seen_libraries.insert(library.clone()) {
+            continue;
+        }
+        let requested = shim.bridge.iter().any(|b| {
+            b == &press::bridge::bridge_key(&def.key, library) || b == library
+        });
+        let library_native: Vec<String> = native
+            .iter()
+            .filter(|p| {
+                let p = p.as_str();
+                p == library
+                    || p.starts_with(&format!("{library}/"))
+                    || p.contains(&format!("/{library}/"))
+                    || p.contains(library)
+            })
+            .cloned()
+            .collect();
+        let forced_bridge = requested || !library_native.is_empty();
+        if forced_bridge {
+            let reason = if requested {
+                "forced by rho.list bridge".to_string()
+            } else {
+                format!("native files: {}", library_native.join(", "))
+            };
+            progress.log(format!(
+                "using host bridge for {}:{} ({})",
+                def.key, library, reason
+            ));
+            if !logged_loader {
+                let loader = press::bridge::loader_script(&def.key);
+                progress.log(format!(
+                    "host bridge loader for {} ready ({} bytes)",
+                    def.key,
+                    loader.len()
+                ));
+                logged_loader = true;
+            }
+        }
+
+        // Member list: hand-curated pressINDEX entries first, then the source
+        // scan; arities come from the scanner (default 2).
+        let mut members: Vec<String> = Vec::new();
+        let index = root
+            .join("pressINDEX")
+            .join(&def.key)
+            .join(format!("{}.json", library));
+        if let Ok(text) = fs::read_to_string(&index) {
+            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(list) = doc.get("members").and_then(|m| m.as_array()) {
+                    for m in list {
+                        if let Some(name) = m.as_str() {
+                            if !members.iter().any(|n| n == name) {
+                                members.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let scanned = press::bridge::scan_library_arities(&def.key, &sandbox, library);
+        if members.is_empty() {
+            members = scanned.iter().map(|(n, _)| n.clone()).collect();
+        }
+        let mut member_sigs: Vec<(String, usize)> = Vec::new();
+        for name in &members {
+            let arity = scanned
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, a)| *a)
+                .unwrap_or(2);
+            member_sigs.push((name.clone(), arity));
+        }
+        member_sigs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let wasm = run_frontend_one(
+            progress,
+            root,
+            shim,
+            &store,
+            library,
+            forced_bridge,
+            &member_sigs,
+        )?;
+
+        let lib_part = press::bridge::symbol_part(library);
+        let lib_getter = format!("{getter}__{lib_part}");
+        let prefix = format!("press_{}_{}", press::bridge::symbol_part(&def.key), lib_part);
+        let support_sym = press::bridge::support_symbol(&def.key, library);
+        let members_key: String = member_sigs
+            .iter()
+            .map(|(n, a)| format!("{n}:{a}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let digest = sha256_of_parts(&[
+            lib_getter.as_bytes(),
+            shim.runtime_version.as_bytes(),
+            members_key.as_bytes(),
+            &[forced_bridge as u8],
+            &[(def.thread_class() == "free") as u8],
+            frontend_cmd.as_bytes(),
+            frontend_version.as_bytes(),
+            &wasm,
+            lane_version.as_bytes(),
+            def.shim_lang.as_deref().unwrap_or("").as_bytes(),
+            support_sym.as_bytes(),
+            &[dump_ir as u8],
+        ])?;
+        let short: String = digest.chars().take(16).collect();
+        let object = out_dir.join(format!("{lib_getter}.{short}.o"));
+        let lib_object = if object.is_file() && shim_object_intact(&object) {
+            progress.log(format!("shim {} up to date ({})", lib_getter, object.display()));
+            object
+        } else {
+            let counter = BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let temporary = out_dir.join(format!(
+                ".{}.{}.{}.o",
+                lib_getter,
+                std::process::id(),
+                counter
+            ));
+            progress.step(format!("Validate wasm-frontend guest ({library})"), || {
+                press::wasm_lower::validate_lane(&wasm).map_err(|e| e.to_string())
+            })?;
+            let mut opts = press::wasm_lower::LowerOptions::default();
+            opts.language = def.key.clone();
+            opts.module_name = format!("press-{}-{lib_part}", def.key);
+            opts.getter = lib_getter.clone();
+            opts.symbol_prefix = prefix.clone();
+            opts.capabilities = def.capabilities.clone();
+            opts.preopen_dir = Some(baked_sandbox.display().to_string());
+            for binding in &def.frontend_imports {
+                let (imp, symbol) = binding.split_once('=').ok_or_else(|| {
+                    format!(
+                        "language '{}' frontend_imports entry `{}` must be `module.name=symbol`",
+                        def.key, binding
+                    )
+                })?;
+                let (module, name) = imp.split_once('.').ok_or_else(|| {
+                    format!(
+                        "language '{}' frontend_imports entry `{}` must be `module.name=symbol`",
+                        def.key, binding
+                    )
+                })?;
+                let symbol = symbol.trim();
+                let bound = if symbol.starts_with("press_") {
+                    press::wasm_runtime::scoped_symbol(symbol, &def.key)
+                } else {
+                    symbol.to_string()
+                };
+                opts.bind_host_import(module.trim(), name.trim(), &bound);
+            }
+            if forced_bridge {
+                opts.bind_host_import("env", "press_bridge_call", &support_sym);
+            }
+            opts.dump_ir = dump_ir;
+            opts.per_thread = def.thread_class() == "free";
+            progress.step(format!("Lower wasm-frontend guest ({library})"), || {
+                press::wasm_lower::lower_to_object(&wasm, &opts, &temporary)
+                    .map_err(|e| e.to_string())
+            })?;
+            let built = fs::read(&temporary)
+                .map_err(|e| format!("cannot read built shim {lib_getter}: {e}"))?;
+            let recorded = sha256_of_parts(&[built.as_slice()])?;
+            let digest_tmp = out_dir.join(format!(
+                ".{lib_getter}.{}.{}.sha256",
+                std::process::id(),
+                counter
+            ));
+            fs::write(&digest_tmp, format!("{recorded}\n"))
+                .map_err(|e| format!("cannot record digest for {lib_getter}: {e}"))?;
+            let _ = fs::rename(&digest_tmp, shim_digest_path(&object));
+            fs::rename(&temporary, &object)
+                .map_err(|e| format!("failed to publish shim {lib_getter}: {e}"))?;
+            if dump_ir {
+                let src_ll = temporary.with_extension("ll");
+                let dst_ll = object.with_extension("ll");
+                if src_ll.is_file() {
+                    let _ = fs::rename(&src_ll, &dst_ll);
+                }
+            }
+            progress.log(format!("built shim {lib_getter} -> {}", object.display()));
+            object
+        };
+        objects.push(lib_object);
+
+        if forced_bridge {
+            let base = format!("press_bridge_{}_{}.o", press::bridge::symbol_part(&def.key), lib_part);
+            let support_digest = sha256_of_parts(&[
+                def.key.as_bytes(),
+                library.as_bytes(),
+                members_key.as_bytes(),
+                baked_sandbox.display().to_string().as_bytes(),
+                b"bridge-support-v3",
+            ])?;
+            let sshort: String = support_digest.chars().take(16).collect();
+            let support_obj = out_dir.join(format!("{}.{}.o", base.trim_end_matches(".o"), sshort));
+            if !(support_obj.is_file() && shim_object_intact(&support_obj)) {
+                let counter = BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp = out_dir.join(format!(
+                    ".{}.{}.{}.o",
+                    base.trim_end_matches(".o"),
+                    std::process::id(),
+                    counter
+                ));
+                progress.step(format!("Build bridge support ({library})"), || {
+                    press::bridge::emit_bridge_support_object(
+                        &tmp,
+                        &def.key,
+                        library,
+                        &baked_sandbox,
+                        &member_sigs,
+                    )
+                })?;
+                let built = fs::read(&tmp)
+                    .map_err(|e| format!("cannot read bridge support for {library}: {e}"))?;
+                let recorded = sha256_of_parts(&[built.as_slice()])?;
+                let dt = out_dir.join(format!(
+                    ".bridge_{}.{}.{}.sha256",
+                    lib_part,
+                    std::process::id(),
+                    counter
+                ));
+                fs::write(&dt, format!("{recorded}\n"))
+                    .map_err(|e| format!("cannot record bridge digest: {e}"))?;
+                let _ = fs::rename(&dt, shim_digest_path(&support_obj));
+                fs::rename(&tmp, &support_obj)
+                    .map_err(|e| format!("failed to publish bridge support: {e}"))?;
+            }
+            objects.push(support_obj);
+        }
+
+        let export_names = press::bridge::guest_export_names(
+            &member_sigs.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        );
+        for name in export_names {
+            if aggregate_entries.iter().any(|(n, _)| n == &name) {
+                continue;
+            }
+            aggregate_entries.push((
+                name.clone(),
+                format!(
+                    "{prefix}$entry_{}",
+                    press::bridge::symbol_part(&name)
+                ),
+            ));
+        }
+        aggregate_inits.push(format!("{prefix}$shim_init"));
+        aggregate_finis.push(format!("{prefix}$shim_fini"));
+    }
+
+    // Aggregate getter object: the one visible `press_shim_<lang>()` symbol.
+    let mut aggregate_key = String::new();
+    for (name, sym) in &aggregate_entries {
+        aggregate_key.push_str(name);
+        aggregate_key.push(':');
+        aggregate_key.push_str(sym);
+        aggregate_key.push('\n');
+    }
+    for sym in &aggregate_inits {
+        aggregate_key.push_str(sym);
+        aggregate_key.push('\n');
+    }
+    let agg_digest = sha256_of_parts(&[
+        getter.as_bytes(),
+        def.key.as_bytes(),
+        aggregate_key.as_bytes(),
+        lane_version.as_bytes(),
+        b"aggregate-getter-v2",
+    ])?;
+    let ashort: String = agg_digest.chars().take(16).collect();
+    let agg_obj = out_dir.join(format!("{getter}.{ashort}.o"));
+    if !(agg_obj.is_file() && shim_object_intact(&agg_obj)) {
+        let counter = BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = out_dir.join(format!(
+            ".{getter}.{}.{}.o",
+            std::process::id(),
+            counter
+        ));
+        progress.step(format!("Build {} getter", getter), || {
+            press::wasm_lower::emit_aggregate_getter_object(
+                &tmp,
+                &def.key,
+                getter,
+                &aggregate_entries,
+                &aggregate_inits,
+                &aggregate_finis,
+            )
+            .map_err(|e| e.to_string())
+        })?;
+        let built = fs::read(&tmp).map_err(|e| format!("cannot read aggregate getter: {e}"))?;
+        let recorded = sha256_of_parts(&[built.as_slice()])?;
+        let dt = out_dir.join(format!(
+            ".{getter}.{}.{}.sha256",
+            std::process::id(),
+            counter
+        ));
+        fs::write(&dt, format!("{recorded}\n"))
+            .map_err(|e| format!("cannot record getter digest: {e}"))?;
+        let _ = fs::rename(&dt, shim_digest_path(&agg_obj));
+        fs::rename(&tmp, &agg_obj)
+            .map_err(|e| format!("failed to publish aggregate getter: {e}"))?;
+        progress.log(format!("built aggregate getter {getter} -> {}", agg_obj.display()));
+    }
+    objects.push(agg_obj);
+    Ok(objects)
+}
+
+/// Compile one shim to localized object file(s). Only the getter(s) stay
+/// visible; everything else is hidden so two shims cannot collide.
 pub(crate) fn build_shim(
     progress: &rho_ui::Progress,
     root: &Path,
     shim: &ShimBuild,
-) -> Result<PathBuf, String> {
+) -> Result<Vec<PathBuf>, String> {
     let getter = &shim.getter;
     let def = &shim.def;
     let is_rust = def.shim_lang.as_deref() == Some("rust");
     let is_wasm_aot = def.shim_lang.as_deref() == Some("wasm-aot");
     let is_wasm_frontend = def.shim_lang.as_deref() == Some("wasm-frontend");
+    if is_wasm_frontend {
+        return build_wasm_frontend_shim(progress, root, shim);
+    }
 
     let source = if is_wasm_frontend {
         None
@@ -245,11 +687,76 @@ pub(crate) fn build_shim(
         let v = v.to_string_lossy();
         v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
     });
+    // Native-package bridge (docs/wasm-every-language-plan.md): a package
+    // with native files, or one listed in rho.list `bridge`, runs through the
+    // host bridge. Tell the user when the bridge is used.
+    let sandbox = store.language_dir(&def.key);
+    let mut forced_bridge = false;
+    let mut bridge_notes = Vec::new();
+    let mut member_lists = Vec::new();
+    for entry in &shim.entries {
+        let native = press::bridge::native_files(&def.key, &sandbox);
+        let requested = shim.bridge.iter().any(|b| {
+            b == &press::bridge::bridge_key(&def.key, &entry.library)
+                || b == &entry.library
+        });
+        if !native.is_empty() || requested {
+            forced_bridge = true;
+            let reason = if requested {
+                "forced by rho.list bridge".to_string()
+            } else {
+                format!("native files: {}", native.join(", "))
+            };
+            bridge_notes.push(format!(
+                "using host bridge for {}:{} ({})",
+                def.key, entry.library, reason
+            ));
+        }
+        let index = root
+            .join("pressINDEX")
+            .join(&def.key)
+            .join(format!("{}.json", entry.library));
+        if let Ok(text) = fs::read_to_string(&index) {
+            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(members) = doc.get("members").and_then(|m| m.as_array()) {
+                    let names: Vec<String> = members
+                        .iter()
+                        .filter_map(|m| m.as_str().map(str::to_string))
+                        .collect();
+                    if !names.is_empty() {
+                        member_lists.extend(names);
+                    }
+                }
+            }
+        }
+    }
+    for note in &bridge_notes {
+        progress.log(note.clone());
+    }
+    if forced_bridge {
+        // Keep the embedded loader script in the `rho` binary and make the
+        // bridge decision visible in the build log.
+        let loader = press::bridge::loader_script(&def.key);
+        progress.log(format!(
+            "host bridge loader for {} ready ({} bytes)",
+            def.key,
+            loader.len()
+        ));
+    }
+    let members = member_lists.join(",");
+
     // Frontend-driven WASM builds (docs/wasm-every-language-plan.md): run the
     // build-time frontend before the cache lookup so its output hash joins the
     // cache key. A cache hit still skips validate/lower/emit.
     let frontend_wasm = if is_wasm_frontend && def.frontend.is_some() {
-        Some(run_wasm_frontend(progress, root, shim, &store)?)
+        Some(run_wasm_frontend(
+            progress,
+            root,
+            shim,
+            &store,
+            forced_bridge,
+            &members,
+        )?)
     } else {
         None
     };
@@ -365,6 +872,9 @@ pub(crate) fn build_shim(
 
     let digest = sha256_of_parts(&[
         getter.as_bytes(),
+        shim.runtime_version.as_bytes(),
+        members.as_bytes(),
+        &[forced_bridge as u8],
         &source_bytes,
         &header_bytes,
         cxx.as_bytes(),
@@ -385,7 +895,7 @@ pub(crate) fn build_shim(
     if object.is_file() {
         if shim_object_intact(&object) {
             progress.log(format!("shim {} up to date ({})", getter, object.display()));
-            return Ok(object);
+            return Ok(vec![object]);
         }
         // A bit-flipped, truncated or unrecorded object must never be linked.
         progress.log(format!(
@@ -499,6 +1009,7 @@ pub(crate) fn build_shim(
             opts.bind_host_import(module.trim(), name.trim(), symbol.trim());
         }
         opts.dump_ir = dump_ir;
+        opts.per_thread = def.thread_class() == "free";
         progress.step(format!("Lower {label} guest"), || {
             press::wasm_lower::lower_to_object(&wasm_bytes, &opts, &temporary)
                 .map_err(|e| e.to_string())
@@ -552,5 +1063,5 @@ pub(crate) fn build_shim(
         }
     }
     progress.log(format!("built shim {} -> {}", getter, object.display()));
-    Ok(object)
+    Ok(vec![object])
 }

@@ -19,6 +19,8 @@ const MANIFEST_FILE: &str = ".rho-environment.json";
 const LOCK_DIR: &str = ".lock";
 const INSTALL_LOCK_FILE: &str = ".install.lock";
 const SHIMS_DIR: &str = "shims";
+/// Directory holding cached language runtimes (`runtime/<language>/<version>/`).
+const RUNTIME_DIR: &str = "runtime";
 /// Directory holding installed plugins. Like `shims` it is not a language
 /// environment, so it must stay out of every store listing.
 pub const PLUGINS_DIR: &str = "plugins";
@@ -68,6 +70,16 @@ impl EnvironmentStore {
     /// Directory containing compiled language shims.
     pub fn shims_dir(&self) -> PathBuf {
         self.root.join(SHIMS_DIR)
+    }
+
+    /// Root of the cached language runtimes: `runtime/<language>/<version>/`.
+    pub fn runtime_dir(&self, language: &str, version: &str) -> PathBuf {
+        self.root.join(RUNTIME_DIR).join(language).join(version)
+    }
+
+    /// True when the pinned runtime version is present in the shared cache.
+    pub fn has_runtime(&self, language: &str, version: &str) -> bool {
+        self.runtime_dir(language, version).is_dir()
     }
 
     /// Root of the installed-plugin tree: `plugins/<tag>/<version>/`.
@@ -274,7 +286,7 @@ pub struct InstallLock {
 /// Dot-directories, the shared `shims` directory, and the `plugins` tree are
 /// not.
 fn is_environment_name(name: &str) -> bool {
-    !name.starts_with('.') && name != SHIMS_DIR && name != PLUGINS_DIR
+    !name.starts_with('.') && name != SHIMS_DIR && name != PLUGINS_DIR && name != RUNTIME_DIR
 }
 
 /// Make a path absolute against the current directory, resolving symlinks

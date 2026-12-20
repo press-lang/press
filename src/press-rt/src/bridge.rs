@@ -1,0 +1,506 @@
+//! Native-package host bridge linked into every binary that has a bridged
+//! library (docs/wasm-every-language-plan.md). One persistent host process per
+//! language serves calls on the main thread; a spawned thread uses a
+//! short-lived process of its own.
+
+use crate::bridge_scripts;
+use crate::sys::{atexit, c_str};
+use crate::value::{
+    encode, error_value, is_number, tag_of, press_val, TAG_BOOL_FALSE, TAG_BOOL_TRUE, TAG_NULL,
+    TAG_STR,
+};
+use std::collections::HashMap;
+use std::ffi::c_char;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+struct HostProcess {
+    language: String,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+fn bridges() -> &'static Mutex<HashMap<String, HostProcess>> {
+    static MAP: OnceLock<Mutex<HashMap<String, HostProcess>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static CLEANUP_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn cleanup() {
+    if let Ok(mut map) = bridges().lock() {
+        for (_, mut host) in map.drain() {
+            let _ = host.child.kill();
+            let _ = host.child.wait();
+        }
+    }
+}
+
+fn start_host(language: &str, sandbox: &str) -> Result<HostProcess, String> {
+    let script = bridge_scripts::loader_script(language);
+    if script.is_empty() {
+        return Err(format!("no loader script for {language}"));
+    }
+    let (program, flags) = bridge_scripts::bridge_interpreter(language)
+        .ok_or_else(|| format!("no host interpreter for {language}"))?;
+    let mut command = Command::new(program);
+    command
+        .args(flags)
+        .arg(&script)
+        .current_dir(sandbox)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot start {program}: {e}"))?;
+    let stdin = child.stdin.take().ok_or("host process has no stdin")?;
+    let stdout = child.stdout.take().ok_or("host process has no stdout")?;
+    Ok(HostProcess {
+        language: language.to_string(),
+        child,
+        stdin,
+        stdout: BufReader::new(stdout),
+    })
+}
+
+fn close_host(mut host: HostProcess) {
+    let _ = host.child.kill();
+    let _ = host.child.wait();
+}
+
+fn call_host(
+    host: &mut HostProcess,
+    library: &str,
+    function: &str,
+    args: &[Json],
+) -> Result<Json, String> {
+    let mut line = String::from("{\"library\":");
+    push_json_string(&mut line, library);
+    line.push_str(",\"fn\":");
+    push_json_string(&mut line, function);
+    line.push_str(",\"args\":[");
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            line.push(',');
+        }
+        push_json(&mut line, arg);
+    }
+    line.push_str("]}");
+    writeln!(host.stdin, "{line}").map_err(|e| format!("write failed: {e}"))?;
+    host.stdin
+        .flush()
+        .map_err(|e| format!("flush failed: {e}"))?;
+    let mut reply = String::new();
+    let n = host
+        .stdout
+        .read_line(&mut reply)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if n == 0 {
+        return Err(format!("host process for {} exited", host.language));
+    }
+    let mut parser = Parser {
+        bytes: reply.trim().as_bytes(),
+        pos: 0,
+    };
+    let value = parser
+        .parse_value()
+        .map_err(|e| format!("bad reply: {e}"))?;
+    let Json::Object(fields) = value else {
+        return Err("bad reply: not an object".to_string());
+    };
+    let ok = fields
+        .iter()
+        .find(|(k, _)| k == "ok")
+        .map(|(_, v)| matches!(v, Json::Bool(true)))
+        .unwrap_or(false);
+    if ok {
+        Ok(fields
+            .iter()
+            .find(|(k, _)| k == "value")
+            .map(|(_, v)| v.clone())
+            .unwrap_or(Json::Null))
+    } else {
+        let msg = fields
+            .iter()
+            .find(|(k, _)| k == "error")
+            .map(|(_, v)| match v {
+                Json::Str(s) => s.clone(),
+                _ => "host call failed".to_string(),
+            })
+            .unwrap_or_else(|| "host call failed".to_string());
+        Err(msg)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Json {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Str(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+fn push_json_string(out: &mut String, value: &str) {
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_json(out: &mut String, value: &Json) {
+    match value {
+        Json::Null => out.push_str("null"),
+        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Json::Number(n) => {
+            if n.is_finite() {
+                out.push_str(&format!("{n}"));
+            } else {
+                out.push_str("null");
+            }
+        }
+        Json::Str(s) => push_json_string(out, s),
+        Json::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_json(out, item);
+            }
+            out.push(']');
+        }
+        Json::Object(fields) => {
+            out.push('{');
+            for (i, (k, v)) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_json_string(out, k);
+                out.push(':');
+                push_json(out, v);
+            }
+            out.push('}');
+        }
+    }
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+    fn parse_value(&mut self) -> Result<Json, String> {
+        self.skip_ws();
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return Err("unexpected end".to_string());
+        };
+        match b {
+            b'"' => self.parse_string().map(Json::Str),
+            b'{' => {
+                self.pos += 1;
+                let mut fields = Vec::new();
+                self.skip_ws();
+                if self.bytes.get(self.pos) == Some(&b'}') {
+                    self.pos += 1;
+                    return Ok(Json::Object(fields));
+                }
+                loop {
+                    self.skip_ws();
+                    let key = self.parse_string()?;
+                    self.skip_ws();
+                    if self.bytes.get(self.pos) != Some(&b':') {
+                        return Err("expected ':'".to_string());
+                    }
+                    self.pos += 1;
+                    let value = self.parse_value()?;
+                    fields.push((key, value));
+                    self.skip_ws();
+                    match self.bytes.get(self.pos) {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            break;
+                        }
+                        _ => return Err("expected ',' or '}'".to_string()),
+                    }
+                }
+                Ok(Json::Object(fields))
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                self.skip_ws();
+                if self.bytes.get(self.pos) == Some(&b']') {
+                    self.pos += 1;
+                    return Ok(Json::Array(items));
+                }
+                loop {
+                    items.push(self.parse_value()?);
+                    self.skip_ws();
+                    match self.bytes.get(self.pos) {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            break;
+                        }
+                        _ => return Err("expected ',' or ']'".to_string()),
+                    }
+                }
+                Ok(Json::Array(items))
+            }
+            b't' if self.bytes[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Ok(Json::Bool(true))
+            }
+            b'f' if self.bytes[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Ok(Json::Bool(false))
+            }
+            b'n' if self.bytes[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Ok(Json::Null)
+            }
+            _ => self.parse_number(),
+        }
+    }
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err("expected string".to_string());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let Some(&esc) = self.bytes.get(self.pos) else {
+                        return Err("bad escape".to_string());
+                    };
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let mut code = 0u32;
+                            for _ in 0..4 {
+                                let Some(&h) = self.bytes.get(self.pos) else {
+                                    return Err("bad unicode escape".to_string());
+                                };
+                                self.pos += 1;
+                                let d = (h as char).to_digit(16).ok_or("bad unicode escape")?;
+                                code = code * 16 + d;
+                            }
+                            if let Some(c) = char::from_u32(code) {
+                                out.push(c);
+                            }
+                        }
+                        _ => return Err("bad escape".to_string()),
+                    }
+                }
+                _ => {
+                    // Decode UTF-8 safely by taking the remaining valid prefix.
+                    let start = self.pos - 1;
+                    let len = utf8_len(b);
+                    let end = (start + len).min(self.bytes.len());
+                    if let Ok(s) = std::str::from_utf8(&self.bytes[start..end]) {
+                        out.push_str(s);
+                        self.pos = end;
+                    }
+                }
+            }
+        }
+        Err("unterminated string".to_string())
+    }
+    fn parse_number(&mut self) -> Result<Json, String> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "bad number".to_string())?;
+        text.parse::<f64>()
+            .map(Json::Number)
+            .map_err(|_| "bad number".to_string())
+    }
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first >> 5 == 0b110 {
+        2
+    } else if first >> 4 == 0b1110 {
+        3
+    } else if first >> 3 == 0b11110 {
+        4
+    } else {
+        1
+    }
+}
+
+fn press_to_json(value: press_val) -> Json {
+    if is_number(value) {
+        let f = f64::from_bits(value);
+        if f.is_finite() {
+            Json::Number(f)
+        } else {
+            Json::Null
+        }
+    } else {
+        match tag_of(value) {
+            TAG_BOOL_TRUE => Json::Bool(true),
+            TAG_BOOL_FALSE => Json::Bool(false),
+            TAG_NULL => Json::Null,
+            TAG_STR => {
+                let bits = value & crate::value::PAYLOAD_MASK;
+                let ptr = bits as usize as *const c_char;
+                if ptr.is_null() {
+                    Json::Str(String::new())
+                } else {
+                    Json::Str(unsafe { c_str(ptr) }.to_string_lossy().into_owned())
+                }
+            }
+            _ => Json::Null,
+        }
+    }
+}
+
+fn json_to_press(value: &Json) -> press_val {
+    match value {
+        Json::Null => encode(TAG_NULL, 0),
+        Json::Bool(true) => encode(TAG_BOOL_TRUE, 0),
+        Json::Bool(false) => encode(TAG_BOOL_FALSE, 0),
+        Json::Number(n) => n.to_bits(),
+        Json::Str(s) => {
+            let mut bytes = s.as_bytes().to_vec();
+            bytes.push(0);
+            let leaked = Box::leak(bytes.into_boxed_slice());
+            encode(TAG_STR, leaked.as_ptr() as u64)
+        }
+        Json::Array(_) | Json::Object(_) => {
+            let mut text = String::new();
+            push_json(&mut text, value);
+            let mut bytes = text.into_bytes();
+            bytes.push(0);
+            let leaked = Box::leak(bytes.into_boxed_slice());
+            encode(TAG_STR, leaked.as_ptr() as u64)
+        }
+    }
+}
+
+extern "C" {
+    fn gettid() -> i32;
+}
+
+/// On Linux the initial thread's TID equals the process id. Spawned threads
+/// get a different TID and use a short-lived host process per call.
+fn is_main_thread() -> bool {
+    unsafe { gettid() as u32 == std::process::id() }
+}
+
+/// Call one member in a host package. `args` holds up to two press values.
+/// The first call on the main thread starts one persistent host process for
+/// the language; a spawned thread gets a short-lived process per call.
+///
+/// # Safety
+/// All strings must be valid NUL-terminated C strings; `args` must hold
+/// `argc` press values.
+#[no_mangle]
+pub unsafe extern "C" fn press_rt_bridge_call(
+    language: *const c_char,
+    library: *const c_char,
+    function: *const c_char,
+    sandbox: *const c_char,
+    argc: u32,
+    args: *const press_val,
+) -> press_val {
+    let language = unsafe { c_str(language) }.to_string_lossy().into_owned();
+    let library = unsafe { c_str(library) }.to_string_lossy().into_owned();
+    let function = unsafe { c_str(function) }.to_string_lossy().into_owned();
+    let sandbox = unsafe { c_str(sandbox) }.to_string_lossy().into_owned();
+    if function.is_empty() {
+        return error_value("bridge call has no member name");
+    }
+    let mut jargs = Vec::new();
+    for i in 0..(argc as usize).min(2) {
+        let value = if args.is_null() {
+            0
+        } else {
+            unsafe { *args.add(i) }
+        };
+        jargs.push(press_to_json(value));
+    }
+    if !CLEANUP_REGISTERED.swap(true, Ordering::SeqCst) {
+        unsafe { atexit(cleanup) };
+    }
+    let is_main = is_main_thread();
+    let result = if is_main {
+        let mut map = bridges().lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(&language) {
+            match start_host(&language, &sandbox) {
+                Ok(host) => {
+                    map.insert(language.clone(), host);
+                }
+                Err(e) => {
+                    return error_value(&format!("bridge {language}: {e}"));
+                }
+            }
+        }
+        let host = map.get_mut(&language).unwrap();
+        let outcome = call_host(host, &library, &function, &jargs);
+        if outcome.is_err() {
+            if let Some(mut dead) = map.remove(&language) {
+                close_host(dead);
+            }
+        }
+        outcome
+    } else {
+        match start_host(&language, &sandbox) {
+            Ok(mut host) => {
+                let outcome = call_host(&mut host, &library, &function, &jargs);
+                close_host(host);
+                outcome
+            }
+            Err(e) => Err(e),
+        }
+    };
+    match result {
+        Ok(value) => json_to_press(&value),
+        Err(e) => error_value(&format!("bridge {language}: {e}")),
+    }
+}

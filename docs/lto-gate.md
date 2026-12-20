@@ -15,7 +15,7 @@ byte-identical output either way).
 |---|---:|---:|---:|---:|---:|
 | Synthetic 200-function pure-code project, cold store, `--codegen-units 1` | ~272 ms | 248–253 ms | (inside Generate) | 16–18 ms | ~98% |
 | Same, `--codegen-units 8` | ~85–94 ms | 61–67 ms | (inside Generate) | 18–21 ms | ~95% |
-| `press-test/pong/worker`, cold store (shim must compile) | 600 ms | 39 ms | — | 50 ms | 15% (shim build 510 ms dominates) |
+| all-backends Pong, cold store (frontends and WASM lowering) | 600 ms | 39 ms | — | 50 ms | 15% (shim build dominates) |
 | `press/example/pressui`, warm store | 144 ms | 38 ms | — | 103 ms | 98% (plugin-host stage is a 2 ms cache hit warm, 453 ms cold) |
 
 ("Emit object" is a separate stage only on paths that emit outside the
@@ -25,7 +25,7 @@ Generate step; in these runs emit is inside the Generate LLVM IR timing.)
 
 - On the named largest fixture (pressui example, warm store) codegen+link is
   98% of staged wall time — the ≥25% threshold is met literally. On the
-  all-shims-class fixture with a real shim compile (worker Pong, cold) it is
+  all-backends-class fixture with a real shim compile (Pong, cold) it is
   15%, because shim compilation dominates cold builds.
 - **Candidate 1 (parallel emit) is already landed and is the effective
   lever:** per-unit codegen (§19) took the synthetic fixture's Generate stage

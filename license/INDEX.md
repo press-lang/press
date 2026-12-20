@@ -118,15 +118,15 @@ press itself is MIT — see `../LICENSE` (not duplicated here).
   Polly (LGPL-2.1+) archives are linked, their terms apply to that build.
 - `system/zstd/` — zstd (BSD-2-Clause or GPL-2.0, dual), pulled in by
   llvm-sys as a system library (`-lzstd`).
-- `system/optional-shims.md` — runtimes linked only for projects that
-  steal the matching language (Node/JVM/Ruby/Python/Lua/wasmtime).
+- `system/optional-shims.md` — runtime licences for languages a
+  project steals (Node/JVM/Ruby/Python/Lua/wasm-aot).
 
 ## Not included (separate lockfiles / repos)
 
-- Nested backend crates (`src/backends/*/` Rust staticlibs and
-  `src/press-rt/`) have their own Cargo.lock files and are not part
-  of the root lock above; the wasmtime backend's closure is reviewed
-  in `docs/dependency-licence-review.md`. The sibling `pressUI/`
+- Nested crates (`src/press-rt/`) have their own Cargo.lock files and
+  are not part of the root lock above; the old Rust shim crates under
+  `src/backends/` were deleted and are documented in
+  `docs/dependency-licence-review.md`. The sibling `pressUI/`
   plugin repo carries its own `license/` tree (generated from its
   own lock by its own `license/tools/generate_licenses.py`); it is a
   separate repo checkout, not part of this one. (The deprecated

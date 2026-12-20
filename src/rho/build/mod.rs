@@ -258,12 +258,12 @@ pub(super) fn cmd_build(args: &[String]) {
         }
         Some(Err(e)) => {
             // Prefer the named lane stage carried by the error (`validate`,
-            // `capability`, `lower`, `frontend`) over the pipeline step label
+            // `lower`, `frontend`, `runtime`) over the pipeline step label
             // so failure JSON always names the failing stage (plan gates).
             let prefix_stage = e
                 .split_once(": ")
                 .map(|(p, _)| p)
-                .filter(|p| matches!(*p, "validate" | "capability" | "lower" | "frontend"))
+                .filter(|p| matches!(*p, "validate" | "lower" | "frontend" | "runtime"))
                 .map(str::to_string)
                 .or_else(|| {
                     e.starts_with("frontend")
@@ -315,12 +315,13 @@ pub(super) fn run_build(
     fs::create_dir_all(store.root())
         .map_err(|e| format!("failed to create {}: {}", store.root().display(), e))?;
 
-    let list = progress.step("Scan .pressl files", || {
+    let mut list = progress.step("Scan .pressl files", || {
         let entries = scan_pressl_files(&root)?;
         write_press_index(&root, &entries)?;
         write_rho_list(&root, &entries)
     })?;
     let binary = binary_name(&list)?;
+    ensure_project_runtimes(progress, &store, root, &mut list)?;
 
     if list.languages.is_empty() {
         progress.log("No dependencies recorded. Building press sources directly with LLVM.");
@@ -338,6 +339,9 @@ pub(super) fn run_build(
         })?;
     }
 
+    if let Err(e) = fill_press_index_members(root, &store, &list) {
+        return Err(e);
+    }
     let shims = collect_shims(progress, &list)?;
     let plugins = resolve_plugins(progress, root)?;
     build_with_llvm(

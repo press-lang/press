@@ -194,17 +194,32 @@ pub(crate) fn build_with_llvm(
                 build_shim(progress, root, shim)
             })
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<Result<Vec<Vec<PathBuf>>, String>>()?
+        .into_iter()
+        .flatten()
+        .collect();
     let mut objects: Vec<PathBuf> = unit_objects.clone();
     objects.extend(built);
-    // One shared runtime object for every WASM-lane module in this binary.
-    if shims.iter().any(|s| {
-        matches!(
-            s.def.shim_lang.as_deref(),
-            Some("wasm-aot") | Some("wasm-frontend")
-        )
-    }) {
-        let rt = progress.step("Build shared wasm runtime", || build_wasm_runtime(progress))?;
+    // One shared runtime object per language for wasm-frontend, plus the
+    // generic shared object for static wasm-aot modules.
+    let mut runtime_objects: std::collections::BTreeSet<Option<String>> =
+        std::collections::BTreeSet::new();
+    for shim in shims {
+        match shim.def.shim_lang.as_deref() {
+            Some("wasm-aot") => {
+                runtime_objects.insert(None);
+            }
+            Some("wasm-frontend") => {
+                runtime_objects.insert(Some(shim.def.key.clone()));
+            }
+            _ => {}
+        }
+    }
+    for language in runtime_objects {
+        let label = language.clone().unwrap_or_else(|| "shared".to_string());
+        let rt = progress.step(format!("Build shared wasm runtime ({label})"), || {
+            build_wasm_runtime(progress, language.as_deref())
+        })?;
         objects.push(rt);
     }
     let mut ldflags = Vec::new();
@@ -233,7 +248,17 @@ pub(crate) fn build_with_llvm(
     // press_rt also carries the ARC slow paths (§20.2: press_arc_alloc,
     // retain/release LOCAL+ATOMIC). Under --arc it is linked unconditionally;
     // with no plugins its generated table is empty and the host stays inert.
-    if arc && plugins.is_empty() {
+    let store_for_bridge = EnvironmentStore::from_env();
+    let has_bridge = shims.iter().any(|s| {
+        s.def.shim_lang.as_deref() == Some("wasm-frontend")
+            && (!s.bridge.is_empty()
+                || !press::bridge::native_files(
+                    &s.def.key,
+                    &store_for_bridge.language_dir(&s.def.key),
+                )
+                .is_empty())
+    });
+    if (arc || has_bridge) && plugins.is_empty() {
         let objects_new = progress.step("Build press_rt (ARC runtime)", || {
             build_plugin_host(progress, root, plugins, &rt_features)
         })?;

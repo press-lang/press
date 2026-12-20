@@ -349,8 +349,10 @@ this host (x86-64, LLVM 21.1.8); per-crossing = (foreign − pure) / 10⁶:
 | program | wall (median) | per crossing |
 |---|---:|---:|
 | press pure loop (`acc + 1`) | 1,629 µs | — (baseline) |
-| `@wasm` (wasmtime Rust shim, `src/backends/wasm`) | 289,964 µs | ~0.29 µs |
 | `@wasm-aot` (`press::wasm_lower`, native guest) | 6,617 µs | ~0.005 µs (~5 ns) |
+
+The old `@wasm` wasmtime shim row (289,964 µs, ~0.29 µs) is kept in git
+history; that shim and its `wasm.toml` entry are deleted.
 
 The wasmtime figure also improves on the 0.69 µs recorded for the old
 C-API shim above (different host/run population — the rows here are
@@ -359,3 +361,44 @@ object, so the optimizer inlines the guest into the wrapper; what
 remains per crossing is the press-side cached foreign call plus wrapper
 argument conversion. Differential correctness vs Node/wasmtime semantics
 is gated by `tests/wasm_lower_test.rs` (not by this timing).
+
+## WASM frontend lane per language (2026-12-20)
+
+Each backend language built with `rho build` through `press_wasm_frontend`
+(`shim_lang = "wasm-frontend"`). Crossing cost uses a 10^5-step recursive
+loop calling `inc(0)@<language>`; per crossing = (foreign − pure) / 10^5.
+Binary sizes include the debug symbols emitted by the current build on this
+host (x86-64, LLVM 21.1.8, median of 5 whole-process runs).
+
+| language | wall (median) | per crossing | binary size |
+|---|---:|---:|---:|
+| pure baseline (no foreign call) | 700 µs | — | 5,346,288 B |
+| lua | 1,456 µs | ~8 ns | 5,354,352 B |
+| python | 1,335 µs | ~6 ns | 5,354,472 B |
+| ruby | 1,589 µs | ~9 ns | 5,354,056 B |
+| javascript | 1,321 µs | ~6 ns | 5,354,640 B |
+| typescript | 1,566 µs | ~9 ns | 5,354,640 B |
+| java | 1,298 µs | ~6 ns | 5,354,392 B |
+| kotlin | 1,324 µs | ~6 ns | 5,354,472 B |
+
+No native shim object appears in the link line for these builds: each language
+is one guest object lowered by `press::wasm_lower` plus the shared runtime
+object. `tests/registry_wasm_frontend_all_test.rs` gates this per language.
+
+The remaining migrated languages (2026-12-20, same host, 10^5 calls):
+
+| language | wall (median) | per crossing | binary size |
+|---|---:|---:|---:|
+| pure baseline (no foreign call) | 618 µs | — | 5,397,136 B |
+| python-binary | 1,318 µs | ~7 ns | 5,406,928 B |
+| python-wheel | 1,336 µs | ~7 ns | 5,406,880 B |
+| c | 1,325 µs | ~7 ns | 5,406,264 B |
+| cpp | 1,289 µs | ~7 ns | 5,406,392 B |
+| rust | 1,374 µs | ~8 ns | 5,406,448 B |
+| go | 1,369 µs | ~8 ns | 5,406,320 B |
+| csharp | 1,714 µs | ~11 ns | 5,406,536 B |
+| php | 1,606 µs | ~10 ns | 5,406,392 B |
+| swift | 1,451 µs | ~8 ns | 5,406,504 B |
+
+Compiled-language sources above use the same WASM guest lane; a package with
+native `.so`/`.a`/`.o`/`.dll` files goes through the host bridge instead.

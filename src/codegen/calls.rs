@@ -124,9 +124,9 @@ impl<'ctx> Codegen<'ctx> {
                         let thread_class = crate::ecosystem::resolve_language(&lang)
                             .map(|def| def.thread_class().to_string())
                             .unwrap_or_else(|_| "none".to_string());
-                        if thread_class != "serialized" {
+                        if thread_class != "serialized" && thread_class != "free" {
                             return Err(format!(
-                                "spawn(): `{}` reaches a foreign call (@{}); shims are process-global and not thread-safe (threadsafe class `{thread_class}` in ecosystems/{}.toml; serialized shims lock per call, others are rejected)",
+                                "spawn(): `{}` reaches a foreign call (@{}); shims are process-global and not thread-safe (threadsafe class `{thread_class}` in ecosystems/{}.toml; serialized and free lanes are allowed, others are rejected)",
                                 fname, lang, lang
                             ));
                         }

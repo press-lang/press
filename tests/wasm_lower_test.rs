@@ -623,6 +623,416 @@ fn fixtures() -> Vec<Fixture> {
             capabilities: vec![],
         },
         Fixture {
+            name: "simd-ext",
+            wat: r#"
+(module
+  (memory 1)
+  (data (i32.const 0) "\80\ff\02\81\04\05\06\07\fe\0a\0b\0c\0d\0e\0f\10")
+  ;; widening loads
+  (func (export "load8x8s") (param i32) (result i32)
+    (i32x4.extract_lane 1 (v128.load8x8_s (local.get 0))))
+  (func (export "load8x8u") (param i32) (result i32)
+    (i32x4.extract_lane 1 (v128.load8x8_u (local.get 0))))
+  (func (export "load16x4s") (param i32) (result i32)
+    (i32x4.extract_lane 0 (v128.load16x4_s (local.get 0))))
+  (func (export "load16x4u") (param i32) (result i32)
+    (i32x4.extract_lane 0 (v128.load16x4_u (local.get 0))))
+  (func (export "load32x2s") (param i32) (result i64)
+    (i64x2.extract_lane 0 (v128.load32x2_s (local.get 0))))
+  (func (export "load32x2u") (param i32) (result i64)
+    (i64x2.extract_lane 0 (v128.load32x2_u (local.get 0))))
+  ;; splat loads
+  (func (export "load8splat") (param i32) (result i32)
+    (i32x4.extract_lane 3 (v128.load8_splat (local.get 0))))
+  (func (export "load16splat") (param i32) (result i32)
+    (i32x4.extract_lane 2 (v128.load16_splat (local.get 0))))
+  (func (export "load32splat") (param i32) (result i32)
+    (i32x4.extract_lane 1 (v128.load32_splat (local.get 0))))
+  (func (export "load64splat") (param i32) (result i64)
+    (i64x2.extract_lane 1 (v128.load64_splat (local.get 0))))
+  ;; zero loads
+  (func (export "load32zero") (param i32) (result i32)
+    (i32x4.extract_lane 0 (v128.load32_zero (local.get 0))))
+  (func (export "load64zero") (param i32) (result i64)
+    (i64x2.extract_lane 1 (v128.load64_zero (local.get 0))))
+  ;; lane load / store
+  (func (export "load32lane") (param i32) (result i32)
+    (i32x4.extract_lane 2
+      (v128.load32_lane 2 (local.get 0) (v128.const i32x4 0 0 0 0))))
+  (func (export "store8lane") (param i32) (result i32)
+    (v128.store8_lane 1 (local.get 0) (i32x4.splat (i32.const 0x0102)))
+    (i32.load8_u (local.get 0)))
+  (func (export "store32lane") (param i32) (result i32)
+    (v128.store32_lane 1 (local.get 0) (v128.const i32x4 0 0x11223344 0 0))
+    (i32.load (local.get 0)))
+  ;; reductions
+  (func (export "popcnt") (param i32) (result i32)
+    (i32x4.extract_lane 0 (i8x16.popcnt (i8x16.splat (local.get 0)))))
+  (func (export "bitmask") (param i32) (result i32)
+    (i8x16.bitmask
+      (i8x16.shuffle 0 1 2 3 4 5 6 7 16 17 18 19 20 21 22 23
+        (i8x16.splat (local.get 0)) (i8x16.splat (i32.const -1)))))
+  (func (export "bitmask16") (param i32) (result i32)
+    (i16x8.bitmask (i16x8.splat (local.get 0))))
+  (func (export "bitmask32") (param i32) (result i32)
+    (i32x4.bitmask (i32x4.splat (local.get 0))))
+  (func (export "bitmask64") (param i64) (result i32)
+    (i64x2.bitmask (i64x2.splat (local.get 0))))
+  ;; narrowing
+  (func (export "narrow_i8_s") (param i32) (result i32)
+    (i8x16.extract_lane_s 0
+      (i8x16.narrow_i16x8_s
+        (i16x8.splat (local.get 0))
+        (i16x8.splat (i32.const 200)))))
+  (func (export "narrow_i8_hi") (param i32) (result i32)
+    (i8x16.extract_lane_u 8
+      (i8x16.narrow_i16x8_u
+        (i16x8.splat (local.get 0))
+        (i16x8.splat (i32.const 200)))))
+  (func (export "narrow_i16_s") (param i32) (result i32)
+    (i16x8.extract_lane_s 0
+      (i16x8.narrow_i32x4_s
+        (i32x4.splat (local.get 0))
+        (i32x4.splat (i32.const 40000)))))
+  (func (export "narrow_i16_hi") (param i32) (result i32)
+    (i16x8.extract_lane_u 4
+      (i16x8.narrow_i32x4_u
+        (i32x4.splat (local.get 0))
+        (i32x4.splat (i32.const 40000)))))
+  ;; saturating arithmetic
+  (func (export "add_sat_s8") (param i32) (result i32)
+    (i8x16.extract_lane_s 0
+      (i8x16.add_sat_s (i8x16.splat (local.get 0)) (i8x16.splat (i32.const 100)))))
+  (func (export "add_sat_u8") (param i32) (result i32)
+    (i8x16.extract_lane_u 0
+      (i8x16.add_sat_u (i8x16.splat (local.get 0)) (i8x16.splat (i32.const 100)))))
+  (func (export "sub_sat_s8") (param i32) (result i32)
+    (i8x16.extract_lane_s 0
+      (i8x16.sub_sat_s (i8x16.splat (local.get 0)) (i8x16.splat (i32.const 100)))))
+  (func (export "sub_sat_u8") (param i32) (result i32)
+    (i8x16.extract_lane_u 0
+      (i8x16.sub_sat_u (i8x16.splat (local.get 0)) (i8x16.splat (i32.const 100)))))
+  (func (export "add_sat_s16") (param i32) (result i32)
+    (i16x8.extract_lane_s 0
+      (i16x8.add_sat_s (i16x8.splat (local.get 0)) (i16x8.splat (i32.const 30000)))))
+  (func (export "add_sat_u16") (param i32) (result i32)
+    (i16x8.extract_lane_u 0
+      (i16x8.add_sat_u (i16x8.splat (local.get 0)) (i16x8.splat (i32.const 40000)))))
+  (func (export "sub_sat_s16") (param i32) (result i32)
+    (i16x8.extract_lane_s 0
+      (i16x8.sub_sat_s (i16x8.splat (local.get 0)) (i16x8.splat (i32.const 30000)))))
+  (func (export "sub_sat_u16") (param i32) (result i32)
+    (i16x8.extract_lane_u 0
+      (i16x8.sub_sat_u (i16x8.splat (local.get 0)) (i16x8.splat (i32.const 40000)))))
+  (func (export "avgr_u8") (param i32) (result i32)
+    (i8x16.extract_lane_u 0
+      (i8x16.avgr_u (i8x16.splat (local.get 0)) (i8x16.splat (i32.const 200)))))
+  (func (export "avgr_u16") (param i32) (result i32)
+    (i16x8.extract_lane_u 0
+      (i16x8.avgr_u (i16x8.splat (local.get 0)) (i16x8.splat (i32.const 60000)))))
+  ;; pairwise widening, q15, dot
+  (func (export "pair_s8") (param i32) (result i32)
+    (i16x8.extract_lane_s 3
+      (i16x8.extadd_pairwise_i8x16_s (i8x16.splat (local.get 0)))))
+  (func (export "pair_u8") (param i32) (result i32)
+    (i16x8.extract_lane_u 3
+      (i16x8.extadd_pairwise_i8x16_u (i8x16.splat (local.get 0)))))
+  (func (export "pair_s16") (param i32) (result i32)
+    (i32x4.extract_lane 2
+      (i32x4.extadd_pairwise_i16x8_s (i16x8.splat (local.get 0)))))
+  (func (export "pair_u16") (param i32) (result i32)
+    (i32x4.extract_lane 2
+      (i32x4.extadd_pairwise_i16x8_u (i16x8.splat (local.get 0)))))
+  (func (export "q15") (param i32) (result i32)
+    (i16x8.extract_lane_s 1
+      (i16x8.q15mulr_sat_s
+        (i16x8.splat (local.get 0))
+        (i16x8.splat (i32.const -32768)))))
+  (func (export "dot") (param i32) (result i32)
+    (i32x4.extract_lane 0
+      (i32x4.dot_i16x8_s
+        (i16x8.splat (local.get 0))
+        (v128.const i16x8 2 3 4 5 6 7 8 9))))
+  ;; widening extend
+  (func (export "ext_low_s8") (param i32) (result i32)
+    (i16x8.extract_lane_s 0
+      (i16x8.extend_low_i8x16_s
+        (i8x16.shuffle 0 1 2 3 4 5 6 7 16 17 18 19 20 21 22 23
+          (i8x16.splat (local.get 0)) (i8x16.splat (i32.const 7))))))
+  (func (export "ext_high_u8") (param i32) (result i32)
+    (i16x8.extract_lane_u 0
+      (i16x8.extend_high_i8x16_u
+        (i8x16.shuffle 0 1 2 3 4 5 6 7 16 17 18 19 20 21 22 23
+          (i8x16.splat (local.get 0)) (i8x16.splat (i32.const -7))))))
+  (func (export "ex16_low_s") (result i32)
+    (i32x4.extract_lane 0
+      (i32x4.extend_low_i16x8_s (v128.const i16x8 -2 3 4 5 6 7 8 9))))
+  (func (export "ex16_high_u") (result i32)
+    (i32x4.extract_lane 2
+      (i32x4.extend_high_i16x8_u (v128.const i16x8 1 2 3 4 6 7 -1 9))))
+  (func (export "ex64_low_s") (result i64)
+    (i64x2.extract_lane 0
+      (i64x2.extend_low_i32x4_s (v128.const i32x4 -2 3 4 5))))
+  (func (export "ex64_high_u") (result i64)
+    (i64x2.extract_lane 0
+      (i64x2.extend_high_i32x4_u (v128.const i32x4 1 2 -1 9))))
+  ;; widening extmul
+  (func (export "emul_low_s8") (param i32) (result i32)
+    (i16x8.extract_lane_s 0
+      (i16x8.extmul_low_i8x16_s
+        (i8x16.splat (local.get 0))
+        (i8x16.splat (i32.const -3)))))
+  (func (export "emul_high_u8") (param i32) (result i32)
+    (i16x8.extract_lane_u 0
+      (i16x8.extmul_high_i8x16_u
+        (i8x16.shuffle 0 1 2 3 4 5 6 7 16 17 18 19 20 21 22 23
+          (i8x16.splat (local.get 0)) (i8x16.splat (i32.const 200)))
+        (i8x16.shuffle 0 1 2 3 4 5 6 7 16 17 18 19 20 21 22 23
+          (i8x16.splat (i32.const 0)) (i8x16.splat (i32.const 3))))))
+  (func (export "emul_low_s16") (param i32) (result i32)
+    (i32x4.extract_lane 1
+      (i32x4.extmul_low_i16x8_s
+        (i16x8.splat (local.get 0))
+        (v128.const i16x8 2 3 4 5 6 7 8 9))))
+  (func (export "emul_high_u16") (param i32) (result i32)
+    (i32x4.extract_lane 1
+      (i32x4.extmul_high_i16x8_u
+        (i16x8.splat (local.get 0))
+        (v128.const i16x8 1 2 3 4 2 3 4 -5))))
+  (func (export "emul_low_s32") (param i32) (result i64)
+    (i64x2.extract_lane 1
+      (i64x2.extmul_low_i32x4_s
+        (i32x4.splat (local.get 0))
+        (v128.const i32x4 2 3 4 5))))
+  (func (export "emul_high_u32") (param i32) (result i64)
+    (i64x2.extract_lane 1
+      (i64x2.extmul_high_i32x4_u
+        (i32x4.splat (local.get 0))
+        (v128.const i32x4 1 2 -2 -3))))
+  ;; float rounding / min / max
+  (func (export "ceil64") (param f64) (result f64)
+    (f64x2.extract_lane 0 (f64x2.ceil (f64x2.splat (local.get 0)))))
+  (func (export "floor64") (param f64) (result f64)
+    (f64x2.extract_lane 0 (f64x2.floor (f64x2.splat (local.get 0)))))
+  (func (export "trunc64") (param f64) (result f64)
+    (f64x2.extract_lane 0 (f64x2.trunc (f64x2.splat (local.get 0)))))
+  (func (export "nearest64") (param f64) (result f64)
+    (f64x2.extract_lane 0 (f64x2.nearest (f64x2.splat (local.get 0)))))
+  (func (export "sqrt64") (param f64) (result f64)
+    (f64x2.extract_lane 0 (f64x2.sqrt (f64x2.splat (local.get 0)))))
+  (func (export "ceil32") (param f32) (result f32)
+    (f32x4.extract_lane 0 (f32x4.ceil (f32x4.splat (local.get 0)))))
+  (func (export "sqrt32") (param f32) (result f32)
+    (f32x4.extract_lane 1 (f32x4.sqrt (f32x4.splat (local.get 0)))))
+  (func (export "min64") (param f64 f64) (result f64)
+    (f64x2.extract_lane 0
+      (f64x2.min (f64x2.splat (local.get 0)) (f64x2.splat (local.get 1)))))
+  (func (export "max64") (param f64 f64) (result f64)
+    (f64x2.extract_lane 0
+      (f64x2.max (f64x2.splat (local.get 0)) (f64x2.splat (local.get 1)))))
+  (func (export "pmin64") (param f64 f64) (result f64)
+    (f64x2.extract_lane 0
+      (f64x2.pmin (f64x2.splat (local.get 0)) (f64x2.splat (local.get 1)))))
+  (func (export "pmax64") (param f64 f64) (result f64)
+    (f64x2.extract_lane 0
+      (f64x2.pmax (f64x2.splat (local.get 0)) (f64x2.splat (local.get 1)))))
+  (func (export "min32") (param f32 f32) (result f32)
+    (f32x4.extract_lane 0
+      (f32x4.min (f32x4.splat (local.get 0)) (f32x4.splat (local.get 1)))))
+  (func (export "pmax32") (param f32 f32) (result f32)
+    (f32x4.extract_lane 0
+      (f32x4.pmax (f32x4.splat (local.get 0)) (f32x4.splat (local.get 1)))))
+  ;; conversions
+  (func (export "truncsat_f32_s") (param f32) (result i32)
+    (i32x4.extract_lane 0 (i32x4.trunc_sat_f32x4_s (f32x4.splat (local.get 0)))))
+  (func (export "truncsat_f32_u") (param f32) (result i32)
+    (i32x4.extract_lane 1 (i32x4.trunc_sat_f32x4_u (f32x4.splat (local.get 0)))))
+  (func (export "truncsat_f64_s_zero") (param f64) (result i32)
+    (i32x4.extract_lane 1 (i32x4.trunc_sat_f64x2_s_zero (f64x2.splat (local.get 0)))))
+  (func (export "truncsat_f64_u_zero") (param f64) (result i32)
+    (i32x4.extract_lane 1 (i32x4.trunc_sat_f64x2_u_zero (f64x2.splat (local.get 0)))))
+  (func (export "truncsat_hi_zero") (param f64) (result i32)
+    (i32x4.extract_lane 3 (i32x4.trunc_sat_f64x2_s_zero (f64x2.splat (local.get 0)))))
+  (func (export "convert_f32_s") (param i32) (result f32)
+    (f32x4.extract_lane 1 (f32x4.convert_i32x4_s (i32x4.splat (local.get 0)))))
+  (func (export "convert_f32_u") (param i32) (result f32)
+    (f32x4.extract_lane 2 (f32x4.convert_i32x4_u (i32x4.splat (local.get 0)))))
+  (func (export "convert_low_f64_s") (param i32) (result f64)
+    (f64x2.extract_lane 1 (f64x2.convert_low_i32x4_s (i32x4.splat (local.get 0)))))
+  (func (export "convert_low_f64_u") (param i32) (result f64)
+    (f64x2.extract_lane 1 (f64x2.convert_low_i32x4_u (i32x4.splat (local.get 0)))))
+  (func (export "demote_zero") (param f64) (result f32)
+    (f32x4.extract_lane 1 (f32x4.demote_f64x2_zero (f64x2.splat (local.get 0)))))
+  (func (export "demote_hi_zero") (param f64) (result f32)
+    (f32x4.extract_lane 3 (f32x4.demote_f64x2_zero (f64x2.splat (local.get 0)))))
+  (func (export "promote_low") (param f32) (result f64)
+    (f64x2.extract_lane 1 (f64x2.promote_low_f32x4 (f32x4.splat (local.get 0)))))
+)
+"#,
+            calls: vec![
+                call("load8x8s", vec![Arg::I32(0)], Res::I32),
+                call("load8x8u", vec![Arg::I32(0)], Res::I32),
+                call("load16x4s", vec![Arg::I32(0)], Res::I32),
+                call("load16x4u", vec![Arg::I32(0)], Res::I32),
+                call("load32x2s", vec![Arg::I32(0)], Res::I64),
+                call("load32x2u", vec![Arg::I32(0)], Res::I64),
+                call("load8splat", vec![Arg::I32(0)], Res::I32),
+                call("load8splat", vec![Arg::I32(8)], Res::I32),
+                call("load16splat", vec![Arg::I32(0)], Res::I32),
+                call("load16splat", vec![Arg::I32(8)], Res::I32),
+                call("load32splat", vec![Arg::I32(0)], Res::I32),
+                call("load32splat", vec![Arg::I32(8)], Res::I32),
+                call("load64splat", vec![Arg::I32(8)], Res::I64),
+                call("load32zero", vec![Arg::I32(0)], Res::I32),
+                call("load64zero", vec![Arg::I32(8)], Res::I64),
+                call("load32lane", vec![Arg::I32(4)], Res::I32),
+                call("store8lane", vec![Arg::I32(100)], Res::I32),
+                call("store32lane", vec![Arg::I32(120)], Res::I32),
+                call("popcnt", vec![Arg::I32(0)], Res::I32),
+                call("popcnt", vec![Arg::I32(7)], Res::I32),
+                call("popcnt", vec![Arg::I32(-1)], Res::I32),
+                call("bitmask", vec![Arg::I32(0)], Res::I32),
+                call("bitmask", vec![Arg::I32(-1)], Res::I32),
+                call("bitmask", vec![Arg::I32(42)], Res::I32),
+                call("bitmask16", vec![Arg::I32(0)], Res::I32),
+                call("bitmask16", vec![Arg::I32(-1)], Res::I32),
+                call("bitmask16", vec![Arg::I32(32768)], Res::I32),
+                call("bitmask32", vec![Arg::I32(0)], Res::I32),
+                call("bitmask32", vec![Arg::I32(-1)], Res::I32),
+                call("bitmask64", vec![Arg::I64(0)], Res::I32),
+                call("bitmask64", vec![Arg::I64(-1)], Res::I32),
+                call("narrow_i8_s", vec![Arg::I32(300)], Res::I32),
+                call("narrow_i8_s", vec![Arg::I32(-200)], Res::I32),
+                call("narrow_i8_s", vec![Arg::I32(42)], Res::I32),
+                call("narrow_i8_hi", vec![Arg::I32(0)], Res::I32),
+                call("narrow_i16_s", vec![Arg::I32(40000)], Res::I32),
+                call("narrow_i16_s", vec![Arg::I32(-40000)], Res::I32),
+                call("narrow_i16_s", vec![Arg::I32(7)], Res::I32),
+                call("narrow_i16_hi", vec![Arg::I32(0)], Res::I32),
+                call("add_sat_s8", vec![Arg::I32(50)], Res::I32),
+                call("add_sat_s8", vec![Arg::I32(100)], Res::I32),
+                call("add_sat_s8", vec![Arg::I32(-100)], Res::I32),
+                call("add_sat_u8", vec![Arg::I32(50)], Res::I32),
+                call("add_sat_u8", vec![Arg::I32(200)], Res::I32),
+                call("add_sat_u8", vec![Arg::I32(-1)], Res::I32),
+                call("sub_sat_s8", vec![Arg::I32(50)], Res::I32),
+                call("sub_sat_s8", vec![Arg::I32(-100)], Res::I32),
+                call("sub_sat_s8", vec![Arg::I32(127)], Res::I32),
+                call("sub_sat_u8", vec![Arg::I32(50)], Res::I32),
+                call("sub_sat_u8", vec![Arg::I32(200)], Res::I32),
+                call("sub_sat_u8", vec![Arg::I32(0)], Res::I32),
+                call("add_sat_s16", vec![Arg::I32(10000)], Res::I32),
+                call("add_sat_s16", vec![Arg::I32(30000)], Res::I32),
+                call("add_sat_s16", vec![Arg::I32(-30000)], Res::I32),
+                call("add_sat_u16", vec![Arg::I32(10000)], Res::I32),
+                call("add_sat_u16", vec![Arg::I32(40000)], Res::I32),
+                call("add_sat_u16", vec![Arg::I32(-1)], Res::I32),
+                call("sub_sat_s16", vec![Arg::I32(10000)], Res::I32),
+                call("sub_sat_s16", vec![Arg::I32(-30000)], Res::I32),
+                call("sub_sat_s16", vec![Arg::I32(32767)], Res::I32),
+                call("sub_sat_u16", vec![Arg::I32(10000)], Res::I32),
+                call("sub_sat_u16", vec![Arg::I32(50000)], Res::I32),
+                call("sub_sat_u16", vec![Arg::I32(0)], Res::I32),
+                call("avgr_u8", vec![Arg::I32(0)], Res::I32),
+                call("avgr_u8", vec![Arg::I32(100)], Res::I32),
+                call("avgr_u8", vec![Arg::I32(-1)], Res::I32),
+                call("avgr_u16", vec![Arg::I32(1000)], Res::I32),
+                call("avgr_u16", vec![Arg::I32(60000)], Res::I32),
+                call("avgr_u16", vec![Arg::I32(-1)], Res::I32),
+                call("pair_s8", vec![Arg::I32(100)], Res::I32),
+                call("pair_s8", vec![Arg::I32(-100)], Res::I32),
+                call("pair_s8", vec![Arg::I32(-128)], Res::I32),
+                call("pair_u8", vec![Arg::I32(100)], Res::I32),
+                call("pair_u8", vec![Arg::I32(-1)], Res::I32),
+                call("pair_s16", vec![Arg::I32(1000)], Res::I32),
+                call("pair_s16", vec![Arg::I32(-30000)], Res::I32),
+                call("pair_s16", vec![Arg::I32(32767)], Res::I32),
+                call("pair_u16", vec![Arg::I32(40000)], Res::I32),
+                call("pair_u16", vec![Arg::I32(-1)], Res::I32),
+                call("q15", vec![Arg::I32(0)], Res::I32),
+                call("q15", vec![Arg::I32(16384)], Res::I32),
+                call("q15", vec![Arg::I32(-32768)], Res::I32),
+                call("q15", vec![Arg::I32(32767)], Res::I32),
+                call("dot", vec![Arg::I32(1000)], Res::I32),
+                call("dot", vec![Arg::I32(-2000)], Res::I32),
+                call("dot", vec![Arg::I32(32767)], Res::I32),
+                call("ext_low_s8", vec![Arg::I32(-1)], Res::I32),
+                call("ext_low_s8", vec![Arg::I32(100)], Res::I32),
+                call("ext_high_u8", vec![Arg::I32(0)], Res::I32),
+                call("ex16_low_s", vec![], Res::I32),
+                call("ex16_high_u", vec![], Res::I32),
+                call("ex64_low_s", vec![], Res::I64),
+                call("ex64_high_u", vec![], Res::I64),
+                call("emul_low_s8", vec![Arg::I32(100)], Res::I32),
+                call("emul_low_s8", vec![Arg::I32(-100)], Res::I32),
+                call("emul_high_u8", vec![Arg::I32(0)], Res::I32),
+                call("emul_low_s16", vec![Arg::I32(1000)], Res::I32),
+                call("emul_low_s16", vec![Arg::I32(-1000)], Res::I32),
+                call("emul_high_u16", vec![Arg::I32(1000)], Res::I32),
+                call("emul_high_u16", vec![Arg::I32(-7)], Res::I32),
+                call("emul_low_s32", vec![Arg::I32(100000)], Res::I64),
+                call("emul_low_s32", vec![Arg::I32(-3)], Res::I64),
+                call("emul_high_u32", vec![Arg::I32(3)], Res::I64),
+                call("emul_high_u32", vec![Arg::I32(100000)], Res::I64),
+                call("ceil64", vec![Arg::F64(1.2)], Res::F64),
+                call("ceil64", vec![Arg::F64(-1.2)], Res::F64),
+                call("ceil64", vec![Arg::F64(2.0)], Res::F64),
+                call("floor64", vec![Arg::F64(1.8)], Res::F64),
+                call("floor64", vec![Arg::F64(-1.2)], Res::F64),
+                call("trunc64", vec![Arg::F64(1.9)], Res::F64),
+                call("trunc64", vec![Arg::F64(-1.9)], Res::F64),
+                call("nearest64", vec![Arg::F64(2.5)], Res::F64),
+                call("nearest64", vec![Arg::F64(3.5)], Res::F64),
+                call("nearest64", vec![Arg::F64(-2.5)], Res::F64),
+                call("nearest64", vec![Arg::F64(-3.5)], Res::F64),
+                call("sqrt64", vec![Arg::F64(2.0)], Res::F64),
+                call("sqrt64", vec![Arg::F64(9.0)], Res::F64),
+                call("sqrt64", vec![Arg::F64(0.0)], Res::F64),
+                call("ceil32", vec![Arg::F32(1.25)], Res::F32),
+                call("ceil32", vec![Arg::F32(-1.25)], Res::F32),
+                call("sqrt32", vec![Arg::F32(2.25)], Res::F32),
+                call("sqrt32", vec![Arg::F32(0.0)], Res::F32),
+                call("min64", vec![Arg::F64(3.0), Arg::F64(-2.0)], Res::F64),
+                call("min64", vec![Arg::F64(2.5), Arg::F64(2.5)], Res::F64),
+                call("min64", vec![Arg::F64(0.0), Arg::F64(-0.0)], Res::F64),
+                call("max64", vec![Arg::F64(3.0), Arg::F64(-2.0)], Res::F64),
+                call("max64", vec![Arg::F64(-5.0), Arg::F64(-9.0)], Res::F64),
+                call("pmin64", vec![Arg::F64(3.0), Arg::F64(-2.0)], Res::F64),
+                call("pmin64", vec![Arg::F64(-2.0), Arg::F64(3.0)], Res::F64),
+                call("pmax64", vec![Arg::F64(3.0), Arg::F64(-2.0)], Res::F64),
+                call("pmax64", vec![Arg::F64(-2.0), Arg::F64(3.0)], Res::F64),
+                call("min32", vec![Arg::F32(3.0), Arg::F32(-2.0)], Res::F32),
+                call("pmax32", vec![Arg::F32(-2.0), Arg::F32(3.0)], Res::F32),
+                call("truncsat_f32_s", vec![Arg::F32(1e30)], Res::I32),
+                call("truncsat_f32_s", vec![Arg::F32(-1e30)], Res::I32),
+                call("truncsat_f32_s", vec![Arg::F32(3.7)], Res::I32),
+                call("truncsat_f32_s", vec![Arg::F32(-3.7)], Res::I32),
+                call("truncsat_f32_u", vec![Arg::F32(1e30)], Res::I32),
+                call("truncsat_f32_u", vec![Arg::F32(-1.0)], Res::I32),
+                call("truncsat_f32_u", vec![Arg::F32(4.9)], Res::I32),
+                call("truncsat_f64_s_zero", vec![Arg::F64(1e30)], Res::I32),
+                call("truncsat_f64_s_zero", vec![Arg::F64(-5.5)], Res::I32),
+                call("truncsat_f64_s_zero", vec![Arg::F64(3.0)], Res::I32),
+                call("truncsat_f64_u_zero", vec![Arg::F64(1e30)], Res::I32),
+                call("truncsat_f64_u_zero", vec![Arg::F64(-1.0)], Res::I32),
+                call("truncsat_f64_u_zero", vec![Arg::F64(4.9)], Res::I32),
+                call("truncsat_hi_zero", vec![Arg::F64(5.0)], Res::I32),
+                call("convert_f32_s", vec![Arg::I32(12345)], Res::F32),
+                call("convert_f32_s", vec![Arg::I32(-7)], Res::F32),
+                call("convert_f32_u", vec![Arg::I32(-1)], Res::F32),
+                call("convert_f32_u", vec![Arg::I32(3)], Res::F32),
+                call("convert_low_f64_s", vec![Arg::I32(123456789)], Res::F64),
+                call("convert_low_f64_s", vec![Arg::I32(-9)], Res::F64),
+                call("convert_low_f64_u", vec![Arg::I32(-1)], Res::F64),
+                call("convert_low_f64_u", vec![Arg::I32(7)], Res::F64),
+                call("demote_zero", vec![Arg::F64(1.5)], Res::F32),
+                call("demote_hi_zero", vec![Arg::F64(1.5)], Res::F32),
+                call("promote_low", vec![Arg::F32(1.5)], Res::F64),
+            ],
+            oracle: true,
+            capabilities: vec![],
+        },
+        Fixture {
             name: "globals",
             wat: r#"
 (module
@@ -661,7 +1071,7 @@ fn wasm_lower_differential_vs_node() {
 }
 
 #[test]
-fn wasm_lower_wasi_fd_write_capability_gate() {
+fn wasm_lower_wasi_fd_write_has_full_host_access() {
     if !tools_available() {
         eprintln!("skip: wat2wasm/node/rustc not all present on this host");
         return;
@@ -680,22 +1090,18 @@ fn wasm_lower_wasi_fd_write_capability_gate() {
     let wasm_path = wat2wasm(wat, &dir);
     let bytes = fs::read(&wasm_path).expect("read wasm");
 
-    // Denied by default (§21.1): no ambient authority.
+    // Guests get full host access: no capability declaration is required.
     let ctx = inkwell::context::Context::create();
-    let err =
-        press::wasm_lower::lower_module(&ctx, &bytes, &press::wasm_lower::LowerOptions::default())
-            .err()
-            .expect("fd_write without capability must be denied");
-    assert_eq!(err.stage, "capability", "got: {err}");
-    assert!(err.message.contains("fd_write"), "got: {err}");
+    press::wasm_lower::lower_module(&ctx, &bytes, &press::wasm_lower::LowerOptions::default())
+        .expect("fd_write must lower without a capability gate");
 
-    // Granted: lowers and the write reaches stdout.
+    // The write reaches stdout.
     let fixture = Fixture {
         name: "wasi",
         wat,
         calls: vec![call("run", vec![], Res::I32)],
         oracle: false,
-        capabilities: vec!["wasi:fd_write".to_string()],
+        capabilities: vec![],
     };
     let (lines, stdout) = run_differential(&fixture);
     assert!(stdout.contains("wasi-ok"), "stdout was: {stdout}");
@@ -703,7 +1109,7 @@ fn wasm_lower_wasi_fd_write_capability_gate() {
 }
 
 #[test]
-fn wasm_lower_wasi_file_surface_works_and_is_gated() {
+fn wasm_lower_wasi_file_surface_works_with_full_host_access() {
     if !tools_available() {
         eprintln!("skip: wat2wasm/node/rustc not all present on this host");
         return;
@@ -741,29 +1147,9 @@ fn wasm_lower_wasi_file_surface_works_and_is_gated() {
     let wasm_path = wat2wasm(wat, &dir);
     let bytes = fs::read(&wasm_path).expect("read wasm");
 
-    // Denied without the matching capability (stage: capability).
-    let ctx = inkwell::context::Context::create();
-    let err = press::wasm_lower::lower_module(
-        &ctx,
-        &bytes,
-        &press::wasm_lower::LowerOptions::default(),
-    )
-    .err()
-    .expect("path_open without capability must be denied");
-    assert_eq!(err.stage, "capability", "got: {err}");
-
+    // Full host access: path_open lowers without any capability declaration.
     let mut opts = press::wasm_lower::LowerOptions::default();
     opts.preopen_dir = Some(preopen.display().to_string());
-    opts.capabilities = [
-        "wasi:path_open",
-        "wasi:fd_write",
-        "wasi:fd_seek",
-        "wasi:fd_read",
-        "wasi:fd_close",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
     let obj = dir.join("wasifile.o");
     press::wasm_lower::lower_to_object(&bytes, &opts, &obj)
         .unwrap_or_else(|e| panic!("wasi file fixture failed to lower: {e}"));
@@ -937,7 +1323,7 @@ fn wasm_smith_modules_lower_or_reject_cleanly() {
                     Ok(_) => lowered += 1,
                     Err(e) => {
                         assert!(
-                            e.stage == "lower" || e.stage == "capability",
+                            e.stage == "lower" || e.stage == "validate",
                             "seed {seed}: unexpected stage {} ({e})",
                             e.stage
                         );

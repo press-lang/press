@@ -9,14 +9,13 @@ Scope (root package `press`, i.e. press/Cargo.lock):
     substitutes for the crates.io copy,
   * system libraries press links against: LLVM 21 (incl. Polly/ISL when real
     archives are used instead of the empty stubs in press/build.rs) and zstd,
-  * optional shim runtimes press *links at build time when their language is
-    used* (Node, JVM, Ruby, Lua, wasmtime) and the Python child / forked
-    worker — listed in system/ with an explicit note that inclusion is
-    conditional. Their full texts are fetched from upstream where a local
-    copy is not reliably present.
+  * optional host-bridge runtimes press may launch during builds (Node, JVM,
+    Ruby, Lua, Python) — listed in system/ with an explicit note that
+    inclusion is conditional. Their full texts are fetched from upstream
+    where a local copy is not reliably present.
 
 press's own licence stays at press/LICENSE (MIT) and is referenced, not
-duplicated. The nested backend crates under src/backends/* and
+duplicated. The nested crate under src/press-rt and the old backend crates
 src/press-rt each carry their own Cargo.lock and are NOT part of the root
 lock — they are flagged in INDEX.md, not collected here. (The deprecated
 nested pressui/ crate was deleted in rev 16; pressUI's canonical plugin
@@ -407,18 +406,18 @@ def main(argv: list[str]) -> int:
     # Keep a marker file so the tree shows these were considered.
     desired["system/optional-shims.md"] = (
         "# Optional shim runtimes (linked only when their language is used)\n\n"
-        "press itself (rho/presslang) does not link these. `rho build` compiles and\n"
-        "links a shim only for languages a project actually steals (see\n"
-        "press/ecosystems/*.toml), and each shim's licence applies to programs\n"
-        "built with it:\n\n"
-        "- Node.js (javascript/typescript shim): MIT-style licence in the Node\n"
+        "press itself (rho/presslang) does not link these. `rho build` uses a\n"
+        "language runtime only for languages a project actually steals (see\n"
+        "press/ecosystems/*.toml), and each runtime's licence applies to programs\n"
+        "built or bridged with it:\n\n"
+        "- Node.js (javascript/typescript): MIT-style licence in the Node\n"
         "  distribution (LICENSE in the Node source/binary tarball).\n"
         "- JVM / Java / Kotlin: GPL-2.0 with Classpath Exception (OpenJDK) —\n"
         "  see the JDK's LICENSE + ASSEMBLY_EXCEPTION files.\n"
-        "- Ruby: Ruby Licence / BSD-2-Clause dual (see libruby distribution).\n"
-        "- Python: PSF Licence (child process via src/backends/python; not linked).\n"
+        "- Ruby: Ruby Licence / BSD-2-Clause dual (see ruby.wasm distribution).\n"
+        "- Python: PSF Licence (CPython wasm32-wasi runtime or host bridge).\n"
         "- Lua: MIT (text fetched into system/lua/ by this generator).\n"
-        "- wasmtime: Apache-2.0 with LLVM Exception (text in system/wasmtime/).\n\n"
+        "- wasm-aot: no external runtime; lowered in-process by press::wasm_lower.\n\n"
         "Present on generation host: "
         + (", ".join(present_optional) if present_optional else "none detected")
         + ".\n"
@@ -454,15 +453,15 @@ def main(argv: list[str]) -> int:
         "  Polly (LGPL-2.1+) archives are linked, their terms apply to that build.",
         "- `system/zstd/` — zstd (BSD-2-Clause or GPL-2.0, dual), pulled in by",
         "  llvm-sys as a system library (`-lzstd`).",
-        "- `system/optional-shims.md` — runtimes linked only for projects that",
-        "  steal the matching language (Node/JVM/Ruby/Python/Lua/wasmtime).",
+        "- `system/optional-shims.md` — runtime licences for languages a",
+        "  project steals (Node/JVM/Ruby/Python/Lua/wasm-aot).",
         "",
         "## Not included (separate lockfiles / repos)",
         "",
-        "- Nested backend crates (`src/backends/*/` Rust staticlibs and\n"
-        "  `src/press-rt/`) have their own Cargo.lock files and are not part\n"
-        "  of the root lock above; the wasmtime backend's closure is reviewed\n"
-        "  in `docs/dependency-licence-review.md`. The sibling `pressUI/`\n"
+        "- Nested crates (`src/press-rt/`) have their own Cargo.lock files and\n"
+        "  are not part of the root lock above; the old Rust shim crates under\n"
+        "  `src/backends/` were deleted and are documented in\n"
+        "  `docs/dependency-licence-review.md`. The sibling `pressUI/`\n"
         "  plugin repo carries its own `license/` tree (generated from its\n"
         "  own lock by its own `license/tools/generate_licenses.py`); it is a\n"
         "  separate repo checkout, not part of this one. (The deprecated\n"

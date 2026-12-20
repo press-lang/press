@@ -14,17 +14,19 @@
 //! where the differential tests and the crossing row agree).
 //!
 //! Lane scope (v1, named errors - never silent miscompilation):
-//! - types i32/i64/f32/f64 (+ funcref tables), one i32 index memory,
+//! - types i32/i64/f32/f64/v128 (+ funcref tables), one i32 index memory,
 //!   multi-value, sign-extension, saturating truncation, bulk memory,
-//!   reference-types funcref tables, extended const;
-//! - rejected at validate time (`stage: "validate"`): SIMD, relaxed SIMD,
+//!   reference-types funcref tables, extended const, full SIMD (all 236
+//!   standard SIMD operators lower; relaxed SIMD is rejected);
+//! - rejected at validate time (`stage: "validate"`): relaxed SIMD,
 //!   threads/shared memory, tail calls, multi-memory, exceptions,
 //!   memory64, GC/function-references/component model, wide arithmetic;
-//! - imports: a WASI p1 subset implemented in-module (`fd_write`,
-//!   `fd_read`, `proc_exit`, `clock_time_get`, `random_get`,
-//!   `sched_yield`, `args_*`, `environ_*`) gated by §21.1 capabilities
-//!   (`wasi:<name>`, denied -> `stage: "capability"`); any other function
-//!   import is declared external for the embedder to link;
+//! - imports: the WASI p1 surface (`WASI_SUBSET`) implemented in-module
+//!   (`fd_*`, `path_*`, `sock_accept/recv/send/shutdown`, `poll_oneoff`,
+//!   stdio, clock/random, args/environ) with full host access (the old
+//!   capability gate is gone); any other function import must be bound to a
+//!   static runtime symbol or lowering fails with a named missing-import
+//!   error;
 //! - memory backing is an `mmap(PROT_NONE)` reservation of the declared
 //!   maximum (or the full 4 GiB space for unbounded memories) with
 //!   `mprotect` commits on instantiation/grow (spike 2 correction), plus
@@ -47,13 +49,13 @@ use inkwell::{FloatPredicate, IntPredicate, OptimizationLevel};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-pub const LOWERING_VERSION: &str = "2";
+pub const LOWERING_VERSION: &str = "3";
 
 const PAGE: u64 = 65536;
 
 #[derive(Debug, Clone)]
 pub struct LowerError {
-    /// `validate` | `lower` | `capability` (plan §21.1 / §18.2).
+    /// `validate` | `lower` (plan §18.2).
     pub stage: &'static str,
     pub message: String,
 }
@@ -68,12 +70,6 @@ impl LowerError {
     fn lower(message: impl Into<String>) -> Self {
         Self {
             stage: "lower",
-            message: message.into(),
-        }
-    }
-    fn capability(message: impl Into<String>) -> Self {
-        Self {
-            stage: "capability",
             message: message.into(),
         }
     }
@@ -98,7 +94,8 @@ type LResult<T> = Result<T, LowerError>;
 pub struct LowerOptions {
     /// Explicit per-access bounds checks (plan §4.2: default on).
     pub bounds_check: bool,
-    /// §21.1 capabilities granted to this guest (e.g. `wasi:fd_write`).
+    /// Retained for source compatibility. Ignored: guest modules get full
+    /// host access and the WASI capability gate has been removed.
     pub capabilities: Vec<String>,
     /// Descriptor `language` string for the press_shim table.
     pub language: String,
@@ -119,6 +116,10 @@ pub struct LowerOptions {
     /// Write the lowered LLVM IR next to the output object (`.ll`) for
     /// inspection (plan stage 3.8). `PRESS_WASM_DUMP_IR=1` also enables it.
     pub dump_ir: bool,
+    /// Thread-safe guest lane (plan decision 7): guest memory, globals,
+    /// tables and init state live in thread-local storage so `spawn()` threads
+    /// each get a fresh guest instance with its own state.
+    pub per_thread: bool,
 }
 
 impl Default for LowerOptions {
@@ -133,6 +134,7 @@ impl Default for LowerOptions {
             preopen_dir: None,
             host_imports: BTreeMap::new(),
             dump_ir: false,
+            per_thread: false,
         }
     }
 }
@@ -143,17 +145,6 @@ impl LowerOptions {
         self.host_imports
             .insert((module.to_string(), name.to_string()), symbol.to_string());
     }
-}
-
-/// §21.1 grant check, mirroring `LanguageDef::grants` (§18.2: one decision
-/// point semantics). Kept as a free function so the lowerer can be driven
-/// from the registry or standalone in tests.
-pub fn grants(capabilities: &[String], capability: &str) -> bool {
-    capabilities.iter().any(|c| {
-        c == capability
-            || c.strip_suffix(":*")
-                .is_some_and(|p| capability.starts_with(p))
-    })
 }
 
 /// Feature set the lane validates against (§18.2 stage 2): the proposal
@@ -734,9 +725,9 @@ const TRAP_MESSAGES: &[(i32, &str)] = &[
     (TRAP_TABLE_OOB, "wasm trap: table access out of bounds"),
 ];
 
-/// WASI p1 subset implemented in-module (plan §18.2), each gated by the
-/// `wasi:<name>` capability (§21.1). Anything else in wasi_snapshot_preview1
-/// is unsupported in this lane version.
+/// WASI p1 subset implemented in-module (plan §18.2), with full host access.
+/// Anything else in wasi_snapshot_preview1 is unsupported in this lane
+/// version.
 const WASI_SUBSET: &[&str] = &[
     "args_get",
     "args_sizes_get",
@@ -909,6 +900,15 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         // LLVMAddGlobal with no initializer is an external declaration;
         // every global we create is a definition starting zeroed.
         g.set_initializer(&ty.const_zero());
+        g
+    }
+    /// Mutable guest state global. On a thread-safe (`free`) lane it is
+    /// thread-local, so each `spawn()` thread gets a fresh guest instance.
+    fn hidden_state_global(&self, ty: BasicTypeEnum<'ctx>, name: &str) -> GlobalValue<'ctx> {
+        let g = self.hidden_global(ty, name);
+        if self.opts.per_thread {
+            g.set_thread_local(true);
+        }
         g
     }
     fn intrinsic(
@@ -1233,15 +1233,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                     ),
                 );
             }
-            if is_wasi && !grants(&self.opts.capabilities, &format!("wasi:{}", imp.name)) {
-                return type_err(
-                    "capability",
-                    format!(
-                        "guest import {}.{} requires capability `wasi:{}` (stage: capability)",
-                        imp.module, imp.name, imp.name
-                    ),
-                );
-            }
             let raw = if is_wasi {
                 self.hidden_fn(&raw_name, fty)
             } else if let Some(symbol) = self
@@ -1283,7 +1274,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         // --- globals ---
         let globals = self.info.globals.clone();
         for (i, g) in globals.iter().enumerate() {
-            let gv = self.hidden_global(
+            let gv = self.hidden_state_global(
                 llvm_ty(self.ctx, g.ty),
                 &format!("{}${}", p, format!("global{i}")),
             );
@@ -1294,16 +1285,16 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             self.mem_initial = self.info.memories[0].initial;
             self.mem_maximum = self.info.memories[0].maximum;
             self.mem_base =
-                Some(self.hidden_global(self.i8pt().into(), &format!("{}$mem_base", p)));
+                Some(self.hidden_state_global(self.i8pt().into(), &format!("{}$mem_base", p)));
             self.mem_pages =
-                Some(self.hidden_global(self.i32t().into(), &format!("{}$mem_pages", p)));
+                Some(self.hidden_state_global(self.i32t().into(), &format!("{}$mem_pages", p)));
         }
         // --- table state ---
         for (i, t) in self.info.tables.iter().enumerate() {
             let cap = t.maximum.unwrap_or(t.initial) as i32;
-            let ptr = self.hidden_global(self.i8pt().into(), &format!("{}$table{}_ptr", p, i));
-            let size = self.hidden_global(self.i32t().into(), &format!("{}$table{}_size", p, i));
-            let caps = self.hidden_global(self.i32t().into(), &format!("{}$table{}_cap", p, i));
+            let ptr = self.hidden_state_global(self.i8pt().into(), &format!("{}$table{}_ptr", p, i));
+            let size = self.hidden_state_global(self.i32t().into(), &format!("{}$table{}_size", p, i));
+            let caps = self.hidden_state_global(self.i32t().into(), &format!("{}$table{}_cap", p, i));
             self.table_ptrs.push(ptr);
             self.table_sizes.push(size);
             self.table_caps.push(caps);
@@ -1312,9 +1303,9 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         // --- func index tables (populated by the init function) ---
         let nfuncs = self.func_values.len() as u32;
         let fptrs_ty = self.i8pt().array_type(nfuncs.max(1));
-        self.func_ptrs = Some(self.hidden_global(fptrs_ty.into(), &format!("{}$func_ptrs", p)));
+        self.func_ptrs = Some(self.hidden_state_global(fptrs_ty.into(), &format!("{}$func_ptrs", p)));
         let fsigs_ty = self.i32t().array_type(nfuncs.max(1));
-        self.func_sigs = Some(self.hidden_global(fsigs_ty.into(), &format!("{}$func_sigs", p)));
+        self.func_sigs = Some(self.hidden_state_global(fsigs_ty.into(), &format!("{}$func_sigs", p)));
         // --- segment storage ---
         for (i, seg) in self.info.elems.iter().enumerate() {
             let arr_ty = self.i32t().array_type(seg.items.len() as u32);
@@ -1332,7 +1323,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             }
             g.set_constant(true);
             let dropped =
-                self.hidden_global(self.i8t().into(), &format!("{}$elem{}_dropped", p, i));
+                self.hidden_state_global(self.i8t().into(), &format!("{}$elem{}_dropped", p, i));
             self.elem_globals.push((g, dropped));
         }
         for (i, seg) in self.info.datas.iter().enumerate() {
@@ -1348,12 +1339,12 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             }
             g.set_constant(true);
             let dropped =
-                self.hidden_global(self.i8t().into(), &format!("{}$data{}_dropped", p, i));
+                self.hidden_state_global(self.i8t().into(), &format!("{}$data{}_dropped", p, i));
             self.data_globals.push(g);
             self.data_dropped.push(dropped);
         }
-        self.init_done = self.hidden_global(self.i8t().into(), &format!("{}$init_done", p));
-        self.init_status = self.hidden_global(self.i32t().into(), &format!("{}$init_status", p));
+        self.init_done = self.hidden_state_global(self.i8t().into(), &format!("{}$init_done", p));
+        self.init_status = self.hidden_state_global(self.i32t().into(), &format!("{}$init_status", p));
         // WASI preopen directory (guest fd 3). The path is baked into the
         // object string data; `rho build` sets it to the language sandbox.
         let preopen_path = self
@@ -1376,7 +1367,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         pp_g.set_initializer(&self.i8t().const_array(&pp_bytes));
         pp_g.set_constant(true);
         self.preopen_path = Some(pp_g);
-        let pfd = self.hidden_global(self.i32t().into(), &format!("{}$preopen_fd", p));
+        let pfd = self.hidden_state_global(self.i32t().into(), &format!("{}$preopen_fd", p));
         pfd.set_initializer(&self.i32t().const_int(u32::MAX as u64, false));
         self.preopen_fd = Some(pfd);
         Ok(())
@@ -7019,11 +7010,941 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             Op::I32x4MinU => self.simd_minmax(st, i32v, IntPredicate::ULT, true),
             Op::I32x4MaxS => self.simd_minmax(st, i32v, IntPredicate::SLT, false),
             Op::I32x4MaxU => self.simd_minmax(st, i32v, IntPredicate::ULT, false),
+            // loads / stores (splat, widen, zero, lane)
+            Op::V128Load8x8S { memarg } => {
+                let src = self.ctx.i8_type().vec_type(8);
+                self.simd_load_extend(st, &memarg, src, i16v, 8, true)
+            }
+            Op::V128Load8x8U { memarg } => {
+                let src = self.ctx.i8_type().vec_type(8);
+                self.simd_load_extend(st, &memarg, src, i16v, 8, false)
+            }
+            Op::V128Load16x4S { memarg } => {
+                let src = self.ctx.i16_type().vec_type(4);
+                self.simd_load_extend(st, &memarg, src, i32v, 8, true)
+            }
+            Op::V128Load16x4U { memarg } => {
+                let src = self.ctx.i16_type().vec_type(4);
+                self.simd_load_extend(st, &memarg, src, i32v, 8, false)
+            }
+            Op::V128Load32x2S { memarg } => {
+                let src = self.ctx.i32_type().vec_type(2);
+                self.simd_load_extend(st, &memarg, src, i64v, 8, true)
+            }
+            Op::V128Load32x2U { memarg } => {
+                let src = self.ctx.i32_type().vec_type(2);
+                self.simd_load_extend(st, &memarg, src, i64v, 8, false)
+            }
+            Op::V128Load8Splat { memarg } => {
+                self.simd_load_splat(st, &memarg, self.i8t().into(), i8v, 1, 16)
+            }
+            Op::V128Load16Splat { memarg } => {
+                self.simd_load_splat(st, &memarg, self.ctx.i16_type().into(), i16v, 2, 8)
+            }
+            Op::V128Load32Splat { memarg } => {
+                self.simd_load_splat(st, &memarg, self.i32t().into(), i32v, 4, 4)
+            }
+            Op::V128Load64Splat { memarg } => {
+                self.simd_load_splat(st, &memarg, self.i64t().into(), i64v, 8, 2)
+            }
+            Op::V128Load32Zero { memarg } => self.simd_load_zero(st, &memarg, self.i32t(), i32v, 4),
+            Op::V128Load64Zero { memarg } => self.simd_load_zero(st, &memarg, self.i64t(), i64v, 8),
+            Op::V128Load8Lane { memarg, lane } => {
+                self.simd_load_lane(st, &memarg, lane, self.i8t().into(), i8v, 1)
+            }
+            Op::V128Load16Lane { memarg, lane } => {
+                self.simd_load_lane(st, &memarg, lane, self.ctx.i16_type().into(), i16v, 2)
+            }
+            Op::V128Load32Lane { memarg, lane } => {
+                self.simd_load_lane(st, &memarg, lane, self.i32t().into(), i32v, 4)
+            }
+            Op::V128Load64Lane { memarg, lane } => {
+                self.simd_load_lane(st, &memarg, lane, self.i64t().into(), i64v, 8)
+            }
+            Op::V128Store8Lane { memarg, lane } => {
+                self.simd_store_lane(st, &memarg, lane, i8v, 1)
+            }
+            Op::V128Store16Lane { memarg, lane } => {
+                self.simd_store_lane(st, &memarg, lane, i16v, 2)
+            }
+            Op::V128Store32Lane { memarg, lane } => {
+                self.simd_store_lane(st, &memarg, lane, i32v, 4)
+            }
+            Op::V128Store64Lane { memarg, lane } => {
+                self.simd_store_lane(st, &memarg, lane, i64v, 8)
+            }
+            // reductions
+            Op::I8x16Popcnt => self.simd_popcnt(st),
+            Op::I8x16Bitmask => self.simd_bitmask(st, i8v, 16),
+            Op::I16x8Bitmask => self.simd_bitmask(st, i16v, 8),
+            Op::I32x4Bitmask => self.simd_bitmask(st, i32v, 4),
+            Op::I64x2Bitmask => self.simd_bitmask(st, i64v, 2),
+            // narrowing
+            Op::I8x16NarrowI16x8S => {
+                self.simd_narrow(st, i16v, self.ctx.i16_type(), i8v, self.i8t(), 8, true)
+            }
+            Op::I8x16NarrowI16x8U => {
+                self.simd_narrow(st, i16v, self.ctx.i16_type(), i8v, self.i8t(), 8, false)
+            }
+            Op::I16x8NarrowI32x4S => {
+                self.simd_narrow(st, i32v, self.i32t(), i16v, self.ctx.i16_type(), 4, true)
+            }
+            Op::I16x8NarrowI32x4U => {
+                self.simd_narrow(st, i32v, self.i32t(), i16v, self.ctx.i16_type(), 4, false)
+            }
+            // saturating arithmetic
+            Op::I8x16AddSatS => self.simd_sat_arith(st, i8v, 8, 16, true, true),
+            Op::I8x16AddSatU => self.simd_sat_arith(st, i8v, 8, 16, false, true),
+            Op::I8x16SubSatS => self.simd_sat_arith(st, i8v, 8, 16, true, false),
+            Op::I8x16SubSatU => self.simd_sat_arith(st, i8v, 8, 16, false, false),
+            Op::I16x8AddSatS => self.simd_sat_arith(st, i16v, 16, 8, true, true),
+            Op::I16x8AddSatU => self.simd_sat_arith(st, i16v, 16, 8, false, true),
+            Op::I16x8SubSatS => self.simd_sat_arith(st, i16v, 16, 8, true, false),
+            Op::I16x8SubSatU => self.simd_sat_arith(st, i16v, 16, 8, false, false),
+            Op::I8x16AvgrU => self.simd_avgr(st, i8v, 16),
+            Op::I16x8AvgrU => self.simd_avgr(st, i16v, 8),
+            // pairwise widening / dot / q15mulr
+            Op::I16x8ExtAddPairwiseI8x16S => {
+                self.simd_extadd_pairwise(st, i8v, i16v, self.ctx.i16_type(), 8, true)
+            }
+            Op::I16x8ExtAddPairwiseI8x16U => {
+                self.simd_extadd_pairwise(st, i8v, i16v, self.ctx.i16_type(), 8, false)
+            }
+            Op::I32x4ExtAddPairwiseI16x8S => {
+                self.simd_extadd_pairwise(st, i16v, i32v, self.i32t(), 4, true)
+            }
+            Op::I32x4ExtAddPairwiseI16x8U => {
+                self.simd_extadd_pairwise(st, i16v, i32v, self.i32t(), 4, false)
+            }
+            Op::I16x8Q15MulrSatS => self.simd_q15mulr(st),
+            // widening extend / extmul
+            Op::I16x8ExtendLowI8x16S => {
+                self.simd_extend(st, i8v, i16v, self.ctx.i16_type(), 8, false, true)
+            }
+            Op::I16x8ExtendHighI8x16S => {
+                self.simd_extend(st, i8v, i16v, self.ctx.i16_type(), 8, true, true)
+            }
+            Op::I16x8ExtendLowI8x16U => {
+                self.simd_extend(st, i8v, i16v, self.ctx.i16_type(), 8, false, false)
+            }
+            Op::I16x8ExtendHighI8x16U => {
+                self.simd_extend(st, i8v, i16v, self.ctx.i16_type(), 8, true, false)
+            }
+            Op::I32x4ExtendLowI16x8S => {
+                self.simd_extend(st, i16v, i32v, self.i32t(), 4, false, true)
+            }
+            Op::I32x4ExtendHighI16x8S => {
+                self.simd_extend(st, i16v, i32v, self.i32t(), 4, true, true)
+            }
+            Op::I32x4ExtendLowI16x8U => {
+                self.simd_extend(st, i16v, i32v, self.i32t(), 4, false, false)
+            }
+            Op::I32x4ExtendHighI16x8U => {
+                self.simd_extend(st, i16v, i32v, self.i32t(), 4, true, false)
+            }
+            Op::I64x2ExtendLowI32x4S => {
+                self.simd_extend(st, i32v, i64v, self.i64t(), 2, false, true)
+            }
+            Op::I64x2ExtendHighI32x4S => {
+                self.simd_extend(st, i32v, i64v, self.i64t(), 2, true, true)
+            }
+            Op::I64x2ExtendLowI32x4U => {
+                self.simd_extend(st, i32v, i64v, self.i64t(), 2, false, false)
+            }
+            Op::I64x2ExtendHighI32x4U => {
+                self.simd_extend(st, i32v, i64v, self.i64t(), 2, true, false)
+            }
+            Op::I16x8ExtMulLowI8x16S => {
+                self.simd_extmul(st, i8v, i16v, self.ctx.i16_type(), 8, false, true)
+            }
+            Op::I16x8ExtMulHighI8x16S => {
+                self.simd_extmul(st, i8v, i16v, self.ctx.i16_type(), 8, true, true)
+            }
+            Op::I16x8ExtMulLowI8x16U => {
+                self.simd_extmul(st, i8v, i16v, self.ctx.i16_type(), 8, false, false)
+            }
+            Op::I16x8ExtMulHighI8x16U => {
+                self.simd_extmul(st, i8v, i16v, self.ctx.i16_type(), 8, true, false)
+            }
+            Op::I32x4ExtMulLowI16x8S => {
+                self.simd_extmul(st, i16v, i32v, self.i32t(), 4, false, true)
+            }
+            Op::I32x4ExtMulHighI16x8S => {
+                self.simd_extmul(st, i16v, i32v, self.i32t(), 4, true, true)
+            }
+            Op::I32x4ExtMulLowI16x8U => {
+                self.simd_extmul(st, i16v, i32v, self.i32t(), 4, false, false)
+            }
+            Op::I32x4ExtMulHighI16x8U => {
+                self.simd_extmul(st, i16v, i32v, self.i32t(), 4, true, false)
+            }
+            Op::I64x2ExtMulLowI32x4S => {
+                self.simd_extmul(st, i32v, i64v, self.i64t(), 2, false, true)
+            }
+            Op::I64x2ExtMulHighI32x4S => {
+                self.simd_extmul(st, i32v, i64v, self.i64t(), 2, true, true)
+            }
+            Op::I64x2ExtMulLowI32x4U => {
+                self.simd_extmul(st, i32v, i64v, self.i64t(), 2, false, false)
+            }
+            Op::I64x2ExtMulHighI32x4U => {
+                self.simd_extmul(st, i32v, i64v, self.i64t(), 2, true, false)
+            }
+            Op::I32x4DotI16x8S => self.simd_dot(st),
+            // float rounding / min / max / pmin / pmax
+            Op::F32x4Ceil => self.simd_float_un_intr(st, f32v, "llvm.ceil"),
+            Op::F32x4Floor => self.simd_float_un_intr(st, f32v, "llvm.floor"),
+            Op::F32x4Trunc => self.simd_float_un_intr(st, f32v, "llvm.trunc"),
+            Op::F32x4Nearest => self.simd_float_un_intr(st, f32v, "llvm.nearbyint"),
+            Op::F32x4Sqrt => self.simd_float_un_intr(st, f32v, "llvm.sqrt"),
+            Op::F64x2Ceil => self.simd_float_un_intr(st, f64v, "llvm.ceil"),
+            Op::F64x2Floor => self.simd_float_un_intr(st, f64v, "llvm.floor"),
+            Op::F64x2Trunc => self.simd_float_un_intr(st, f64v, "llvm.trunc"),
+            Op::F64x2Nearest => self.simd_float_un_intr(st, f64v, "llvm.nearbyint"),
+            Op::F64x2Sqrt => self.simd_float_un_intr(st, f64v, "llvm.sqrt"),
+            Op::F32x4Min => self.simd_float_minmax(st, f32v, "llvm.minimum"),
+            Op::F32x4Max => self.simd_float_minmax(st, f32v, "llvm.maximum"),
+            Op::F64x2Min => self.simd_float_minmax(st, f64v, "llvm.minimum"),
+            Op::F64x2Max => self.simd_float_minmax(st, f64v, "llvm.maximum"),
+            Op::F32x4PMin => self.simd_float_pminmax(st, f32v, true),
+            Op::F32x4PMax => self.simd_float_pminmax(st, f32v, false),
+            Op::F64x2PMin => self.simd_float_pminmax(st, f64v, true),
+            Op::F64x2PMax => self.simd_float_pminmax(st, f64v, false),
+            // conversions
+            Op::I32x4TruncSatF32x4S => self.simd_trunc_sat_vec(st, true),
+            Op::I32x4TruncSatF32x4U => self.simd_trunc_sat_vec(st, false),
+            Op::I32x4TruncSatF64x2SZero => self.simd_trunc_sat_f64_zero(st, true),
+            Op::I32x4TruncSatF64x2UZero => self.simd_trunc_sat_f64_zero(st, false),
+            Op::F32x4ConvertI32x4S => self.simd_convert_i32_to_f32(st, true),
+            Op::F32x4ConvertI32x4U => self.simd_convert_i32_to_f32(st, false),
+            Op::F64x2ConvertLowI32x4S => self.simd_convert_low_i32_to_f64(st, true),
+            Op::F64x2ConvertLowI32x4U => self.simd_convert_low_i32_to_f64(st, false),
+            Op::F32x4DemoteF64x2Zero => self.simd_demote_zero(st),
+            Op::F64x2PromoteLowF32x4 => self.simd_promote_low(st),
             other => type_err(
                 "lower",
                 format!("unsupported SIMD operator in the wasm-aot lane: {other:?}"),
             ),
         }
+    }
+    fn simd_load_extend(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        memarg: &wasmparser::MemArg,
+        src_view: VectorType<'ctx>,
+        dst_view: VectorType<'ctx>,
+        bytes: u64,
+        signed: bool,
+    ) -> LResult<()> {
+        let offset = self.check_memarg(memarg)?;
+        let addr = as_int(self.pop_ty(st, WTy::I32));
+        let ptr = self.mem_ptr(st, addr, offset, bytes)?;
+        let raw = self.builder.build_load(src_view, ptr, "lx")?.into_vector_value();
+        let ext = if signed {
+            self.builder.build_int_s_extend_or_bit_cast(raw, dst_view, "lx_s")?
+        } else {
+            self.builder.build_int_z_extend_or_bit_cast(raw, dst_view, "lx_u")?
+        };
+        let out = self.back_to_v128(ext)?;
+        self.push(st, out);
+        Ok(())
+    }
+    fn simd_load_splat(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        memarg: &wasmparser::MemArg,
+        lane_ty: BasicTypeEnum<'ctx>,
+        view: VectorType<'ctx>,
+        bytes: u64,
+        lanes: u32,
+    ) -> LResult<()> {
+        let offset = self.check_memarg(memarg)?;
+        let addr = as_int(self.pop_ty(st, WTy::I32));
+        let ptr = self.mem_ptr(st, addr, offset, bytes)?;
+        let raw = self.builder.build_load(lane_ty, ptr, "lsp")?;
+        let v = self.splat_lanes(view, raw, lanes)?;
+        let out = self.back_to_v128(v)?;
+        self.push(st, out);
+        Ok(())
+    }
+    fn simd_load_zero(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        memarg: &wasmparser::MemArg,
+        lane_ty: inkwell::types::IntType<'ctx>,
+        view: VectorType<'ctx>,
+        bytes: u64,
+    ) -> LResult<()> {
+        let offset = self.check_memarg(memarg)?;
+        let addr = as_int(self.pop_ty(st, WTy::I32));
+        let ptr = self.mem_ptr(st, addr, offset, bytes)?;
+        let raw = self.builder.build_load(lane_ty, ptr, "lz")?.into_int_value();
+        let base = view.const_zero();
+        let inserted = self.builder.build_insert_element(
+            base,
+            raw,
+            self.i32t().const_int(0, false),
+            "lz_i",
+        )?;
+        let out = self.back_to_v128(inserted)?;
+        self.push(st, out);
+        Ok(())
+    }
+    fn simd_load_lane(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        memarg: &wasmparser::MemArg,
+        lane: u8,
+        lane_ty: BasicTypeEnum<'ctx>,
+        view: VectorType<'ctx>,
+        bytes: u64,
+    ) -> LResult<()> {
+        let offset = self.check_memarg(memarg)?;
+        let v = self.pop_ty(st, WTy::V128);
+        let addr = as_int(self.pop_ty(st, WTy::I32));
+        let ptr = self.mem_ptr(st, addr, offset, bytes)?;
+        let raw = self.builder.build_load(lane_ty, ptr, "ll")?;
+        let av = self.vec_of(v, view, "ll_v")?;
+        let inserted = self.builder.build_insert_element(
+            av,
+            raw,
+            self.i32t().const_int(lane as u64, false),
+            "ll_i",
+        )?;
+        let out = self.back_to_v128(inserted)?;
+        self.push(st, out);
+        Ok(())
+    }
+    fn simd_store_lane(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        memarg: &wasmparser::MemArg,
+        lane: u8,
+        view: VectorType<'ctx>,
+        bytes: u64,
+    ) -> LResult<()> {
+        let offset = self.check_memarg(memarg)?;
+        let v = self.pop_ty(st, WTy::V128);
+        let addr = as_int(self.pop_ty(st, WTy::I32));
+        let ptr = self.mem_ptr(st, addr, offset, bytes)?;
+        let av = self.vec_of(v, view, "sl_v")?;
+        let element = self
+            .builder
+            .build_extract_element(av, self.i32t().const_int(lane as u64, false), "sl_e")?;
+        self.builder.build_store(ptr, element)?;
+        Ok(())
+    }
+    fn simd_bitmask(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        view: VectorType<'ctx>,
+        lanes: u32,
+    ) -> LResult<()> {
+        let a = self.pop_ty(st, WTy::V128);
+        let av = self.vec_of(a, view, "bm_v")?;
+        let mut acc = self.i32t().const_int(0, false);
+        for i in 0..lanes {
+            let x = self
+                .builder
+                .build_extract_element(av, self.i32t().const_int(i as u64, false), "bm_e")?
+                .into_int_value();
+            let zero = x.get_type().const_int(0, false);
+            let neg = self
+                .builder
+                .build_int_compare(IntPredicate::SLT, x, zero, "bm_c")?;
+            let bit = self.builder.build_int_z_extend(neg, self.i32t(), "bm_b")?;
+            let shifted = self.builder.build_left_shift(
+                bit,
+                self.i32t().const_int(i as u64, false),
+                "bm_s",
+            )?;
+            acc = self.builder.build_or(acc, shifted, "bm_o")?;
+        }
+        self.push(st, acc.into());
+        Ok(())
+    }
+    fn simd_popcnt(&mut self, st: &mut FnState<'ctx>) -> LResult<()> {
+        let a = self.pop_ty(st, WTy::V128);
+        let view = self.ctx.i8_type().vec_type(16);
+        let av = self.vec_of(a, view, "pc_v")?;
+        let ty: BasicTypeEnum<'ctx> = view.into();
+        let r = self.call_intrinsic("llvm.ctpop.i8", &[ty], &[av.into()])?;
+        let out = self.back_to_v128(r.into_vector_value())?;
+        self.push(st, out);
+        Ok(())
+    }
+    fn simd_narrow(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        src_view: VectorType<'ctx>,
+        src_int: inkwell::types::IntType<'ctx>,
+        dst_view: VectorType<'ctx>,
+        dst_int: inkwell::types::IntType<'ctx>,
+        src_lanes: u32,
+        signed: bool,
+    ) -> LResult<()> {
+        let b = self.pop_ty(st, WTy::V128);
+        let a = self.pop_ty(st, WTy::V128);
+        let av = self.vec_of(a, src_view, "nw_a")?;
+        let bv = self.vec_of(b, src_view, "nw_b")?;
+        let dst_bits = dst_int.get_bit_width();
+        let lo: i128 = if signed { -(1i128 << (dst_bits - 1)) } else { 0 };
+        let hi: i128 = if signed {
+            (1i128 << (dst_bits - 1)) - 1
+        } else {
+            (1i128 << dst_bits) - 1
+        };
+        let lo_v = src_int.const_int(lo as i64 as u64, false);
+        let hi_v = src_int.const_int(hi as i64 as u64, false);
+        let mut out = dst_view.const_zero();
+        for (which, vec) in [av, bv].into_iter().enumerate() {
+            for i in 0..src_lanes {
+                let x = self
+                    .builder
+                    .build_extract_element(
+                        vec,
+                        self.i32t().const_int(i as u64, false),
+                        "nw_e",
+                    )?
+                    .into_int_value();
+                let below = self
+                    .builder
+                    .build_int_compare(IntPredicate::SLT, x, lo_v, "nw_lo")?;
+                let x1 = self
+                    .builder
+                    .build_select(below, lo_v, x, "nw_cl")?
+                    .into_int_value();
+                let above = self
+                    .builder
+                    .build_int_compare(IntPredicate::SGT, x1, hi_v, "nw_hi")?;
+                let x2 = self
+                    .builder
+                    .build_select(above, hi_v, x1, "nw_ch")?
+                    .into_int_value();
+                let t = self.builder.build_int_truncate(x2, dst_int, "nw_t")?;
+                let idx = which as u32 * src_lanes + i;
+                out = self.builder.build_insert_element(
+                    out,
+                    t,
+                    self.i32t().const_int(idx as u64, false),
+                    "nw_i",
+                )?;
+            }
+        }
+        let v = self.back_to_v128(out)?;
+        self.push(st, v);
+        Ok(())
+    }
+    fn simd_sat_arith(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        view: VectorType<'ctx>,
+        lane_bits: u32,
+        lanes: u32,
+        signed: bool,
+        is_add: bool,
+    ) -> LResult<()> {
+        let b = self.pop_ty(st, WTy::V128);
+        let a = self.pop_ty(st, WTy::V128);
+        let av = self.vec_of(a, view, "sat_a")?;
+        let bv = self.vec_of(b, view, "sat_b")?;
+        let lo: i64 = if signed { -(1i64 << (lane_bits - 1)) } else { 0 };
+        let hi: i64 = if signed {
+            (1i64 << (lane_bits - 1)) - 1
+        } else {
+            (1i64 << lane_bits) - 1
+        };
+        let lo_v = self.i32t().const_int(lo as u64, false);
+        let hi_v = self.i32t().const_int(hi as u64, false);
+        let mut out = view.const_zero();
+        for i in 0..lanes {
+            let x = self
+                .builder
+                .build_extract_element(av, self.i32t().const_int(i as u64, false), "sat_x")?
+                .into_int_value();
+            let y = self
+                .builder
+                .build_extract_element(bv, self.i32t().const_int(i as u64, false), "sat_y")?
+                .into_int_value();
+            let (xw, yw) = if signed {
+                (
+                    self.builder.build_int_s_extend(x, self.i32t(), "sat_xw")?,
+                    self.builder.build_int_s_extend(y, self.i32t(), "sat_yw")?,
+                )
+            } else {
+                (
+                    self.builder.build_int_z_extend(x, self.i32t(), "sat_xw")?,
+                    self.builder.build_int_z_extend(y, self.i32t(), "sat_yw")?,
+                )
+            };
+            let r = if is_add {
+                self.builder.build_int_add(xw, yw, "sat_add")?
+            } else {
+                self.builder.build_int_sub(xw, yw, "sat_sub")?
+            };
+            let below = self
+                .builder
+                .build_int_compare(IntPredicate::SLT, r, lo_v, "sat_lo")?;
+            let r1 = self
+                .builder
+                .build_select(below, lo_v, r, "sat_cl")?
+                .into_int_value();
+            let above = self
+                .builder
+                .build_int_compare(IntPredicate::SGT, r1, hi_v, "sat_hi")?;
+            let r2 = self
+                .builder
+                .build_select(above, hi_v, r1, "sat_ch")?
+                .into_int_value();
+            let t = self.builder.build_int_truncate(r2, x.get_type(), "sat_t")?;
+            out = self.builder.build_insert_element(
+                out,
+                t,
+                self.i32t().const_int(i as u64, false),
+                "sat_i",
+            )?;
+        }
+        let v = self.back_to_v128(out)?;
+        self.push(st, v);
+        Ok(())
+    }
+    fn simd_avgr(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        view: VectorType<'ctx>,
+        lanes: u32,
+    ) -> LResult<()> {
+        let b = self.pop_ty(st, WTy::V128);
+        let a = self.pop_ty(st, WTy::V128);
+        let av = self.vec_of(a, view, "av_a")?;
+        let bv = self.vec_of(b, view, "av_b")?;
+        let one = self.i32t().const_int(1, false);
+        let mut out = view.const_zero();
+        for i in 0..lanes {
+            let idx = self.i32t().const_int(i as u64, false);
+            let x = self.builder.build_extract_element(av, idx, "av_x")?.into_int_value();
+            let y = self.builder.build_extract_element(bv, idx, "av_y")?.into_int_value();
+            let xw = self.builder.build_int_z_extend(x, self.i32t(), "av_xw")?;
+            let yw = self.builder.build_int_z_extend(y, self.i32t(), "av_yw")?;
+            let sum = self.builder.build_int_add(xw, yw, "av_sum")?;
+            let plus = self.builder.build_int_add(sum, one, "av_one")?;
+            let avg = self.builder.build_right_shift(plus, one, false, "av_shr")?;
+            let t = self.builder.build_int_truncate(avg, x.get_type(), "av_t")?;
+            out = self.builder.build_insert_element(out, t, idx, "av_i")?;
+        }
+        let v = self.back_to_v128(out)?;
+        self.push(st, v);
+        Ok(())
+    }
+    fn simd_extadd_pairwise(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        src_view: VectorType<'ctx>,
+        dst_view: VectorType<'ctx>,
+        dst_int: inkwell::types::IntType<'ctx>,
+        out_lanes: u32,
+        signed: bool,
+    ) -> LResult<()> {
+        let a = self.pop_ty(st, WTy::V128);
+        let av = self.vec_of(a, src_view, "ep_a")?;
+        let mut out = dst_view.const_zero();
+        for i in 0..out_lanes {
+            let lo = self.i32t().const_int((2 * i) as u64, false);
+            let hi = self.i32t().const_int((2 * i + 1) as u64, false);
+            let x = self.builder.build_extract_element(av, lo, "ep_x")?.into_int_value();
+            let y = self.builder.build_extract_element(av, hi, "ep_y")?.into_int_value();
+            let (xw, yw) = if signed {
+                (
+                    self.builder.build_int_s_extend(x, dst_int, "ep_xw")?,
+                    self.builder.build_int_s_extend(y, dst_int, "ep_yw")?,
+                )
+            } else {
+                (
+                    self.builder.build_int_z_extend(x, dst_int, "ep_xw")?,
+                    self.builder.build_int_z_extend(y, dst_int, "ep_yw")?,
+                )
+            };
+            let sum = self.builder.build_int_add(xw, yw, "ep_sum")?;
+            out = self.builder.build_insert_element(
+                out,
+                sum,
+                self.i32t().const_int(i as u64, false),
+                "ep_i",
+            )?;
+        }
+        let v = self.back_to_v128(out)?;
+        self.push(st, v);
+        Ok(())
+    }
+    fn simd_q15mulr(&mut self, st: &mut FnState<'ctx>) -> LResult<()> {
+        let b = self.pop_ty(st, WTy::V128);
+        let a = self.pop_ty(st, WTy::V128);
+        let view = self.ctx.i16_type().vec_type(8);
+        let av = self.vec_of(a, view, "q_a")?;
+        let bv = self.vec_of(b, view, "q_b")?;
+        let lo = self.i32t().const_int(-32768i64 as u64, false);
+        let hi = self.i32t().const_int(32767, false);
+        let round = self.i32t().const_int(0x4000, false);
+        let sh = self.i32t().const_int(15, false);
+        let mut out = view.const_zero();
+        for i in 0..8u32 {
+            let idx = self.i32t().const_int(i as u64, false);
+            let x = self.builder.build_extract_element(av, idx, "q_x")?.into_int_value();
+            let y = self.builder.build_extract_element(bv, idx, "q_y")?.into_int_value();
+            let xw = self.builder.build_int_s_extend(x, self.i32t(), "q_xw")?;
+            let yw = self.builder.build_int_s_extend(y, self.i32t(), "q_yw")?;
+            let prod = self.builder.build_int_mul(xw, yw, "q_mul")?;
+            let r0 = self.builder.build_int_add(prod, round, "q_round")?;
+            let r1 = self.builder.build_right_shift(r0, sh, true, "q_shift")?;
+            let below = self
+                .builder
+                .build_int_compare(IntPredicate::SLT, r1, lo, "q_lo")?;
+            let r2 = self
+                .builder
+                .build_select(below, lo, r1, "q_cl")?
+                .into_int_value();
+            let above = self
+                .builder
+                .build_int_compare(IntPredicate::SGT, r2, hi, "q_hi")?;
+            let r3 = self
+                .builder
+                .build_select(above, hi, r2, "q_ch")?
+                .into_int_value();
+            let t = self.builder.build_int_truncate(r3, self.ctx.i16_type(), "q_t")?;
+            out = self.builder.build_insert_element(out, t, idx, "q_i")?;
+        }
+        let v = self.back_to_v128(out)?;
+        self.push(st, v);
+        Ok(())
+    }
+    fn simd_extend(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        src_view: VectorType<'ctx>,
+        dst_view: VectorType<'ctx>,
+        dst_int: inkwell::types::IntType<'ctx>,
+        out_lanes: u32,
+        high: bool,
+        signed: bool,
+    ) -> LResult<()> {
+        let a = self.pop_ty(st, WTy::V128);
+        let av = self.vec_of(a, src_view, "ex_a")?;
+        let mut out = dst_view.const_zero();
+        for i in 0..out_lanes {
+            let src_i = if high { i + out_lanes } else { i };
+            let x = self
+                .builder
+                .build_extract_element(av, self.i32t().const_int(src_i as u64, false), "ex_x")?
+                .into_int_value();
+            let w = if signed {
+                self.builder.build_int_s_extend(x, dst_int, "ex_s")?
+            } else {
+                self.builder.build_int_z_extend(x, dst_int, "ex_z")?
+            };
+            out = self.builder.build_insert_element(
+                out,
+                w,
+                self.i32t().const_int(i as u64, false),
+                "ex_i",
+            )?;
+        }
+        let v = self.back_to_v128(out)?;
+        self.push(st, v);
+        Ok(())
+    }
+    fn simd_extmul(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        src_view: VectorType<'ctx>,
+        dst_view: VectorType<'ctx>,
+        dst_int: inkwell::types::IntType<'ctx>,
+        out_lanes: u32,
+        high: bool,
+        signed: bool,
+    ) -> LResult<()> {
+        let b = self.pop_ty(st, WTy::V128);
+        let a = self.pop_ty(st, WTy::V128);
+        let av = self.vec_of(a, src_view, "em_a")?;
+        let bv = self.vec_of(b, src_view, "em_b")?;
+        let mut out = dst_view.const_zero();
+        for i in 0..out_lanes {
+            let src_i = if high { i + out_lanes } else { i };
+            let idx = self.i32t().const_int(src_i as u64, false);
+            let x = self.builder.build_extract_element(av, idx, "em_x")?.into_int_value();
+            let y = self.builder.build_extract_element(bv, idx, "em_y")?.into_int_value();
+            let (xw, yw) = if signed {
+                (
+                    self.builder.build_int_s_extend(x, dst_int, "em_xw")?,
+                    self.builder.build_int_s_extend(y, dst_int, "em_yw")?,
+                )
+            } else {
+                (
+                    self.builder.build_int_z_extend(x, dst_int, "em_xw")?,
+                    self.builder.build_int_z_extend(y, dst_int, "em_yw")?,
+                )
+            };
+            let prod = self.builder.build_int_mul(xw, yw, "em_mul")?;
+            out = self.builder.build_insert_element(
+                out,
+                prod,
+                self.i32t().const_int(i as u64, false),
+                "em_i",
+            )?;
+        }
+        let v = self.back_to_v128(out)?;
+        self.push(st, v);
+        Ok(())
+    }
+    fn simd_dot(&mut self, st: &mut FnState<'ctx>) -> LResult<()> {
+        let b = self.pop_ty(st, WTy::V128);
+        let a = self.pop_ty(st, WTy::V128);
+        let src = self.ctx.i16_type().vec_type(8);
+        let dst = self.i32t().vec_type(4);
+        let av = self.vec_of(a, src, "dot_a")?;
+        let bv = self.vec_of(b, src, "dot_b")?;
+        let mut out = dst.const_zero();
+        for i in 0..4u32 {
+            let lo = self.i32t().const_int((2 * i) as u64, false);
+            let hi = self.i32t().const_int((2 * i + 1) as u64, false);
+            let a0 = self.builder.build_int_s_extend(
+                self.builder.build_extract_element(av, lo, "dot_a0")?.into_int_value(),
+                self.i32t(),
+                "dot_s",
+            )?;
+            let b0 = self.builder.build_int_s_extend(
+                self.builder.build_extract_element(bv, lo, "dot_b0")?.into_int_value(),
+                self.i32t(),
+                "dot_s",
+            )?;
+            let a1 = self.builder.build_int_s_extend(
+                self.builder.build_extract_element(av, hi, "dot_a1")?.into_int_value(),
+                self.i32t(),
+                "dot_s",
+            )?;
+            let b1 = self.builder.build_int_s_extend(
+                self.builder.build_extract_element(bv, hi, "dot_b1")?.into_int_value(),
+                self.i32t(),
+                "dot_s",
+            )?;
+            let p0 = self.builder.build_int_mul(a0, b0, "dot_m0")?;
+            let p1 = self.builder.build_int_mul(a1, b1, "dot_m1")?;
+            let s = self.builder.build_int_add(p0, p1, "dot_add")?;
+            out = self.builder.build_insert_element(
+                out,
+                s,
+                self.i32t().const_int(i as u64, false),
+                "dot_i",
+            )?;
+        }
+        let v = self.back_to_v128(out)?;
+        self.push(st, v);
+        Ok(())
+    }
+    fn simd_float_un_intr(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        view: VectorType<'ctx>,
+        name: &str,
+    ) -> LResult<()> {
+        let a = self.pop_ty(st, WTy::V128);
+        let av = self.vec_of(a, view, "fu_a")?;
+        let ty: BasicTypeEnum<'ctx> = view.into();
+        let suffix = match view.get_element_type() {
+            BasicTypeEnum::FloatType(ft) if ft == self.ctx.f32_type() => ".v4f32",
+            _ => ".v2f64",
+        };
+        let full = format!("{name}{suffix}");
+        let r = self.call_intrinsic(&full, &[ty], &[av.into()])?;
+        let out = self.back_to_v128(r.into_vector_value())?;
+        self.push(st, out);
+        Ok(())
+    }
+    fn simd_float_minmax(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        view: VectorType<'ctx>,
+        name: &str,
+    ) -> LResult<()> {
+        let b = self.pop_ty(st, WTy::V128);
+        let a = self.pop_ty(st, WTy::V128);
+        let av = self.vec_of(a, view, "fm_a")?;
+        let bv = self.vec_of(b, view, "fm_b")?;
+        let ty: BasicTypeEnum<'ctx> = view.into();
+        let suffix = match view.get_element_type() {
+            BasicTypeEnum::FloatType(ft) if ft == self.ctx.f32_type() => ".v4f32",
+            _ => ".v2f64",
+        };
+        let full = format!("{name}{suffix}");
+        let r = self.call_intrinsic(&full, &[ty], &[av.into(), bv.into()])?;
+        let out = self.back_to_v128(r.into_vector_value())?;
+        self.push(st, out);
+        Ok(())
+    }
+    fn simd_float_pminmax(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        view: VectorType<'ctx>,
+        is_min: bool,
+    ) -> LResult<()> {
+        let b = self.pop_ty(st, WTy::V128);
+        let a = self.pop_ty(st, WTy::V128);
+        let av = self.vec_of(a, view, "pm_a")?;
+        let bv = self.vec_of(b, view, "pm_b")?;
+        let cmp = if is_min {
+            self.builder
+                .build_float_compare(FloatPredicate::OLT, bv, av, "pm_c")?
+        } else {
+            self.builder
+                .build_float_compare(FloatPredicate::OLT, av, bv, "pm_c")?
+        };
+        let r = self.builder.build_select(cmp, bv, av, "pm_r")?;
+        let out = self.back_to_v128(r.into_vector_value())?;
+        self.push(st, out);
+        Ok(())
+    }
+    fn simd_trunc_sat_vec(&mut self, st: &mut FnState<'ctx>, signed: bool) -> LResult<()> {
+        let a = self.pop_ty(st, WTy::V128);
+        let f32v = self.ctx.f32_type().vec_type(4);
+        let av = self.vec_of(a, f32v, "ts_a")?;
+        let dst = self.i32t().vec_type(4);
+        let mut out = dst.const_zero();
+        let name = if signed {
+            "llvm.fptosi.sat.i32.f32"
+        } else {
+            "llvm.fptoui.sat.i32.f32"
+        };
+        let decl: [BasicTypeEnum<'ctx>; 2] = [self.i32t().into(), self.ctx.f32_type().into()];
+        for i in 0..4u32 {
+            let idx = self.i32t().const_int(i as u64, false);
+            let x = self.builder.build_extract_element(av, idx, "ts_x")?;
+            let c = self.call_intrinsic(name, &decl, &[x])?.into_int_value();
+            out = self.builder.build_insert_element(out, c, idx, "ts_i")?;
+        }
+        let v = self.back_to_v128(out)?;
+        self.push(st, v);
+        Ok(())
+    }
+    fn simd_trunc_sat_f64_zero(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        signed: bool,
+    ) -> LResult<()> {
+        let a = self.pop_ty(st, WTy::V128);
+        let f64v = self.ctx.f64_type().vec_type(2);
+        let av = self.vec_of(a, f64v, "tz_a")?;
+        let dst = self.i32t().vec_type(4);
+        let mut out = dst.const_zero();
+        let name = if signed {
+            "llvm.fptosi.sat.i32.f64"
+        } else {
+            "llvm.fptoui.sat.i32.f64"
+        };
+        let decl: [BasicTypeEnum<'ctx>; 2] = [self.i32t().into(), self.ctx.f64_type().into()];
+        for i in 0..2u32 {
+            let idx = self.i32t().const_int(i as u64, false);
+            let x = self.builder.build_extract_element(av, idx, "tz_x")?;
+            let c = self.call_intrinsic(name, &decl, &[x])?.into_int_value();
+            out = self.builder.build_insert_element(out, c, idx, "tz_i")?;
+        }
+        let v = self.back_to_v128(out)?;
+        self.push(st, v);
+        Ok(())
+    }
+    fn simd_convert_i32_to_f32(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        signed: bool,
+    ) -> LResult<()> {
+        let a = self.pop_ty(st, WTy::V128);
+        let src = self.i32t().vec_type(4);
+        let av = self.vec_of(a, src, "cf_a")?;
+        let dst = self.ctx.f32_type().vec_type(4);
+        let mut out = dst.const_zero();
+        for i in 0..4u32 {
+            let idx = self.i32t().const_int(i as u64, false);
+            let x = self
+                .builder
+                .build_extract_element(av, idx, "cf_x")?
+                .into_int_value();
+            let f = if signed {
+                self.builder
+                    .build_signed_int_to_float(x, self.ctx.f32_type(), "cf_s")?
+            } else {
+                self.builder
+                    .build_unsigned_int_to_float(x, self.ctx.f32_type(), "cf_u")?
+            };
+            out = self.builder.build_insert_element(out, f, idx, "cf_i")?;
+        }
+        let v = self.back_to_v128(out)?;
+        self.push(st, v);
+        Ok(())
+    }
+    fn simd_convert_low_i32_to_f64(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        signed: bool,
+    ) -> LResult<()> {
+        let a = self.pop_ty(st, WTy::V128);
+        let src = self.i32t().vec_type(4);
+        let av = self.vec_of(a, src, "cl_a")?;
+        let dst = self.ctx.f64_type().vec_type(2);
+        let mut out = dst.const_zero();
+        for i in 0..2u32 {
+            let idx = self.i32t().const_int(i as u64, false);
+            let x = self
+                .builder
+                .build_extract_element(av, idx, "cl_x")?
+                .into_int_value();
+            let f = if signed {
+                self.builder
+                    .build_signed_int_to_float(x, self.ctx.f64_type(), "cl_s")?
+            } else {
+                self.builder
+                    .build_unsigned_int_to_float(x, self.ctx.f64_type(), "cl_u")?
+            };
+            out = self.builder.build_insert_element(out, f, idx, "cl_i")?;
+        }
+        let v = self.back_to_v128(out)?;
+        self.push(st, v);
+        Ok(())
+    }
+    fn simd_demote_zero(&mut self, st: &mut FnState<'ctx>) -> LResult<()> {
+        let a = self.pop_ty(st, WTy::V128);
+        let src = self.ctx.f64_type().vec_type(2);
+        let av = self.vec_of(a, src, "dz_a")?;
+        let dst = self.ctx.f32_type().vec_type(4);
+        let mut out = dst.const_zero();
+        for i in 0..2u32 {
+            let idx = self.i32t().const_int(i as u64, false);
+            let x = self
+                .builder
+                .build_extract_element(av, idx, "dz_x")?
+                .into_float_value();
+            let f = self.builder.build_float_trunc(x, self.ctx.f32_type(), "dz_f")?;
+            out = self.builder.build_insert_element(out, f, idx, "dz_i")?;
+        }
+        let v = self.back_to_v128(out)?;
+        self.push(st, v);
+        Ok(())
+    }
+    fn simd_promote_low(&mut self, st: &mut FnState<'ctx>) -> LResult<()> {
+        let a = self.pop_ty(st, WTy::V128);
+        let src = self.ctx.f32_type().vec_type(4);
+        let av = self.vec_of(a, src, "pl_a")?;
+        let dst = self.ctx.f64_type().vec_type(2);
+        let mut out = dst.const_zero();
+        for i in 0..2u32 {
+            let idx = self.i32t().const_int(i as u64, false);
+            let x = self
+                .builder
+                .build_extract_element(av, idx, "pl_x")?
+                .into_float_value();
+            let f = self.builder.build_float_ext(x, self.ctx.f64_type(), "pl_f")?;
+            out = self.builder.build_insert_element(out, f, idx, "pl_i")?;
+        }
+        let v = self.back_to_v128(out)?;
+        self.push(st, v);
+        Ok(())
     }
     fn simd_shift(
         &mut self,
@@ -7620,10 +8541,154 @@ pub fn validate_lane(bytes: &[u8]) -> LResult<()> {
     Ok(())
 }
 
+/// Emit the per-language aggregate getter object for split library objects.
+/// Each library lowers to its own object with a unique symbol prefix; this
+/// object builds the single `press_shim_<lang>()` descriptor that points at
+/// every library's wrappers and combines their init/fini hooks.
+pub fn emit_aggregate_getter_object(
+    path: &std::path::Path,
+    language: &str,
+    getter: &str,
+    entries: &[(String, String)],
+    init_symbols: &[String],
+    fini_symbols: &[String],
+) -> LResult<()> {
+    let ctx = Context::create();
+    let module = ctx.create_module(&format!("press-shim-{language}-aggregate"));
+    let builder = ctx.create_builder();
+    let i32t = ctx.i32_type();
+    let i8t = ctx.i8_type();
+    let i8p = ctx.ptr_type(inkwell::AddressSpace::default());
+
+    let press_fn_ty = i32t.fn_type(&[i8p.into(), i32t.into(), i8p.into()], false);
+    let mut wrapper_ptrs: Vec<inkwell::values::PointerValue> = Vec::new();
+    let mut name_globals: Vec<GlobalValue> = Vec::new();
+    for (i, (name, symbol)) in entries.iter().enumerate() {
+        let mut bytes: Vec<u8> = name.as_bytes().to_vec();
+        bytes.push(0);
+        let vals: Vec<_> = bytes
+            .iter()
+            .map(|b| i8t.const_int(*b as u64, false))
+            .collect();
+        let g = module.add_global(i8t.array_type(bytes.len() as u32), None, &format!("agg_name_{i}"));
+        g.set_initializer(&i8t.const_array(&vals));
+        g.set_constant(true);
+        g.set_visibility(inkwell::GlobalVisibility::Hidden);
+        g.set_linkage(inkwell::module::Linkage::Internal);
+        name_globals.push(g);
+        let f = module.add_function(symbol, press_fn_ty, None);
+        wrapper_ptrs.push(f.as_global_value().as_pointer_value());
+    }
+    let entry_ty = ctx.struct_type(&[i8p.into(), i8p.into()], false);
+    let mut entry_vals: Vec<inkwell::values::StructValue> = Vec::new();
+    for (i, p) in wrapper_ptrs.iter().enumerate() {
+        entry_vals.push(entry_ty.const_named_struct(&[
+            name_globals[i].as_pointer_value().into(),
+            (*p).into(),
+        ]));
+    }
+    while entry_vals.len() < entries.len().max(1) {
+        entry_vals.push(entry_ty.const_zero());
+    }
+    let fns_global = module.add_global(
+        entry_ty.array_type(entries.len().max(1) as u32),
+        None,
+        "agg_fns",
+    );
+    fns_global.set_initializer(&entry_ty.const_array(&entry_vals));
+    fns_global.set_constant(true);
+    fns_global.set_visibility(inkwell::GlobalVisibility::Hidden);
+    fns_global.set_linkage(inkwell::module::Linkage::Internal);
+
+    let lang_bytes: Vec<u8> = language.as_bytes().iter().copied().chain(std::iter::once(0)).collect();
+    let lang_vals: Vec<_> = lang_bytes
+        .iter()
+        .map(|b| i8t.const_int(*b as u64, false))
+        .collect();
+    let lang_g = module.add_global(i8t.array_type(lang_bytes.len() as u32), None, "agg_lang");
+    lang_g.set_initializer(&i8t.const_array(&lang_vals));
+    lang_g.set_constant(true);
+    lang_g.set_visibility(inkwell::GlobalVisibility::Hidden);
+    lang_g.set_linkage(inkwell::module::Linkage::Internal);
+
+    // init: call every library's hidden shim_init and OR the statuses.
+    let init_ty = i32t.fn_type(&[], false);
+    let init_fn = module.add_function(&format!("{getter}$agg_init"), init_ty, None);
+    init_fn
+        .as_global_value()
+        .set_visibility(inkwell::GlobalVisibility::Hidden);
+    let bb = ctx.append_basic_block(init_fn, "entry");
+    builder.position_at_end(bb);
+    let mut status = i32t.const_int(0, false);
+    for sym in init_symbols {
+        let f = module.get_function(sym).unwrap_or_else(|| module.add_function(sym, init_ty, None));
+        let call = builder
+            .build_call(f, &[], "agg_init_call")
+            .map_err(|e| LowerError::lower(format!("aggregate init call failed: {e}")))?;
+        let v = call
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| LowerError::lower("aggregate init call returned no value"))?;
+        status = builder
+            .build_or(status, v.into_int_value(), "agg_status")
+            .map_err(|e| LowerError::lower(format!("aggregate status failed: {e}")))?;
+    }
+    builder
+        .build_return(Some(&status))
+        .map_err(|e| LowerError::lower(format!("aggregate init return failed: {e}")))?;
+
+    // fini: call every library's hidden shim_fini.
+    let fini_ty = ctx.void_type().fn_type(&[], false);
+    let fini_fn = module.add_function(&format!("{getter}$agg_fini"), fini_ty, None);
+    fini_fn
+        .as_global_value()
+        .set_visibility(inkwell::GlobalVisibility::Hidden);
+    let bb = ctx.append_basic_block(fini_fn, "entry");
+    builder.position_at_end(bb);
+    for sym in fini_symbols {
+        let f = module.get_function(sym).unwrap_or_else(|| module.add_function(sym, fini_ty, None));
+        builder
+            .build_call(f, &[], "agg_fini_call")
+            .map_err(|e| LowerError::lower(format!("aggregate fini call failed: {e}")))?;
+    }
+    builder
+        .build_return(None)
+        .map_err(|e| LowerError::lower(format!("aggregate fini return failed: {e}")))?;
+
+    // Descriptor and the single visible getter.
+    let shim_ty = ctx.struct_type(
+        &[i8p.into(), i32t.into(), i8p.into(), i8p.into(), i8p.into()],
+        false,
+    );
+    let descriptor = module.add_global(shim_ty, None, &format!("{getter}$descriptor"));
+    descriptor.set_initializer(&shim_ty.const_named_struct(&[
+        lang_g.as_pointer_value().into(),
+        i32t.const_int(entries.len() as u64, false).into(),
+        fns_global.as_pointer_value().into(),
+        init_fn.as_global_value().as_pointer_value().into(),
+        fini_fn.as_global_value().as_pointer_value().into(),
+    ]));
+    descriptor.set_visibility(inkwell::GlobalVisibility::Hidden);
+    descriptor.set_linkage(inkwell::module::Linkage::Internal);
+    let getter_ty = i8p.fn_type(&[], false);
+    let getter_fn = module.add_function(getter, getter_ty, None);
+    let bb = ctx.append_basic_block(getter_fn, "entry");
+    builder.position_at_end(bb);
+    builder
+        .build_return(Some(&descriptor.as_pointer_value()))
+        .map_err(|e| LowerError::lower(format!("aggregate getter return failed: {e}")))?;
+    module.verify().map_err(|e| {
+        LowerError::lower(format!("aggregate module failed verification: {}", e.to_string_lossy()))
+    })?;
+    crate::emit::write_object(&module, path)
+        .map_err(|e| LowerError::lower(format!("aggregate object emission failed: {e}")))?;
+    Ok(())
+}
+
 /// Lower a validated wasm module to an inkwell module speaking the press
 /// shim ABI (plan §4). Stage errors name their stage: `validate` (bad
-/// module / out-of-lane proposal), `capability` (§21.1 denied guest
-/// import), `lower` (unsupported construct in the lane).
+/// module / out-of-lane proposal) or `lower` (unsupported construct in the
+/// lane). Guest modules get full host access; there is no capability stage.
 pub fn lower_module<'ctx>(
     ctx: &'ctx Context,
     bytes: &[u8],
@@ -7637,11 +8702,17 @@ pub fn lower_module<'ctx>(
     let init_done_ph = {
         let g = module.add_global(ctx.i8_type(), None, "init_done_placeholder");
         g.set_visibility(inkwell::GlobalVisibility::Hidden);
+        if opts.per_thread {
+            g.set_thread_local(true);
+        }
         g
     };
     let init_status_ph = {
         let g = module.add_global(ctx.i32_type(), None, "init_status_placeholder");
         g.set_visibility(inkwell::GlobalVisibility::Hidden);
+        if opts.per_thread {
+            g.set_thread_local(true);
+        }
         g
     };
     let entry_ty = ctx.struct_type(
@@ -7754,15 +8825,6 @@ pub fn lower_to_object(bytes: &[u8], opts: &LowerOptions, path: &std::path::Path
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn grants_match_ecosystem_semantics() {
-        assert!(!grants(&[], "wasi:fd_write"));
-        assert!(grants(&["wasi:fd_write".into()], "wasi:fd_write"));
-        assert!(grants(&["wasi:*".into()], "wasi:fd_write"));
-        assert!(!grants(&["wasi:*".into()], "fs:read:/tmp"));
-        assert!(grants(&["fs:*".into()], "fs:read:/tmp"));
-    }
 
     #[test]
     fn empty_module_lowers_with_empty_descriptor() {

@@ -277,10 +277,9 @@ fn spawn_rejects_thread_targets_that_reach_foreign_calls() {
 #[test]
 fn spawn_allows_serialized_shim_targets_under_d2() {
     // §3.4 D2: `serialized` shims take their own per-call lock (audited:
-    // lua Mutex, node V8 Locker + init mutex, jvm/python/worker recursive
-    // mutex), so the compile-time gate must accept them — the lock lives in
-    // the shim, codegen just stops rejecting. Compile-only here; the
-    // parallel-call behaviour is proven end-to-end in shim_test (lua).
+    // serialized and free lanes), so the compile-time gate must accept them —
+    // the lock or fresh guest instance lives behind the lane, codegen just
+    // stops rejecting. Compile-only here.
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
     cg.compile_entry("steal( lib @ python )\ndef (f(a)) ( inc(a)@python )\nupdate t = spawn(f, 1)\njoin(t)\n")

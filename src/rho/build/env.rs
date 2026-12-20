@@ -152,6 +152,149 @@ pub(crate) fn install_entry(
     Ok(())
 }
 
+/// Check pinned runtimes in `rho.list` on every build. A pinned runtime that
+/// is already cached is reused. A missing pinned runtime is offered for
+/// installation in a terminal; a non-terminal build fails with the exact
+/// install command (docs/wasm-every-language-plan.md).
+pub(crate) fn ensure_project_runtimes(
+    progress: &rho_ui::Progress,
+    store: &EnvironmentStore,
+    root: &Path,
+    list: &mut RhoList,
+) -> Result<(), String> {
+    let pinned: Vec<(String, press::ecosystem::RuntimePin)> = list
+        .runtimes
+        .iter()
+        .map(|(language, pin)| (language.clone(), pin.clone()))
+        .collect();
+    for (language, pin) in &pinned {
+        let pin = pin.clone();
+        let language = language.as_str();
+        let pin = &pin;
+        if store.has_runtime(language, &pin.version) {
+            progress.log(format!(
+                "using cached runtime {} {} from {}",
+                language,
+                pin.version,
+                store.runtime_dir(language, &pin.version).display()
+            ));
+            continue;
+        }
+        let command = press::runtime::install_command(store, language, pin);
+        if !std::io::stdin().is_terminal() {
+            return Err(format!(
+                "runtime: pinned runtime {} {} is not installed; install it with `{}`",
+                language, pin.version, command
+            ));
+        }
+        println!(
+            "{} runtime {} is missing.\nInstall from {} (sha256 {})? [Y/n] ",
+            language, pin.version, pin.url, pin.sha256
+        );
+        std::io::stdout()
+            .flush()
+            .map_err(|e| format!("failed to write prompt: {e}"))?;
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| format!("failed to read answer: {e}"))?;
+        let answer = answer.trim().to_ascii_lowercase();
+        if !(answer.is_empty() || answer == "y" || answer == "yes") {
+            return Err(format!(
+                "runtime: {} {} is required; install it with `{}`",
+                language, pin.version, command
+            ));
+        }
+        progress.step(format!("Install {} runtime {}", language, pin.version), || {
+            press::runtime::install_runtime(store, language, pin).map(|_| ())
+        })?;
+        // Record the pin only when the user has not written their own.
+        let _ = press::runtime::write_runtime_pin(root, language, pin);
+        progress.log(format!(
+            "installed runtime {} {} -> {}",
+            language,
+            pin.version,
+            store.runtime_dir(language, &pin.version).display()
+        ));
+    }
+
+    // No pin yet: look up the newest upstream runtime when a manifest is set
+    // or the build is interactive. Non-terminal builds with no manifest stay
+    // on the self-contained frontend path so CI never waits on a network.
+    let manifest_mode = std::env::var_os("PRESS_RUNTIME_MANIFEST").is_some();
+    let interactive = std::io::stdin().is_terminal();
+    if !manifest_mode && !interactive {
+        return Ok(());
+    }
+    let mut languages: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for language in list.languages.keys() {
+        let def = match press::ecosystem::resolve_language(language) {
+            Ok(def) => def,
+            Err(_) => continue,
+        };
+        if def.shim_lang.as_deref() == Some("wasm-frontend") {
+            languages.insert(def.key);
+        }
+    }
+    for language in languages {
+        if list.runtimes.contains_key(&language) {
+            continue;
+        }
+        let Some(pin) = press::runtime::latest_runtime(&language) else {
+            continue;
+        };
+        if store.has_runtime(&language, &pin.version) {
+            progress.log(format!(
+                "using cached runtime {} {} from {}",
+                language,
+                pin.version,
+                store.runtime_dir(&language, &pin.version).display()
+            ));
+            let _ = press::runtime::write_runtime_pin(root, &language, &pin);
+            list.runtimes.insert(language, pin);
+            continue;
+        }
+        let command = press::runtime::install_command(store, &language, &pin);
+        if !interactive {
+            return Err(format!(
+                "runtime: newest runtime {} {} is not installed; install it with `{}`",
+                language, pin.version, command
+            ));
+        }
+        println!(
+            "{} runtime {} is missing. Install newest upstream release from {} (sha256 {})? [Y/n] ",
+            language,
+            pin.version,
+            pin.url,
+            if pin.sha256.is_empty() {
+                "from upstream sidecar"
+            } else {
+                &pin.sha256
+            }
+        );
+        std::io::stdout()
+            .flush()
+            .map_err(|e| format!("failed to write prompt: {e}"))?;
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| format!("failed to read answer: {e}"))?;
+        let answer = answer.trim().to_ascii_lowercase();
+        if !(answer.is_empty() || answer == "y" || answer == "yes") {
+            return Err(format!(
+                "runtime: {} {} is required; install it with `{}`",
+                language, pin.version, command
+            ));
+        }
+        progress.step(format!("Install {} runtime {}", language, pin.version), || {
+            press::runtime::install_runtime(store, &language, &pin).map(|_| ())
+        })?;
+        let _ = press::runtime::write_runtime_pin(root, &language, &pin);
+        list.runtimes.insert(language, pin);
+    }
+    Ok(())
+}
+
 /// Plugin tags this project uses, validated against the store and the project
 /// lockfile. Returns the bindings that codegen and the plugin host config are
 /// built from. `rho build` installs nothing: an installed plugin the sources use
@@ -229,6 +372,10 @@ pub(crate) struct ShimBuild {
     pub def: LanguageDef,
     /// rho.list entries for this canonical language (all stolen libraries).
     pub entries: Vec<RhoEntry>,
+    /// Pinned runtime version from `rho.list` (joins the shim cache key).
+    pub runtime_version: String,
+    /// `rho.list` force-bridge list (`language:library`).
+    pub bridge: Vec<String>,
 }
 
 /// Shims needed by the languages present in `rho.list`, deduplicated by
@@ -262,11 +409,19 @@ pub(crate) fn collect_shims(
             ));
             continue;
         }
+        let runtime_version = list
+            .runtimes
+            .get(&def.key)
+            .or_else(|| list.runtimes.get(lang))
+            .map(|pin| pin.version.clone())
+            .unwrap_or_default();
         if seen.insert(getter.clone()) {
             shims.push(ShimBuild {
                 getter,
                 def,
                 entries: entries.clone(),
+                runtime_version,
+                bridge: list.bridge.clone(),
             });
         } else if let Some(existing) = shims.iter_mut().find(|s| s.getter == getter) {
             // Same getter (alias) — merge entries so the frontend sees all libs.
