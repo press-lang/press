@@ -172,7 +172,7 @@ jobs:
       - name: Install build dependencies
         run: |
           pacman -Syu --noconfirm base-devel git curl ca-certificates tar xz \
-            zstd libarchive python nodejs npm ruby lua jdk-openjdk lld
+            zstd libarchive libffi python nodejs npm ruby lua jdk-openjdk lld
 
       - name: Install LLVM 21
         run: sh .github/scripts/install-llvm21.sh
