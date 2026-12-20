@@ -31,6 +31,14 @@ path = "src/rho.rs"
 name = "press_bench"
 path = "src/bench_bin.rs"
 
+[[bin]]
+name = "press_wasm_frontend"
+path = "src/bin/press_wasm_frontend.rs"
+
+[[bin]]
+name = "wasm_frontend_default"
+path = "src/bin/wasm_frontend_default.rs"
+
 
 
 [dependencies]
