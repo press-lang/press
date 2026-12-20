@@ -99,6 +99,44 @@ fn push_gcc_dirs(dirs: &mut Vec<PathBuf>, roots: &[&str]) {
 /// Library directories for the host triple, most specific first. These are
 /// the only places a distro glibc puts its CRT objects and the gcc runtime
 /// archives; no compiler query is needed to find them.
+/// Add every `<root>/<triple>/<version>` directory, newest GCC major first.
+/// Fedora keeps its CRT and libgcc in /usr/lib64 and /usr/lib/gcc/<triple>/<version>,
+/// Arch in /usr/lib and /usr/lib/gcc/<triple>/<version>, and the version (16 on
+/// current releases) changes independently of this source tree.
+fn push_gcc_dirs(dirs: &mut Vec<PathBuf>, roots: &[&str]) {
+    let mut versions: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let Ok(triples) = fs::read_dir(root) else {
+            continue;
+        };
+        for triple in triples.flatten() {
+            let triple_path = triple.path();
+            if !triple_path.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&triple_path) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    versions.push(path);
+                }
+            }
+        }
+    }
+    let major = |p: &Path| -> u32 {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.split('.').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    versions.sort_by(|a, b| major(b).cmp(&major(a)).then_with(|| b.cmp(a)));
+    versions.dedup();
+    dirs.extend(versions);
+}
+
 fn library_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     #[cfg(target_arch = "x86_64")]
