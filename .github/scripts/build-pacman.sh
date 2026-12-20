@@ -63,6 +63,7 @@ packager = Press Maintainers
 size = ${size}
 arch = ${arch}
 license = MIT
+depend = llvm21-libs
 EOF
 
 (

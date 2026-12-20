@@ -56,6 +56,7 @@ License: MIT
 URL: https://github.com/jason/press
 BuildArch: ${arch}
 AutoReqProv: no
+Requires: llvm21-libs
 
 %description
 The Press language compiler (presslang), the rho build and package tool,

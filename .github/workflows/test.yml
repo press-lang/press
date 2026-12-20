@@ -115,7 +115,8 @@ jobs:
       - name: Install build dependencies
         run: |
           dnf install -y git curl ca-certificates tar xz gcc gcc-c++ make \
-            python3 ruby-devel lua-devel lua nodejs npm java-21-openjdk-devel lld
+            python3 ruby-devel lua-devel lua nodejs npm java-25-openjdk-devel lld \
+            zlib-devel libxml2-devel libffi-devel ncurses-devel libzstd-devel
 
       - name: Install LLVM 21
         run: sh .github/scripts/install-llvm21.sh
@@ -126,10 +127,10 @@ jobs:
           components: rustfmt, clippy
 
       - name: Check
-        run: cargo check --all-targets
+        run: cargo check --all-targets --features llvm-force-dynamic
 
       - name: Run tests
-        run: cargo test --no-fail-fast
+        run: cargo test --no-fail-fast --features llvm-force-dynamic
 
   test-arch:
     name: Test on Arch Linux
@@ -152,7 +153,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Check
-        run: cargo check --all-targets
+        run: cargo check --all-targets --features llvm-force-dynamic
 
       - name: Run tests
-        run: cargo test --no-fail-fast
+        run: cargo test --no-fail-fast --features llvm-force-dynamic

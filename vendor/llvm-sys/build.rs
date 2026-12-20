@@ -331,6 +331,31 @@ fn get_system_libraries(llvm_config_path: &Path, kind: LibraryKind) -> Vec<Strin
                 }
 
                 let maybe_lib = Path::new(flag);
+                // Prebuilt LLVM tarballs can name a real library from their build
+                // machine (for example /usr/lib/x86_64-linux-gnu/libzstd.a).
+                // Fall back to the -l name so the linker finds the host copy.
+                if maybe_lib.is_absolute() {
+                    if let Some(soname) = maybe_lib.file_name().and_then(|name| name.to_str()) {
+                        if let Some(stem) = [LibraryKind::Dynamic, LibraryKind::Static]
+                            .iter()
+                            .find_map(|&kind| {
+                                soname
+                                    .rsplit_once(kind.file_extension())
+                                    .map(|(stem, _rest)| stem)
+                            })
+                        {
+                            if let Some(libname) = stem.strip_prefix("lib") {
+                                if maybe_lib.is_file() {
+                                    println!(
+                                        "cargo:rustc-link-search={}",
+                                        maybe_lib.parent().unwrap().display()
+                                    );
+                                }
+                                return libname;
+                            }
+                        }
+                    }
+                }
                 if maybe_lib.is_file() {
                     // Library on disk, likely an absolute path to a .so. We'll add its location to
                     // the library search path and specify the file as a link target.

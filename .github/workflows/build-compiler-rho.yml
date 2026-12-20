@@ -174,9 +174,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Fedora and Arch build/package jobs run in distro containers and use the
-  # pinned LLVM 21.1.0 release tarball so they do not depend on the LLVM
-  # version in the distro package repositories.
+  # Fedora and Arch build/package jobs run in distro containers and use each
+  # distro's LLVM 21 development package, linking to its shared libLLVM.
   build-fedora:
     name: Build and package on Fedora
     runs-on: ubuntu-latest
@@ -188,7 +187,8 @@ jobs:
         run: |
           dnf install -y git curl ca-certificates tar xz gcc gcc-c++ make \
             rpm-build python3 nodejs npm ruby-devel lua-devel lua \
-            java-21-openjdk-devel lld
+            java-25-openjdk-devel lld zlib-devel libxml2-devel libffi-devel \
+            ncurses-devel libzstd-devel
 
       - name: Install LLVM 21
         run: sh .github/scripts/install-llvm21.sh
@@ -197,7 +197,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build release binaries
-        run: cargo build --release --quiet
+        run: cargo build --release --quiet --features llvm-force-dynamic
 
       - name: Verify binaries
         run: |
@@ -268,7 +268,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build release binaries
-        run: cargo build --release --quiet
+        run: cargo build --release --quiet --features llvm-force-dynamic
 
       - name: Verify binaries
         run: |
