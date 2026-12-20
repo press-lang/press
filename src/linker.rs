@@ -12,6 +12,7 @@
 //! fail and the build stops naming the missing tool (no driver fallback
 //! remains since the §18 exit, rev 15).
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -60,6 +61,44 @@ pub fn find_ld_lld() -> Option<PathBuf> {
 /// Library directories for the host triple, most specific first. These are
 /// the only places a distro glibc puts its CRT objects and the gcc runtime
 /// archives; no compiler query is needed to find them.
+/// Add every `<root>/<triple>/<version>` directory, newest GCC major first.
+/// Fedora keeps its CRT and libgcc in /usr/lib64 and /usr/lib/gcc/<triple>/<version>,
+/// Arch in /usr/lib and /usr/lib/gcc/<triple>/<version>, and the version (16 on
+/// current releases) changes independently of this source tree.
+fn push_gcc_dirs(dirs: &mut Vec<PathBuf>, roots: &[&str]) {
+    let mut versions: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let Ok(triples) = fs::read_dir(root) else {
+            continue;
+        };
+        for triple in triples.flatten() {
+            let triple_path = triple.path();
+            if !triple_path.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&triple_path) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    versions.push(path);
+                }
+            }
+        }
+    }
+    let major = |p: &Path| -> u32 {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.split('.').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    versions.sort_by(|a, b| major(b).cmp(&major(a)).then_with(|| b.cmp(a)));
+    versions.dedup();
+    dirs.extend(versions);
+}
+
 fn library_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     #[cfg(target_arch = "x86_64")]
@@ -67,24 +106,45 @@ fn library_dirs() -> Vec<PathBuf> {
     #[cfg(target_arch = "aarch64")]
     dirs.push(PathBuf::from("/usr/lib/aarch64-linux-gnu"));
     dirs.extend([
+        // Fedora/RHEL install the 64-bit CRT and runtime libraries here.
+        PathBuf::from("/usr/lib64"),
+        PathBuf::from("/lib64"),
         PathBuf::from("/usr/lib"),
         PathBuf::from("/lib"),
-        // GCC 15 on Debian/Ubuntu: /usr/lib/gcc/<triple>/<major>/
-        PathBuf::from("/usr/lib/gcc/x86_64-linux-gnu/15"),
-        PathBuf::from("/usr/lib/gcc/x86_64-linux-gnu/14"),
-        PathBuf::from("/usr/lib/gcc/x86_64-linux-gnu/13"),
-        PathBuf::from("/usr/lib/gcc/aarch64-linux-gnu/15"),
-        PathBuf::from("/usr/lib/gcc/aarch64-linux-gnu/14"),
-        PathBuf::from("/usr/lib/gcc/aarch64-linux-gnu/13"),
     ]);
+    // GCC's target directories differ per distro: x86_64-linux-gnu on Debian
+    // and Ubuntu, x86_64-redhat-linux on Fedora, x86_64-pc-linux-gnu on Arch.
+    push_gcc_dirs(
+        &mut dirs,
+        &["/usr/lib/gcc", "/usr/lib64/gcc", "/lib/gcc", "/lib64/gcc"],
+    );
     // A user-supplied sysroot prefix (cross builds, local toolchains).
     if let Ok(sysroot) = std::env::var("PRESS_SYSROOT") {
         let base = PathBuf::from(sysroot);
-        dirs.insert(0, base.join("usr/lib/x86_64-linux-gnu"));
-        dirs.insert(1, base.join("usr/lib/aarch64-linux-gnu"));
-        dirs.insert(2, base.join("lib/x86_64-linux-gnu"));
-        dirs.insert(3, base.join("lib/aarch64-linux-gnu"));
-        dirs.insert(4, base.join("usr/lib"));
+        let mut sysroot_dirs = vec![
+            base.join("usr/lib/x86_64-linux-gnu"),
+            base.join("usr/lib/aarch64-linux-gnu"),
+            base.join("lib/x86_64-linux-gnu"),
+            base.join("lib/aarch64-linux-gnu"),
+            base.join("usr/lib64"),
+            base.join("lib64"),
+            base.join("usr/lib"),
+            base.join("lib"),
+        ];
+        let gcc_roots = [
+            base.join("usr/lib/gcc"),
+            base.join("usr/lib64/gcc"),
+            base.join("lib/gcc"),
+            base.join("lib64/gcc"),
+        ];
+        for root in &gcc_roots {
+            let Some(root_str) = root.to_str() else {
+                continue;
+            };
+            push_gcc_dirs(&mut sysroot_dirs, &[root_str]);
+        }
+        sysroot_dirs.extend(dirs);
+        dirs = sysroot_dirs;
     }
     dirs
 }
