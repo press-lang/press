@@ -182,6 +182,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-multilib libc6-dev-i386
 
+      # rust-toolchain.toml pins 1.100.1, so every cargo/rustc call in this
+      # directory resolves to that toolchain via the rustup directory
+      # override — not the `stable` toolchain the step above installed. Add
+      # the i686 target (and the pinned toolchain itself) through rustup so
+      # the override resolves to a toolchain that has the target.
+      - name: Add i686 target to the pinned toolchain
+        run: rustup target add i686-unknown-linux-gnu
+
       - name: Cache cargo registry
         uses: actions/cache@v4
         with:

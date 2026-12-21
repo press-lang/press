@@ -320,6 +320,11 @@ mod tests {
         fs::remove_dir_all(root).expect("remove test root");
     }
 
+    // Custom install commands run through `sh -c` (env.rs), which Windows
+    // runners cannot execute (System32's WSL bash stub exits 1 without a
+    // distro). The reuse logic is shell-independent; the shell path itself
+    // is covered on Unix.
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn installed_library_is_reused_in_the_global_environment() {
         let root = std::env::temp_dir().join(format!(

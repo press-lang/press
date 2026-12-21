@@ -663,6 +663,18 @@ fn macho_link_args(
         args.push(root.join("usr/lib").into_os_string());
     }
     args.extend(objects.iter().map(|p| p.as_os_str().to_owned()));
+    // ld64.lld rejects undefined symbols even when the object marks the
+    // reference weak (the ELF linkers accept extern_weak). The shim getters
+    // are extern_weak by design (§18: a shim that was not linked resolves to
+    // null), so whitelist each getter as a runtime lookup instead of
+    // weakening error detection for every symbol with -undefined.
+    let mut seen: Vec<String> = Vec::new();
+    for spec in crate::abi::shim_specs() {
+        if !seen.contains(&spec.getter) {
+            seen.push(spec.getter.clone());
+            args.push(OsString::from(format!("-U_{}", spec.getter)));
+        }
+    }
     for flag in expand_driver_flags(ldflags) {
         args.push(OsString::from(flag));
     }
@@ -877,11 +889,17 @@ mod tests {
         assert_eq!(text[pos("-syslibroot") + 1], "/sdk");
         assert!(pos("prog.o") < pos("-lSystem"));
         assert_eq!(text[pos("-o") + 1], "press");
+        // Extern-weak shim getters must be whitelisted: ld64.lld rejects
+        // undefined weak references otherwise.
+        assert!(text.contains(&"-U_press_shim_python".to_string()));
     }
 
     #[test]
     fn windows_args_map_gcc_lib_flags_to_lld_link() {
-        let args = windows_link_args(
+        // Pin the arch so the assertion is about flag mapping, not about the
+        // host triple (macOS runners would otherwise see /MACHINE:ARM64).
+        let args = windows_link_args_for(
+            "x86_64",
             &[PathBuf::from("prog.o")],
             Path::new("press.exe"),
             &[
