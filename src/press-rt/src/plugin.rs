@@ -8,6 +8,8 @@ use crate::sys::{
     c_str, close, errno, execl, fork, kill, now_ms, poll, pollfd, socketpair, usleep, waitpid,
     _exit, dup2, AF_UNIX, EINTR, POLLIN, SIGKILL, SOCK_CLOEXEC, SOCK_STREAM, WNOHANG,
 };
+#[cfg(target_os = "macos")]
+use crate::sys::{fcntl, FD_CLOEXEC, F_SETFD};
 use crate::value::{error_value, press_val, tagged_error};
 use crate::wire::{
     read_frame, write_all, write_frame, Buf, Cursor, M_CALLBACK, M_CALLBACK_RESULT, M_HELLO,
@@ -187,6 +189,14 @@ pub(crate) fn start(pp: *mut Plugin) -> Result<(), press_val> {
     let mut sv = [0 as c_int; 2];
     if unsafe { socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv.as_mut_ptr()) } != 0 {
         return Err(tagged_error(Some(&tag), "socketpair failed"));
+    }
+    // macOS has no SOCK_CLOEXEC; set close-on-exec on both ends by hand so a
+    // plugin's child does not inherit other plugins' sockets.
+    #[cfg(target_os = "macos")]
+    for fd in sv {
+        unsafe {
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+        }
     }
     // Flush the host's stdio so the child does not inherit buffered output.
     let _ = std::io::Write::flush(&mut std::io::stdout());

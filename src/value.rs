@@ -161,7 +161,14 @@ mod tests {
 
     #[test]
     fn pointer_payload_fits_48_bits() {
+        assert_eq!(pointer_payload(0x1234_5678), Some(0x1234_5678));
+        #[cfg(target_pointer_width = "64")]
         assert_eq!(pointer_payload(0x1234_5678_9ABC), Some(0x1234_5678_9ABC));
-        assert_eq!(pointer_payload(usize::MAX), None);
+        // A 32-bit pointer always fits in the 48-bit payload.
+        if usize::BITS > 48 {
+            assert_eq!(pointer_payload(usize::MAX), None);
+        } else {
+            assert_eq!(pointer_payload(usize::MAX), Some(usize::MAX as u64));
+        }
     }
 }

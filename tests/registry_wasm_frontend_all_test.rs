@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Registry gate for the backend languages: each one must use a real WASM
 //! frontend (not a Rust staticlib shim and not the fallback helper), and every
 //! backend language must build and run through the one WASM lane.

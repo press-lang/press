@@ -238,30 +238,11 @@ pub(super) fn take_string<'a>(bytes: &'a [u8], tag: &str) -> Result<(String, &'a
 // Digests and timeouts
 // ---------------------------------------------------------------------------
 
-/// SHA-256 of a file, from coreutils. This workspace has no crypto dependency,
-/// and adding one for a single digest is a supply-chain decision rather than an
-/// implementation detail.
+/// SHA-256 of a file, computed in-process so it works on hosts without
+/// coreutils (macOS, Windows).
 pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let output = Command::new("sha256sum")
-        .arg(path)
-        .output()
-        .map_err(|e| format!("failed to run sha256sum (is coreutils installed?): {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "sha256sum failed for {}: {}",
-            display(path),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let digest = String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!("unexpected sha256sum output for {}", display(path)));
-    }
-    Ok(digest)
+    let bytes = std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", display(path)))?;
+    Ok(crate::sha256::hex_digest(&[&bytes]))
 }
 
 /// Idle deadline used for `"default"` calls, in milliseconds.

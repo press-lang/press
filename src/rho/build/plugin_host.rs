@@ -33,6 +33,10 @@ pub(crate) fn build_plugin_host(
         crate_dir.join("src/lib.rs"),
         crate_dir.join("src/arc.rs"),
         crate_dir.join("src/bridge.rs"),
+        crate_dir.join("src/plugin.rs"),
+        crate_dir.join("src/sys.rs"),
+        crate_dir.join("src/value.rs"),
+        crate_dir.join("src/wire.rs"),
         crate_dir.join("../bridge_scripts.rs"),
         crate_dir.join("empty_plugins_gen.rs"),
     ];
@@ -51,6 +55,10 @@ pub(crate) fn build_plugin_host(
     // archive, so it is part of the content key: a --debug archive is never
     // reused by a normal build, or the other way round.
     digest_input.extend_from_slice(format!("features={}\0", features.join(",")).as_bytes());
+    let target = cargo_target_triple();
+    digest_input.extend_from_slice(
+        format!("target={}\0", target.as_deref().unwrap_or_default()).as_bytes(),
+    );
     let digest = sha256_of_parts(&[&digest_input])?;
     let short: String = digest.chars().take(16).collect();
     let object = out_dir.join(format!("press_rt.{}.o", short));
@@ -70,6 +78,9 @@ pub(crate) fn build_plugin_host(
         .arg("--target-dir")
         .arg(&target_dir)
         .env("PRESS_PLUGINS_GEN_RS", &generated);
+    if let Some(triple) = &target {
+        cmd.arg("--target").arg(triple);
+    }
     if !features.is_empty() {
         cmd.arg("--features").arg(features.join(","));
     }
@@ -80,14 +91,18 @@ pub(crate) fn build_plugin_host(
         let _ = fs::remove_dir_all(&target_dir);
         return Err("plugin host (press_rt) failed to compile".to_string());
     }
-    let archive = target_dir.join("release").join("libpress_rt.a");
-    if !archive.is_file() {
+    let release_dir = cargo_release_dir(&target_dir, target.as_deref());
+    let archive = ["libpress_rt.a", "press_rt.lib"]
+        .iter()
+        .map(|name| release_dir.join(name))
+        .find(|path| path.is_file());
+    let Some(archive) = archive else {
         let _ = fs::remove_dir_all(&target_dir);
         return Err(format!(
             "cargo built no press_rt archive in {}",
-            target_dir.join("release").display()
+            release_dir.display()
         ));
-    }
+    };
     let counter = BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temporary = out_dir.join(format!(".press_rt.{}.{}.o", std::process::id(), counter));
     fs::copy(&archive, &temporary).map_err(|e| format!("failed to stage plugin host: {}", e))?;

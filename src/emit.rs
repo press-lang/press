@@ -11,7 +11,7 @@
 use inkwell::module::Module;
 use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{
-    CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine,
+    CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple,
 };
 use inkwell::OptimizationLevel;
 use std::path::Path;
@@ -24,15 +24,57 @@ fn initialize_targets() {
     INIT.call_once(|| Target::initialize_all(&InitializationConfig::default()));
 }
 
-/// Optimise `module` with `default<O2>` and write a native object to `path`.
-///
-/// The relocation model matches the previous `llc` invocation (`static`), so
-/// the `-no-pie` link step below it is unchanged. The target is the host
-/// triple: press is Linux x86-64/aarch64 only (plan P7).
+/// The target triple for generated objects and the linker: `PRESS_TARGET`
+/// when set (for example `i686-unknown-linux-gnu` for a 32-bit build on a
+/// 64-bit host), otherwise the host triple.
+pub fn target_triple() -> String {
+    if let Ok(value) = std::env::var("PRESS_TARGET") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return value.to_string();
+        }
+    }
+    let host = TargetMachine::get_default_triple();
+    host.as_str().to_string_lossy().into_owned()
+}
+
+/// Architecture family of a triple: `x86`, `x86_64`, `aarch64`, or the
+/// leading component when it is none of those.
+pub fn triple_arch(triple: &str) -> &str {
+    let first = triple.split('-').next().unwrap_or("");
+    match first {
+        "x86_64" | "amd64" => "x86_64",
+        "i386" | "i486" | "i586" | "i686" | "x86" => "x86",
+        "aarch64" | "arm64" => "aarch64",
+        other => other,
+    }
+}
+
+/// Operating-system family of a triple: `linux`, `macos`, `windows`, or the
+/// host OS when the triple does not name one.
+pub fn triple_os(triple: &str) -> &str {
+    let lower = triple.to_ascii_lowercase();
+    if lower.contains("windows") {
+        "windows"
+    } else if lower.contains("apple") || lower.contains("darwin") || lower.contains("macos") {
+        "macos"
+    } else if lower.contains("linux") {
+        "linux"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// Optimise `module` with `default<O2>` and write a native object to `path`
+/// for the target triple from [`target_triple`].
 pub fn write_object(module: &Module, path: &Path) -> Result<(), String> {
     initialize_targets();
-    let triple = TargetMachine::get_default_triple();
-    let triple_name = triple.as_str().to_string_lossy().into_owned();
+    let triple_name = target_triple();
+    let triple = TargetTriple::create(&triple_name);
     let target = Target::from_triple(&triple).map_err(|e| {
         format!(
             "no LLVM target for {}: {}",
@@ -40,13 +82,20 @@ pub fn write_object(module: &Module, path: &Path) -> Result<(), String> {
             e.to_string_lossy()
         )
     })?;
+    // Mach-O on arm64 requires position-independent code; ELF and COFF use
+    // the static relocation model the -no-pie link step expects.
+    let reloc = if triple_os(&triple_name) == "macos" {
+        RelocMode::PIC
+    } else {
+        RelocMode::Static
+    };
     let machine = target
         .create_target_machine(
             &triple,
             "",
             "",
             OptimizationLevel::Aggressive,
-            RelocMode::Static,
+            reloc,
             CodeModel::Default,
         )
         .ok_or_else(|| format!("cannot create a TargetMachine for {}", triple_name))?;
@@ -88,8 +137,28 @@ mod tests {
         write_object(&module, &path).expect("write_object failed");
         let bytes = std::fs::read(&path).expect("object file missing");
         assert!(bytes.len() > 16, "object file is empty");
-        // ELF magic: press targets Linux x86-64/aarch64 only (plan P7).
-        assert_eq!(&bytes[..4], b"\x7fELF", "not an ELF object");
+        // Object magic depends on the target OS.
+        match triple_os(&target_triple()) {
+            "macos" => assert!(
+                matches!(&bytes[..4], [0xcf, 0xfa, 0xed, 0xfe] | [0xfe, 0xed, 0xfa, 0xce] | [0xca, 0xfe, 0xba, 0xbe]),
+                "not a Mach-O object"
+            ),
+            "windows" => assert!(
+                matches!(&bytes[..2], [0x64, 0x86] | [0x4c, 0x01] | [0x64, 0xaa]),
+                "not a COFF object"
+            ),
+            _ => assert_eq!(&bytes[..4], b"\x7fELF", "not an ELF object"),
+        }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn triples_map_to_arch_and_os() {
+        assert_eq!(triple_arch("i686-unknown-linux-gnu"), "x86");
+        assert_eq!(triple_arch("x86_64-unknown-linux-gnu"), "x86_64");
+        assert_eq!(triple_arch("aarch64-apple-darwin"), "aarch64");
+        assert_eq!(triple_os("x86_64-apple-darwin"), "macos");
+        assert_eq!(triple_os("x86_64-pc-windows-msvc"), "windows");
+        assert_eq!(triple_os("i686-unknown-linux-gnu"), "linux");
     }
 }

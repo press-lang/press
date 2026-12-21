@@ -93,6 +93,12 @@ impl<'ctx> Codegen<'ctx> {
     pub(super) fn compile_thread_builtin(&mut self, name: &str, args: &[Expr]) -> Result<Repr<'ctx>, String> {
         match name {
             "spawn" => {
+                if cfg!(target_os = "windows") {
+                    return Err(
+                        "spawn() is not supported on Windows yet (pthreads are not available)"
+                            .to_string(),
+                    );
+                }
                 if args.len() != 2 {
                     return Err(format!("spawn() takes 2 args, got {}", args.len()));
                 }

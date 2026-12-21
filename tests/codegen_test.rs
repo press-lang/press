@@ -1,3 +1,4 @@
+#![cfg(unix)]
 use inkwell::context::Context;
 use press::codegen::Codegen;
 use std::process::Command;

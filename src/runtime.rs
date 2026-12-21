@@ -54,29 +54,10 @@ pub fn install_command(store: &EnvironmentStore, language: &str, pin: &RuntimePi
     )
 }
 
-/// SHA-256 of one file as lowercase hex, using the host `sha256sum` tool.
+/// SHA-256 of one file as lowercase hex.
 pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut child = Command::new("sha256sum")
-        .arg(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to run sha256sum: {e}"))?;
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("sha256sum failed: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "sha256sum failed for {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .next()
-        .map(str::to_string)
-        .ok_or_else(|| "sha256sum produced no digest".to_string())
+    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    Ok(crate::sha256::hex_digest(&[&bytes]))
 }
 
 fn version_key(version: &str) -> Vec<u64> {

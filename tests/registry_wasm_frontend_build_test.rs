@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Real-runtime build gate plus fallback-frontend refusal.
 //!
 //! Python is used as the native shim proof because its shim needs only

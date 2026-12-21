@@ -6,9 +6,9 @@
 # variable is read by llvm-sys' own build script, so it must be set in the job
 # environment rather than in build.rs.
 #
-# Only Linux is supported: macOS is not a target for `rho build` (its shim
-# flags and link recipe are written for the distro layout), and Windows runners
-# provide neither `sh` nor the distro link layout `rho build` assumes.
+# The compiler + rho build on Linux, macOS and Windows. The full `rho build`
+# smoke test runs on Linux and macOS; Windows currently verifies the binaries
+# and `rho help` only (the plugin host and shell installers are Unix-only).
 #
 # The smoke-test project is generated inline (a tiny main.pressl that steals
 # from python, js, and a git-hosted c library is NOT used here because network
@@ -57,7 +57,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - uses: actions/checkout@v4
@@ -65,7 +69,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install LLVM 21
+      - name: Install LLVM 21 (Linux)
+        if: runner.os == 'Linux'
         run: |
           wget -q https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
@@ -73,6 +78,44 @@ jobs:
           sudo apt-get install -y llvm-21-dev libpolly-21-dev zlib1g-dev libffi-dev libxml2-dev
           echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+
+      - name: Install LLVM 21 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@21
+          brew install lld || true
+          prefix="$(brew --prefix llvm@21)"
+          version="$("$prefix/bin/llvm-config" --version)"
+          echo "LLVM $version at $prefix"
+          case "$version" in
+            21.*) ;;
+            *) echo "LLVM 21 required, got $version"; exit 1 ;;
+          esac
+          echo "LLVM_SYS_211_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+
+      # Official LLVM Windows installers ship no llvm-config or static libs.
+      # This prebuilt package has the full LLVM 21.1.8 + LLD libraries built
+      # with the MSVC dynamic CRT, matching the Rust MSVC toolchain.
+      - name: Install LLVM 21 (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          asset=llvm-21.1.8-windows-amd64-msvc17-msvcrt.7z
+          url="https://github.com/c3lang/win-llvm/releases/download/llvm_21_1_8/$asset"
+          curl -fsSL -o "$RUNNER_TEMP/$asset" "$url"
+          mkdir -p /c/LLVM21
+          7z x -y '-oC:\LLVM21' "$RUNNER_TEMP/$asset" > /dev/null
+          posix=/c/LLVM21/llvm-21.1.8-windows-amd64-msvc17-msvcrt
+          prefix='C:/LLVM21/llvm-21.1.8-windows-amd64-msvc17-msvcrt'
+          version="$("$posix/bin/llvm-config.exe" --version)"
+          echo "LLVM $version at $prefix"
+          case "$version" in
+            21.*) ;;
+            *) echo "LLVM 21 required, got $version"; exit 1 ;;
+          esac
+          echo "LLVM_SYS_211_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -91,7 +134,8 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --quiet
 
-      - name: Verify binaries
+      - name: Verify binaries (Unix)
+        if: runner.os != 'Windows'
         run: |
           ls -la target/release/presslang target/release/rho
           ./target/release/rho help
@@ -99,10 +143,18 @@ jobs:
           # downstream job can refuse anything but this run's fresh compiler.
           printf '%s\n' "$GITHUB_SHA" > target/release/press-binaries.commit
 
+      - name: Verify binaries (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          ls -la target/release/presslang.exe target/release/rho.exe
+          ./target/release/rho.exe help
+          printf '%s\n' "$GITHUB_SHA" > target/release/press-binaries.commit
+
       # End-to-end smoke test of `rho build`: scan pressSRC/*.pressl, emit
       # rho.list, install the stolen deps into the global ~/.rho sandbox, compile through
       # LLVM, and link a native executable.
       - name: rho build smoke test
+        if: runner.os != 'Windows'
         run: |
           mkdir -p smoke/pressSRC
           cat > smoke/pressSRC/main.pressl <<'EOF'
@@ -115,19 +167,32 @@ jobs:
           ( cd smoke && ./press )
 
       - name: Show smoke-test artifacts
-        if: always()
+        if: always() && runner.os != 'Windows'
         shell: bash
         run: |
           ls -la smoke/press.ll smoke/press.s smoke/press smoke/rho.list ~/.rho 2>/dev/null || true
           ls -la smoke-ui/press.ll smoke-ui/press smoke-ui/rho.list 2>/dev/null || true
 
-      - name: Upload binaries
+      - name: Upload binaries (Unix)
+        if: runner.os != 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: press-binaries-${{ matrix.os }}
           path: |
             target/release/presslang
             target/release/rho
+            target/release/press-binaries.commit
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload binaries (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: press-binaries-${{ matrix.os }}
+          path: |
+            target/release/presslang.exe
+            target/release/rho.exe
             target/release/press-binaries.commit
           if-no-files-found: error
           retention-days: 7

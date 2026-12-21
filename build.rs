@@ -16,9 +16,20 @@ use std::path::{Path, PathBuf};
 /// it per platform, and the README lists the common locations.
 fn main() {
     println!("cargo:rerun-if-env-changed=LLVM_SYS_211_PREFIX");
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let multiarch = match target_arch.as_str() {
+        "x86_64" => "x86_64-linux-gnu",
+        "aarch64" => "aarch64-linux-gnu",
+        "x86" => "i386-linux-gnu",
+        _ => "",
+    };
     // Ensure the shared LLVM library can be found at runtime for the test
-    // binaries on the distro layout.
-    println!("cargo:rustc-env=LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu");
+    // binaries on the Linux distro layout. Other hosts resolve it through the
+    // system loader, so they need no override.
+    if target_os == "linux" && !multiarch.is_empty() {
+        println!("cargo:rustc-env=LD_LIBRARY_PATH=/usr/lib/{multiarch}");
+    }
 
     let out_dir = Path::new("target").join("llvm_dummy");
     fs::create_dir_all(&out_dir).ok();
@@ -39,17 +50,25 @@ fn main() {
     // the runtime `libzstd.so.1` (no `libzstd.so` dev symlink). Create the
     // symlink in the dummy dir so the final link can resolve `-lzstd`.
     #[cfg(unix)]
-    for candidate in [
-        "/lib/x86_64-linux-gnu/libzstd.so.1",
-        "/usr/lib/x86_64-linux-gnu/libzstd.so.1",
-    ] {
-        let src = Path::new(candidate);
-        if src.exists() {
-            let dst = out_dir.join("libzstd.so");
-            if !dst.exists() {
-                let _ = std::os::unix::fs::symlink(src, &dst);
+    {
+        let mut candidates: Vec<String> = Vec::new();
+        if !multiarch.is_empty() {
+            candidates.push(format!("/lib/{multiarch}/libzstd.so.1"));
+            candidates.push(format!("/usr/lib/{multiarch}/libzstd.so.1"));
+        }
+        candidates.push("/usr/lib32/libzstd.so.1".to_string());
+        candidates.push("/lib32/libzstd.so.1".to_string());
+        candidates.push("/usr/lib/libzstd.so.1".to_string());
+        candidates.push("/lib/libzstd.so.1".to_string());
+        for candidate in candidates {
+            let src = Path::new(&candidate);
+            if src.exists() {
+                let dst = out_dir.join("libzstd.so");
+                if !dst.exists() {
+                    let _ = std::os::unix::fs::symlink(src, &dst);
+                }
+                break;
             }
-            break;
         }
     }
 

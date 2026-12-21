@@ -524,13 +524,27 @@ fn json_to_press_at(value: &Json, top: bool) -> press_val {
 }
 
 extern "C" {
+    #[cfg(target_os = "linux")]
     fn gettid() -> i32;
+    #[cfg(target_os = "macos")]
+    fn pthread_main_np() -> i32;
 }
 
-/// On Linux the initial thread's TID equals the process id. Spawned threads
-/// get a different TID and use a short-lived host process per call.
+/// The initial thread uses one persistent host process; spawned threads get a
+/// short-lived host process per call.
 fn is_main_thread() -> bool {
-    unsafe { gettid() as u32 == std::process::id() }
+    #[cfg(target_os = "linux")]
+    {
+        unsafe { gettid() as u32 == std::process::id() }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { pthread_main_np() != 0 }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        true
+    }
 }
 
 /// Call one member in a host package. `args` holds up to two press values.
@@ -566,6 +580,7 @@ pub unsafe extern "C" fn press_rt_bridge_call(
         jargs.push(press_to_json(value));
     }
     if !CLEANUP_REGISTERED.swap(true, Ordering::SeqCst) {
+        crate::sys::ignore_sigpipe();
         unsafe { atexit(cleanup) };
     }
     let is_main = is_main_thread();

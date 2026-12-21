@@ -23,10 +23,21 @@ pub fn find_ld_lld() -> Option<PathBuf> {
     if probe_ld_lld(&PathBuf::from("ld.lld")) {
         return Some(PathBuf::from("ld.lld"));
     }
+    #[cfg(target_os = "macos")]
+    if probe_ld_lld(&PathBuf::from("ld64.lld")) {
+        return Some(PathBuf::from("ld64.lld"));
+    }
     if let Ok(prefix) = std::env::var("LLVM_SYS_211_PREFIX") {
         let path = Path::new(&prefix).join("bin").join(ld_lld_name());
         if probe_ld_lld(&path) {
             return Some(path);
+        }
+        // Homebrew LLVM may ship ld64.lld without ld.lld.
+        if cfg!(target_os = "macos") {
+            let alt = Path::new(&prefix).join("bin").join("ld64.lld");
+            if probe_ld_lld(&alt) {
+                return Some(alt);
+            }
         }
     }
     // Distro layout: /usr/lib/llvm-<major>/bin/ld.lld with no PATH entry
@@ -104,12 +115,24 @@ fn ld_lld_extra_locations() -> Vec<PathBuf> {
     out
 }
 
-/// Add every `<root>/<triple>/<version>` directory, newest GCC major first.
-/// Fedora keeps its CRT and libgcc in /usr/lib64 and /usr/lib/gcc/<triple>/<version>,
-/// Arch in /usr/lib and /usr/lib/gcc/<triple>/<version>, and the version (16 on
-/// current releases) changes independently of this source tree.
-fn push_gcc_dirs(dirs: &mut Vec<PathBuf>, roots: &[&str]) {
+/// Add every `<root>/<triple>/<version>` directory for `arch`, newest GCC
+/// major first. Fedora keeps its CRT and libgcc in /usr/lib64 and
+/// /usr/lib/gcc/<triple>/<version>, Arch in /usr/lib and
+/// /usr/lib/gcc/<triple>/<version>, and Debian's gcc-multilib keeps 32-bit
+/// libraries in a `32` subdirectory of the 64-bit triple's version directory.
+fn push_gcc_dirs(dirs: &mut Vec<PathBuf>, roots: &[&str], arch: &str) {
     let mut versions: Vec<PathBuf> = Vec::new();
+    let triple_matches = |triple_name: &str| -> bool {
+        match arch {
+            "x86" => triple_name.starts_with("i386")
+                || triple_name.starts_with("i486")
+                || triple_name.starts_with("i586")
+                || triple_name.starts_with("i686"),
+            "x86_64" => triple_name.starts_with("x86_64"),
+            "aarch64" => triple_name.starts_with("aarch64"),
+            _ => true,
+        }
+    };
     for root in roots {
         let Ok(triples) = fs::read_dir(root) else {
             continue;
@@ -119,19 +142,36 @@ fn push_gcc_dirs(dirs: &mut Vec<PathBuf>, roots: &[&str]) {
             if !triple_path.is_dir() {
                 continue;
             }
+            let triple_name = triple_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
             let Ok(entries) = fs::read_dir(&triple_path) else {
                 continue;
             };
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_dir() {
-                    versions.push(path);
+                if !path.is_dir() {
+                    continue;
+                }
+                if triple_matches(&triple_name) {
+                    versions.push(path.clone());
+                }
+                // Debian/Ubuntu gcc-multilib: <64-bit triple>/<version>/32.
+                if arch == "x86" {
+                    let multilib = path.join("32");
+                    if multilib.is_dir() {
+                        versions.push(multilib);
+                    }
                 }
             }
         }
     }
     let major = |p: &Path| -> u32 {
-        p.file_name()
+        p.parent()
+            .and_then(|p| p.file_name())
+            .or_else(|| p.file_name())
             .and_then(|n| n.to_str())
             .and_then(|n| n.split('.').next())
             .and_then(|n| n.parse().ok())
@@ -142,28 +182,116 @@ fn push_gcc_dirs(dirs: &mut Vec<PathBuf>, roots: &[&str]) {
     dirs.extend(versions);
 }
 
-/// Library directories for the host triple, most specific first. The Linux
-/// entries are the only ones press commits to (plan P7); macOS and Windows
-/// entries are best-effort fallbacks so a locally installed toolchain can be
-/// found without a compiler driver.
+/// Multiarch and 32/64-bit library roots for one target architecture.
+fn arch_library_dirs(base: &Path, arch: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push = |rel: &str| {
+        let path = if base.as_os_str().is_empty() {
+            PathBuf::from(format!("/{rel}"))
+        } else {
+            base.join(rel)
+        };
+        out.push(path);
+    };
+    match arch {
+        "x86" => {
+            push("usr/lib/i386-linux-gnu");
+            push("lib/i386-linux-gnu");
+            push("usr/lib32");
+            push("lib32");
+        }
+        "x86_64" => {
+            push("usr/lib/x86_64-linux-gnu");
+            push("lib/x86_64-linux-gnu");
+            push("usr/lib64");
+            push("lib64");
+        }
+        "aarch64" => {
+            push("usr/lib/aarch64-linux-gnu");
+            push("lib/aarch64-linux-gnu");
+            push("usr/lib64");
+            push("lib64");
+        }
+        _ => {
+            push("usr/lib64");
+            push("lib64");
+        }
+    }
+    out
+}
+
+/// MSVC library directories for `arch`, found through `LIB`, `vswhere`, and
+/// the Windows Kits layout so `lld-link` can find the CRT without a developer
+/// command prompt.
+fn windows_msvc_dirs(arch: &str) -> Vec<PathBuf> {
+    let arch_dir = match arch {
+        "x86" => "x86",
+        "aarch64" => "arm64",
+        _ => "x64",
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Ok(lib_env) = std::env::var("LIB") {
+        out.extend(std::env::split_paths(&lib_env));
+    }
+    let vswhere = PathBuf::from(
+        r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe",
+    );
+    if vswhere.is_file() {
+        if let Ok(o) = Command::new(&vswhere)
+            .args(["-latest", "-products", "*", "-property", "installationPath"])
+            .output()
+        {
+            if o.status.success() {
+                let vs = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+                if let Ok(entries) = fs::read_dir(vs.join("VC/Tools/MSVC")) {
+                    let mut versions: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .collect();
+                    versions.sort();
+                    versions.reverse();
+                    for v in versions {
+                        out.push(v.join("lib").join(arch_dir));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(r"C:\Program Files (x86)\Windows Kits\10\Lib") {
+        let mut versions: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        versions.sort();
+        versions.reverse();
+        for v in versions {
+            for sub in ["ucrt", "um"] {
+                out.push(v.join(sub).join(arch_dir));
+            }
+        }
+    }
+    out
+}
+
+/// Library directories for the target triple, most specific first. The Linux
+/// entries cover x86-64, aarch64 and i386; macOS and Windows entries let a
+/// locally installed toolchain be found without a compiler driver.
 fn library_dirs() -> Vec<PathBuf> {
+    let triple = crate::emit::target_triple();
+    let arch = crate::emit::triple_arch(&triple).to_string();
     let mut dirs: Vec<PathBuf> = Vec::new();
-    #[cfg(target_arch = "x86_64")]
-    dirs.push(PathBuf::from("/usr/lib/x86_64-linux-gnu"));
-    #[cfg(target_arch = "aarch64")]
-    dirs.push(PathBuf::from("/usr/lib/aarch64-linux-gnu"));
-    dirs.extend([
-        // Fedora/RHEL install the 64-bit CRT and runtime libraries here.
-        PathBuf::from("/usr/lib64"),
-        PathBuf::from("/lib64"),
-        PathBuf::from("/usr/lib"),
-        PathBuf::from("/lib"),
-    ]);
+    let root = Path::new("");
+    dirs.extend(arch_library_dirs(root, &arch));
+    dirs.push(PathBuf::from("/usr/lib"));
+    dirs.push(PathBuf::from("/lib"));
     // GCC's target directories differ per distro: x86_64-linux-gnu on Debian
     // and Ubuntu, x86_64-redhat-linux on Fedora, x86_64-pc-linux-gnu on Arch.
     push_gcc_dirs(
         &mut dirs,
         &["/usr/lib/gcc", "/usr/lib64/gcc", "/lib/gcc", "/lib64/gcc"],
+        &arch,
     );
     // macOS: the SDK keeps crt1.o and libSystem under the CommandLineTools
     // SDK; /usr/lib holds them on older systems.
@@ -176,24 +304,16 @@ fn library_dirs() -> Vec<PathBuf> {
         }
         dirs.push(PathBuf::from("/usr/local/lib"));
     }
-    // Windows: MSVC-style library directories.
+    // Windows: MSVC and Windows SDK library directories.
     if cfg!(target_os = "windows") {
-        dirs.push(PathBuf::from("C:\\Program Files\\Microsoft Visual Studio\\Lib"));
-        dirs.push(PathBuf::from("C:\\Program Files (x86)\\Windows Kits\\10\\Lib"));
+        dirs.extend(windows_msvc_dirs(&arch));
     }
     // A user-supplied sysroot prefix (cross builds, local toolchains).
     if let Ok(sysroot) = std::env::var("PRESS_SYSROOT") {
         let base = PathBuf::from(sysroot);
-        let mut sysroot_dirs = vec![
-            base.join("usr/lib/x86_64-linux-gnu"),
-            base.join("usr/lib/aarch64-linux-gnu"),
-            base.join("lib/x86_64-linux-gnu"),
-            base.join("lib/aarch64-linux-gnu"),
-            base.join("usr/lib64"),
-            base.join("lib64"),
-            base.join("usr/lib"),
-            base.join("lib"),
-        ];
+        let mut sysroot_dirs = arch_library_dirs(&base, &arch);
+        sysroot_dirs.push(base.join("usr/lib"));
+        sysroot_dirs.push(base.join("lib"));
         let gcc_roots = [
             base.join("usr/lib/gcc"),
             base.join("usr/lib64/gcc"),
@@ -204,7 +324,7 @@ fn library_dirs() -> Vec<PathBuf> {
             let Some(root_str) = root.to_str() else {
                 continue;
             };
-            push_gcc_dirs(&mut sysroot_dirs, &[root_str]);
+            push_gcc_dirs(&mut sysroot_dirs, &[root_str], &arch);
         }
         sysroot_dirs.extend(dirs);
         dirs = sysroot_dirs;
@@ -325,10 +445,22 @@ fn macos_crt_objects() -> Result<CrtSet, String> {
 /// against the import libraries that can be found.
 fn windows_crt_objects() -> Result<CrtSet, String> {
     let mut libs = Vec::new();
-    for name in ["kernel32.lib", "libcmt.lib", "oldnames.lib"] {
+    for name in [
+        "kernel32.lib",
+        "libcmt.lib",
+        "oldnames.lib",
+        "ucrt.lib",
+        "legacy_stdio_definitions.lib",
+    ] {
         if let Some(p) = find_in_dirs(name) {
             libs.push(p);
         }
+    }
+    if libs.is_empty() {
+        return Err(format!(
+            "cannot locate MSVC runtime libraries (set LIB or install Visual Studio Build Tools); searched {}",
+            search_summary()
+        ));
     }
     Ok(CrtSet {
         head: Vec::new(),
@@ -345,21 +477,22 @@ fn search_summary() -> String {
         .join(", ")
 }
 
+/// ELF emulation and dynamic linker for a target architecture.
+fn linux_link_layout(arch: &str) -> (&'static str, &'static str) {
+    match arch {
+        "x86" => ("elf_i386", "/lib/ld-linux.so.2"),
+        "aarch64" => ("elf_aarch64", "/lib/ld-linux-aarch64.so.1"),
+        _ => ("elf_x86_64", "/lib64/ld-linux-x86-64.so.2"),
+    }
+}
+
 /// `ld.lld -flavor gnu` arguments matching the historical `gcc -no-pie`
 /// link on this host. The emulation string and `-m` flag are the two
 /// arch-specific choices (P7).
 fn gnu_link_args(crt: &CrtSet, objects: &[PathBuf], out: &Path) -> Vec<std::ffi::OsString> {
     use std::ffi::OsString;
-    let (emulation, dynamic_linker) = {
-        #[cfg(target_arch = "aarch64")]
-        {
-            ("elf_aarch64", "/lib/ld-linux-aarch64.so.1")
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            ("elf_x86_64", "/lib64/ld-linux-x86-64.so.2")
-        }
-    };
+    let triple = crate::emit::target_triple();
+    let (emulation, dynamic_linker) = linux_link_layout(crate::emit::triple_arch(&triple));
     let mut args: Vec<OsString> = [
         "-flavor",
         "gnu",
@@ -468,6 +601,18 @@ fn find_macho_lld() -> Option<PathBuf> {
     ] {
         candidates.push(PathBuf::from(extra));
     }
+    // Homebrew keeps versioned LLVM formulae under opt/llvm@<major>.
+    for opt in ["/opt/homebrew/opt", "/usr/local/opt"] {
+        if let Ok(entries) = fs::read_dir(opt) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("llvm") {
+                    candidates.push(entry.path().join("bin").join("ld64.lld"));
+                }
+            }
+        }
+    }
     if let Ok(entries) = fs::read_dir("/usr/lib") {
         let mut llvm: Vec<PathBuf> = entries
             .flatten()
@@ -526,7 +671,6 @@ fn macho_link_args(
 }
 
 /// macOS link: Mach-O `ld64.lld` driver with the SDK sysroot and `-lSystem`.
-/// Best effort: untested on CI (Linux hosts only).
 fn macos_link(
     _ld_path: &Path,
     objects: &[PathBuf],
@@ -542,13 +686,23 @@ fn macos_link(
             search_summary()
         ));
     }
-    let arch = if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "x86_64"
+    let triple = crate::emit::target_triple();
+    let arch = match crate::emit::triple_arch(&triple) {
+        "aarch64" => "arm64",
+        "x86" => "i386",
+        _ => "x86_64",
     };
     let version = std::env::var("PRESS_MACOS_VERSION").unwrap_or_else(|_| "11.0".to_string());
-    let args = macho_link_args(objects, out, ldflags, arch, &version, sysroot.as_deref());
+    let mut args = macho_link_args(objects, out, ldflags, arch, &version, sysroot.as_deref());
+    // The dedicated `ld64.lld` driver does not take the `-flavor darwin`
+    // prefix that `ld.lld` uses to select Mach-O mode.
+    if driver
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("ld64"))
+    {
+        args.drain(0..2);
+    }
     let status = Command::new(&driver)
         .args(&args)
         .status()
@@ -568,10 +722,32 @@ fn windows_link_args(
     ldflags: &[String],
     lib_dirs: &[PathBuf],
 ) -> Vec<std::ffi::OsString> {
+    let triple = crate::emit::target_triple();
+    windows_link_args_for(
+        crate::emit::triple_arch(&triple),
+        objects,
+        out,
+        ldflags,
+        lib_dirs,
+    )
+}
+
+fn windows_link_args_for(
+    arch: &str,
+    objects: &[PathBuf],
+    out: &Path,
+    ldflags: &[String],
+    lib_dirs: &[PathBuf],
+) -> Vec<std::ffi::OsString> {
     use std::ffi::OsString;
+    let machine = match arch {
+        "x86" => "X86",
+        "aarch64" => "ARM64",
+        _ => "X64",
+    };
     let mut args: Vec<OsString> = vec![
         OsString::from("/nologo"),
-        OsString::from("/MACHINE:X64"),
+        OsString::from(format!("/MACHINE:{machine}")),
         OsString::from("/SUBSYSTEM:CONSOLE"),
         OsString::from("/ENTRY:mainCRTStartup"),
     ];
@@ -592,8 +768,8 @@ fn windows_link_args(
     args
 }
 
-/// Windows link: `lld-link.exe` with MSVC-style arguments; best effort
-/// (untested on CI, which runs Linux hosts only).
+/// Windows link: `lld-link.exe` with MSVC-style arguments and the CRT/MSVC
+/// library directories found by [`windows_msvc_dirs`].
 fn windows_link(
     ld_path: &Path,
     objects: &[PathBuf],
@@ -726,6 +902,49 @@ mod tests {
         assert!(text.contains(&"jvm.lib".to_string()));
         assert!(text.contains(&"/LIBPATH:opt/jdk".to_string()));
         assert!(text.contains(&"/DEBUG".to_string()));
+    }
+
+    #[test]
+    fn i386_link_layout_uses_elf_i386_and_ld_linux_so_2() {
+        assert_eq!(linux_link_layout("x86"), ("elf_i386", "/lib/ld-linux.so.2"));
+        assert_eq!(
+            linux_link_layout("x86_64"),
+            ("elf_x86_64", "/lib64/ld-linux-x86-64.so.2")
+        );
+        assert_eq!(
+            linux_link_layout("aarch64"),
+            ("elf_aarch64", "/lib/ld-linux-aarch64.so.1")
+        );
+    }
+
+    #[test]
+    fn i386_and_x86_windows_args_pick_the_right_machine() {
+        let out = Path::new("press.exe");
+        let x86 = windows_link_args_for("x86", &[PathBuf::from("prog.o")], out, &[], &[]);
+        let text: Vec<String> = x86
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(text.contains(&"/MACHINE:X86".to_string()));
+        let arm = windows_link_args_for("aarch64", &[PathBuf::from("prog.o")], out, &[], &[]);
+        let text: Vec<String> = arm
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(text.contains(&"/MACHINE:ARM64".to_string()));
+    }
+
+    #[test]
+    fn x86_library_dirs_prefer_32_bit_roots() {
+        let base = Path::new("");
+        let dirs = arch_library_dirs(base, "x86");
+        let text: Vec<String> = dirs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        assert_eq!(text[0], "/usr/lib/i386-linux-gnu");
+        assert!(text.contains(&"/usr/lib32".to_string()));
+        assert!(!text.iter().any(|d| d.contains("64")));
     }
 
     #[test]

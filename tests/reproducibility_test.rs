@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Reproducibility gate (plan §21.2).
 //!
 //! Same inputs must give the same bytes: one fixture is built from two

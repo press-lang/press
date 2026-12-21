@@ -34,35 +34,15 @@ fn tree_hash_bytes(root: &Path) -> Vec<u8> {
     out
 }
 
-/// SHA-256 of several byte strings fed to `sha256sum`, each followed by a NUL
-/// so adjacent parts cannot alias each other.
+/// SHA-256 of several byte strings, each followed by a NUL so adjacent parts
+/// cannot alias each other. Computed in-process (no coreutils needed).
 pub(crate) fn sha256_of_parts(parts: &[&[u8]]) -> Result<String, String> {
-    let mut child = Command::new("sha256sum")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to run sha256sum (is coreutils installed?): {e}"))?;
-    {
-        let mut stdin = child.stdin.take().ok_or("sha256sum has no stdin")?;
-        for part in parts {
-            stdin
-                .write_all(part)
-                .and_then(|_| stdin.write_all(&[0]))
-                .map_err(|e| format!("failed to feed sha256sum: {e}"))?;
-        }
+    let mut hash = press::sha256::Sha256::new();
+    for part in parts {
+        hash.update(part);
+        hash.update(&[0]);
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("sha256sum failed: {e}"))?;
-    if !output.status.success() {
-        return Err("sha256sum failed".to_string());
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .next()
-        .map(str::to_string)
-        .ok_or_else(|| "sha256sum produced no digest".to_string())
+    Ok(hash.finish_hex())
 }
 
 /// Version string for a WASM frontend, used in the shim cache key. Runs the
@@ -874,6 +854,8 @@ pub(crate) fn build_shim(
     let wasm_output: &[u8] = frontend_wasm
         .as_deref()
         .unwrap_or(source_bytes.as_slice());
+    let target = cargo_target_triple();
+    let target_key = target.as_deref().unwrap_or("");
 
     let digest = sha256_of_parts(&[
         getter.as_bytes(),
@@ -894,6 +876,7 @@ pub(crate) fn build_shim(
         caps_key.as_bytes(),
         &[dump_ir as u8],
         def.shim_lang.as_deref().unwrap_or("").as_bytes(),
+        target_key.as_bytes(),
     ])?;
     let short: String = digest.chars().take(16).collect();
     let object = out_dir.join(format!("{}.{}.o", getter, short));
@@ -939,6 +922,9 @@ pub(crate) fn build_shim(
             // `CARGO_CFG_*`... no — env vars are inherited, so set it
             // explicitly and let the crate use `env!` fallback.
             .env("PRESS_RHO_HOME_DEFAULT", baked_root.display().to_string());
+        if let Some(triple) = &target {
+            cmd.arg("--target").arg(triple);
+        }
         let status = progress
             .run(&mut cmd)
             .map_err(|e| format!("cargo invocation failed for {}: {}", getter, e))?;
@@ -947,13 +933,14 @@ pub(crate) fn build_shim(
             return Err(format!("shim {} failed to compile", getter));
         }
         // The crate names its staticlib after the getter
-        // (`libpress_shim_<lang>.a`); find the single release archive.
-        let release_dir = target_dir.join("release");
+        // (`libpress_shim_<lang>.a`, or `.lib` on MSVC); find the release
+        // archive for the selected target.
+        let release_dir = cargo_release_dir(&target_dir, target.as_deref());
         let archive = fs::read_dir(&release_dir)
             .ok()
             .and_then(|entries| {
                 entries.flatten().map(|e| e.path()).find(|p| {
-                    p.extension().and_then(|e| e.to_str()) == Some("a")
+                    matches!(p.extension().and_then(|e| e.to_str()), Some("a") | Some("lib"))
                         && p.file_name()
                             .and_then(|n| n.to_str())
                             .is_some_and(|n| n.contains(getter))

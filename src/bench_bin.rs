@@ -110,13 +110,24 @@ fn build_press_rt_archive(out_dir: &PathBuf, debug: bool) -> PathBuf {
     if debug {
         cargo.args(["--features", "press-arc-debug,press-arc-leak"]);
     }
+    let target = std::env::var("PRESS_TARGET")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    if let Some(triple) = &target {
+        cargo.arg("--target").arg(triple);
+    }
     let status = cargo
         .arg("--target-dir")
         .arg(&target_dir)
         .status()
         .expect("cargo invocation failed for press_rt");
     assert!(status.success(), "press_rt failed to compile");
-    let archive_src = target_dir.join("release/libpress_rt.a");
+    let release = match &target {
+        Some(triple) => target_dir.join(triple).join("release"),
+        None => target_dir.join("release"),
+    };
+    let archive_src = release.join("libpress_rt.a");
     let archive = out_dir.join(format!("libpress_rt{tag}.a"));
     fs::copy(&archive_src, &archive).expect("failed to stage press_rt archive");
     archive

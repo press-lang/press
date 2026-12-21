@@ -14,7 +14,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - uses: actions/checkout@v4
@@ -27,7 +31,8 @@ jobs:
       # press pins LLVM 21 through inkwell/llvm-sys. llvm-sys' build script
       # reads LLVM_SYS_211_PREFIX, so LLVM must exist before any cargo command
       # that builds the crate - including `cargo check`.
-      - name: Install LLVM 21
+      - name: Install LLVM 21 (Linux)
+        if: runner.os == 'Linux'
         run: |
           wget -q https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
@@ -36,11 +41,50 @@ jobs:
           echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
 
+      - name: Install LLVM 21 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@21
+          brew install lld || true
+          prefix="$(brew --prefix llvm@21)"
+          version="$("$prefix/bin/llvm-config" --version)"
+          echo "LLVM $version at $prefix"
+          case "$version" in
+            21.*) ;;
+            *) echo "LLVM 21 required, got $version"; exit 1 ;;
+          esac
+          echo "LLVM_SYS_211_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+
+      # Official LLVM Windows installers ship no llvm-config or static libs.
+      # This prebuilt package has the full LLVM 21.1.8 + LLD libraries built
+      # with the MSVC dynamic CRT, matching the Rust MSVC toolchain.
+      - name: Install LLVM 21 (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          asset=llvm-21.1.8-windows-amd64-msvc17-msvcrt.7z
+          url="https://github.com/c3lang/win-llvm/releases/download/llvm_21_1_8/$asset"
+          curl -fsSL -o "$RUNNER_TEMP/$asset" "$url"
+          mkdir -p /c/LLVM21
+          7z x -y '-oC:\LLVM21' "$RUNNER_TEMP/$asset" > /dev/null
+          posix=/c/LLVM21/llvm-21.1.8-windows-amd64-msvc17-msvcrt
+          prefix='C:/LLVM21/llvm-21.1.8-windows-amd64-msvc17-msvcrt'
+          version="$("$posix/bin/llvm-config.exe" --version)"
+          echo "LLVM $version at $prefix"
+          case "$version" in
+            21.*) ;;
+            *) echo "LLVM 21 required, got $version"; exit 1 ;;
+          esac
+          echo "LLVM_SYS_211_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+
       # The shim tests build each Rust shim crate and run the resulting
       # binary (no C++ anywhere, §18). Python needs only `python3` (the
       # shim hosts it as a persistent child); Ruby, Lua and the JVM need
       # their runtime libraries. Missing toolchains skip, not fail.
-      - name: Install shim toolchains
+      - name: Install shim toolchains (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get install -y python3 ruby-dev liblua5.4-dev lua5.4 default-jdk
           # The lua-dev package ships the headers; the interpreter package ships
@@ -50,7 +94,8 @@ jobs:
       # The Wasm shim is written against the pinned wasmtime C API. Fetch that
       # release and point the registry's `${WASMTIME_*}` flags at it, so the
       # Wasm tests execute instead of skipping for missing dev files.
-      - name: Install wasmtime C API
+      - name: Install wasmtime C API (Linux)
+        if: runner.os == 'Linux'
         run: |
           wasmtime=wasmtime-v51.0.0-x86_64-linux-c-api
           curl -sSL -o "/tmp/$wasmtime.tar.xz" \
@@ -77,9 +122,11 @@ jobs:
         run: cargo check --all-targets
 
       - name: Fmt check
+        if: runner.os == 'Linux'
         run: cargo fmt --check || true
 
       - name: Clippy
+        if: runner.os == 'Linux'
         run: cargo clippy --all-targets -- -D warnings || true
 
       - name: Run tests
@@ -94,6 +141,7 @@ jobs:
       # toolchain (new C files, cc/cmake/bindgen, gcc/llc/objcopy call
       # sites, unreviewed *-sys, unsafe Send/Sync in codegen).
       - name: No-C gate
+        if: runner.os == 'Linux'
         run: sh .github/scripts/check-no-c.sh .
 
       # §20.5.2: loom model-checks the ARC ATOMIC protocol in press-rt.
@@ -101,9 +149,64 @@ jobs:
       # in src/arc.rs); filtered to the loom test because std-thread tests
       # are not intercepted by the loom scheduler.
       - name: press-rt loom model check
+        if: runner.os == 'Linux'
         env:
           RUSTFLAGS: "--cfg loom"
         run: cargo test --manifest-path src/press-rt/Cargo.toml --lib loom_
+
+  # 32-bit target gate: the 64-bit compiler emits and links an
+  # i686-unknown-linux-gnu executable with PRESS_TARGET. Needs the i686 Rust
+  # standard library and i386 CRT/libc (gcc-multilib + libc6-dev-i386).
+  test-32bit:
+    name: 32-bit target (i686 Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-unknown-linux-gnu
+
+      - name: Install LLVM 21
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21
+          sudo apt-get install -y llvm-21-dev libpolly-21-dev zlib1g-dev libffi-dev libxml2-dev
+          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+
+      - name: Install 32-bit CRT and libc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib libc6-dev-i386
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: cargo-build-${{ runner.os }}-32bit-${{ hashFiles('Cargo.lock') }}
+
+      - name: Verify 32-bit toolchain is present
+        run: |
+          test -f /usr/lib32/crt1.o
+          test -f /usr/lib32/libc.so
+          test -d "$(rustc --print target-libdir --target i686-unknown-linux-gnu)"
+
+      - name: Check
+        run: cargo check --all-targets
+
+      - name: Build and run a 32-bit Press program
+        run: cargo test --test target32_test -- --nocapture
 
   test-fedora:
     name: Test on Fedora

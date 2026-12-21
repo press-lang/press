@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! ARC gate (plan §20.6): ARC is mandatory. `rho build` has no ARC flags;
 //! `--arc`/`--no-arc` are rejected as unknown options.
 //!

@@ -477,6 +477,24 @@ pub(crate) fn valid_java_home(path: &Path) -> bool {
     path.join("include/jni.h").is_file() && path.join("lib/server/libjvm.so").is_file()
 }
 
+/// Target triple requested for generated programs (`PRESS_TARGET`), if set.
+/// Used to build `press_rt` and Rust shims for a 32-bit target on a 64-bit
+/// host.
+pub(crate) fn cargo_target_triple() -> Option<String> {
+    std::env::var("PRESS_TARGET")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Directory under a cargo `--target-dir` where the release staticlib lands.
+pub(crate) fn cargo_release_dir(target_dir: &Path, triple: Option<&str>) -> PathBuf {
+    match triple {
+        Some(triple) => target_dir.join(triple).join("release"),
+        None => target_dir.join("release"),
+    }
+}
+
 /// Find a usable JDK when `JAVA_HOME` is not exported. Distro JDKs live under
 /// `/usr/lib/jvm`; IDE-bundled runtimes (used in CI here) live under `/opt`.
 pub(crate) fn detect_java_home() -> Option<PathBuf> {

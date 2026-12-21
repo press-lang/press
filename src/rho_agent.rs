@@ -420,6 +420,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_executable_file_is_ignored() {
         let base = temp_dir("noexec");

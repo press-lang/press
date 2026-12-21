@@ -453,6 +453,20 @@ Building press itself needs LLVM 21 development files. With the distro layout:
 LLVM_SYS_211_PREFIX=/usr/lib/llvm-21 cargo build --release
 ```
 
+To cross-build a 32-bit Linux program from a 64-bit host, install the i686
+Rust target and the i386 CRT/libc, then set `PRESS_TARGET`:
+
+```bash
+rustup target add i686-unknown-linux-gnu
+sudo apt-get install -y gcc-multilib libc6-dev-i386
+PRESS_TARGET=i686-unknown-linux-gnu rho build
+```
+
+`PRESS_TARGET` selects the LLVM triple for object emission, linking and the
+`press_rt` build. On Windows `rho help` and the compiler build, but `rho build`
+is not supported yet (its plugin host, host bridge and `spawn()` use Unix
+interfaces).
+
 `rho build` needs no C toolchain at all (plan §18, completed in revision
 15): press optimises (`default<O2>`) and emits objects in-process, shims
 are Rust `staticlib` crates or WASM modules lowered in-process
@@ -514,9 +528,32 @@ sudo pacman -U ./presslang.pkg.tar.zst
 
 Each package installs `presslang` and `rho` into `/usr/bin`.
 
-`install.sh` detects the distro packaging tools and does the same steps from
-a source checkout on Debian/Ubuntu, Fedora and Arch Linux. On Fedora it needs
-`rpm-build`; on Arch it needs `pacman`, `bsdtar` and `zstd`.
+`install.sh` installs `rho` (the TUI app) and `presslang` from a source
+checkout on Linux (x86_64, aarch64, i686), macOS (x86_64, arm64) and Windows
+x86_64 (Git Bash / MSYS2). It first prints the status of every dependency
+(`rustup`, LLVM 21, `lld`, a C linker, `git` and `curl`/`wget`), installs the
+missing ones, builds the two release binaries for the current OS and machine
+with the version from `Cargo.toml` plus the short commit, and copies them into
+`$PREFIX/bin` (default `$HOME/.local/bin`). On Linux it uses
+`apt`/`dnf`/`pacman`/`zypper` (with the repository's `llvm.sh` on
+Debian/Ubuntu), on macOS Homebrew (installed if missing), and on Windows the
+prebuilt LLVM 21 package for x86_64 and `winget` for missing build tools.
+
+When the script installed a dependency itself and that dependency did not
+exist before, it removes it again at the end: package-manager packages are
+compared against a snapshot taken before the first install, a temporary
+`rustup` toolchain and temporary Windows LLVM are deleted with their work
+directory, and added apt.llvm.org repository files are removed. Dependencies
+that existed before are left unchanged. Pass `--keep-deps` (or set
+`KEEP_DEPS=1`) to keep the installed dependencies and the temporary tools.
+The dependency status recorded before installation is printed again at the
+end.
+
+```bash
+./install.sh              # Linux / macOS
+./install.sh --keep-deps  # keep installed dependencies
+# Windows: run the same command from Git Bash
+```
 
 The Fedora and Arch jobs run in `fedora:latest` and `archlinux:latest`
 containers and install each distro's LLVM 21 development package through
@@ -533,12 +570,17 @@ The `test.yml` workflow runs on every push and pull request to `main` or
 - Runs `cargo clippy --all-targets`
 - Runs `cargo test --no-fail-fast`
 
-It runs on `ubuntu-latest` and on Fedora and Arch Linux containers
-(`test-fedora`, `test-arch`). The Ubuntu job installs `python3`, `ruby-dev`,
-`liblua5.4-dev` and `default-jdk`; the Fedora and Arch jobs install the
-equivalent distro packages plus LLVM 21 so the backend tests execute instead
-of skipping. macOS and Windows are not supported. A shim whose development
-files are absent still skips its tests rather than failing.
+It runs on `ubuntu-latest`, `macos-latest` and `windows-latest` (with LLVM 21
+from Homebrew on macOS and Chocolatey on Windows), and on Fedora and Arch
+Linux containers (`test-fedora`, `test-arch`). The Ubuntu job installs
+`python3`, `ruby-dev`, `liblua5.4-dev` and `default-jdk`; the Fedora and Arch
+jobs install the equivalent distro packages plus LLVM 21 so the backend tests
+execute instead of skipping. A separate `test-32bit` job installs the i686
+Rust target plus `gcc-multilib` and `libc6-dev-i386`, then runs
+`tests/target32_test.rs`. On Windows, the Unix-only `rho build` and linking
+integration tests are compiled out; parser, interpreter, resolver, scanner,
+REPL and unit tests run there. A shim whose development files are absent still
+skips its tests rather than failing.
 
 ## Running tests
 
@@ -559,6 +601,7 @@ Test files:
 - `tests/arc_test.rs` — mandatory ARC (no ARC flags; `--arc`/`--no-arc` are unknown), retain/release behaviour, immortal literals, ATOMIC selection under `spawn`, bounded RSS, and compiled `tidy()`.
 - `tests/reproducibility_test.rs` — deterministic IR through the real `rho build`.
 - `tests/pressui_test.rs` — pressUI language-shape and validation gates.
+- `tests/target32_test.rs` — 32-bit gate: builds and runs an `i686-unknown-linux-gnu` program through `PRESS_TARGET`; skips when the i686 target or i386 CRT/libc is absent.
 
 ## Status
 
@@ -584,14 +627,18 @@ the roadmap, its decisions, and its measured baselines.
 These are deliberate decisions from the migration plan, documented rather than
 half-implemented:
 
-- **Platforms.** Linux is tested on CI (`ubuntu-latest` and Fedora/Arch
-  containers). macOS and Windows linking paths exist (`ld64.lld` with the
-  macOS SDK and `lld-link` with MSVC libraries, selected by the host target),
-  but they are not exercised on CI and need a host toolchain to verify.
-- **64-bit targets only.** A `press_val` is a NaN-boxed `u64`: an `f64` inline,
-  otherwise a tag plus a 48-bit payload. This assumes 64-bit pointers that fit
-  in 48 bits (x86-64 and aarch64 Linux, macOS and Windows x64); 32-bit targets
-  are not supported.
+- **Platforms.** Linux x86-64/aarch64, macOS and Windows are built on CI
+  (`test.yml`, `build-compiler-rho.yml`). On Windows the compiler, `rho help`
+  and the portable tests run, but `rho build` is not ported yet: the plugin
+  host, native host bridge and `spawn()` still use Unix interfaces and return
+  error values or a compile error on Windows. macOS runs the full test suite
+  with `ld64.lld` and the SDK.
+- **32-bit targets.** `PRESS_TARGET=i686-unknown-linux-gnu` makes the 64-bit
+  compiler emit and link a 32-bit Linux executable; it needs the i686 Rust
+  target plus `gcc-multilib`/`libc6-dev-i386` (or a sysroot with `PRESS_SYSROOT`).
+  A `press_val` is a NaN-boxed `u64`, so 32-bit pointers fit in the 48-bit
+  payload. Other 32-bit targets are not tested. Building the compiler itself
+  for 32-bit hosts needs a 32-bit LLVM 21.
 - **Automatic reference counting with a manual collection point (no tracing GC).** `rho build` uses ARC unconditionally (16-byte headers, immortal literals); there are no ARC flags and `--no-arc`/`--arc` are rejected as unknown options. Values are freed when their reference count reaches zero, and unreachable reference cycles are reclaimed automatically by the ARC runtime (and by the interpreter) without any user call. For an explicit, deterministic pass, call `tidy()`: it performs one non-recursive mark-and-sweep at that point from the current frame plus the live values of its callers, and returns Null. There is no user-facing `gc()`.
 - **Spawn targets and guest instances.** Guest modules get full host access.
   Thread classes are registry data (`threadsafe` in `ecosystems/*.toml`):

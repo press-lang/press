@@ -13,6 +13,7 @@ pub mod plugins;
 pub mod resolve;
 pub mod rho_scan;
 pub mod runtime;
+pub mod sha256;
 pub mod types;
 pub mod value;
 pub mod wasm_lower;

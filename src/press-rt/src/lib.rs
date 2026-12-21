@@ -31,19 +31,28 @@ use std::ptr;
 /// ARC block allocation + retain/release (plan §20). Linked into every
 /// `ARC` program; the plugin-host code below is unaffected.
 pub mod arc;
+#[cfg(unix)]
 mod bridge;
 #[path = "../../bridge_scripts.rs"]
 mod bridge_scripts;
+#[cfg(unix)]
 mod plugin;
 mod sys;
 mod value;
+#[cfg(unix)]
 mod wire;
 
 pub use value::{press_u32, press_val};
 
+#[cfg(unix)]
 use plugin::{lookup_or_open, start, wait_for, NEXT_CALL_ID};
-use sys::{atexit, c_str};
-use value::{encode, error_value, tagged_error, TAG_NULL};
+#[cfg(unix)]
+use sys::atexit;
+use sys::c_str;
+#[cfg(unix)]
+use value::{encode, tagged_error, TAG_NULL};
+use value::error_value;
+#[cfg(unix)]
 use wire::{write_frame, Buf, M_CALL};
 
 // ---------------------------------------------------------------------------
@@ -78,6 +87,7 @@ static mut AEXIT_INSTALLED: bool = false;
 /// # Safety
 /// Called by generated code (serialized Press calls); `tag`/`fn` come from
 /// program string constants, `args` holds `argc` press values.
+#[cfg(unix)]
 #[no_mangle]
 pub unsafe extern "C" fn press_plugin_call(
     tag: *const c_char,
@@ -90,6 +100,7 @@ pub unsafe extern "C" fn press_plugin_call(
     }
     if !unsafe { *ptr::addr_of!(AEXIT_INSTALLED) } {
         // Plugins must not outlive the program that started them.
+        sys::ignore_sigpipe();
         unsafe { atexit(plugin::press_plugin_shutdown_all) };
         unsafe { *ptr::addr_of_mut!(AEXIT_INSTALLED) = true };
     }
@@ -172,12 +183,52 @@ pub unsafe extern "C" fn press_plugin_call(
 /// # Safety
 /// Installed with `atexit`; stops every running plugin. Calling it again
 /// (e.g. explicitly at exit) is harmless — stopped slots stay stopped.
+#[cfg(unix)]
 #[no_mangle]
 pub unsafe extern "C" fn press_plugin_shutdown_all() {
     plugin::press_plugin_shutdown_all()
 }
 
-#[cfg(test)]
+// Non-Unix hosts compile the ARC runtime, but plugin processes and the native
+// host bridge use fork/socketpair and are not implemented there yet. Calls
+// return a Press error value instead of failing to link.
+#[cfg(not(unix))]
+#[no_mangle]
+pub unsafe extern "C" fn press_plugin_call(
+    _tag: *const c_char,
+    _func: *const c_char,
+    _args: *const press_val,
+    _argc: press_u32,
+) -> press_val {
+    error_value("plugins are not supported on this platform yet")
+}
+
+#[cfg(not(unix))]
+#[no_mangle]
+pub unsafe extern "C" fn press_plugin_shutdown_all() {}
+
+#[cfg(not(unix))]
+#[no_mangle]
+pub unsafe extern "C" fn press_plugin_register_callback(
+    _name: *const c_char,
+    _f: Option<unsafe extern "C" fn() -> press_val>,
+) {
+}
+
+#[cfg(not(unix))]
+#[no_mangle]
+pub unsafe extern "C" fn press_rt_bridge_call(
+    _language: *const c_char,
+    _library: *const c_char,
+    _function: *const c_char,
+    _sandbox: *const c_char,
+    _argc: u32,
+    _args: *const press_val,
+) -> press_val {
+    error_value("the native host bridge is not supported on this platform yet")
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use std::ffi::CStr;
 
