@@ -452,3 +452,257 @@ fn test_eval_hash_matches_compiled_semantics() {
     }
 }
 
+#[test]
+fn test_eval_object_literal() {
+    let mut interp = new_interp();
+    // Parse the whole `let(...)` program as one expression: `let( m = {...}; get(m, "a") )`.
+    let (get, _) = press::parse_expr(
+                "let(m = { \"a\": 42, \"b\": 7 }; get(m, \"a\"))", 0
+    )
+    .expect("parse_expr failed");
+    assert_eq!(interp.eval(&get).unwrap(), Value::Number(42.0));
+    let (get2, _) = press::parse_expr(
+                "let(m = { \"a\": 42, \"b\": 7 }; get(m, \"b\"))", 0
+    )
+    .expect("parse_expr failed");
+    assert_eq!(interp.eval(&get2).unwrap(), Value::Number(7.0));
+}
+
+#[test]
+fn test_eval_object_len_and_empty() {
+    let mut interp = new_interp();
+    let (e, _) = press::parse_expr("len({})", 0).expect("parse_expr failed");
+    assert_eq!(interp.eval(&e).unwrap(), Value::Number(0.0));
+    let (e, _) = press::parse_expr(
+                "let(m = { \"a\": 1, \"b\": 2, \"c\": 3 }; len(m))", 0
+    )
+    .expect("parse_expr failed");
+    assert_eq!(interp.eval(&e).unwrap(), Value::Number(3.0));
+}
+
+#[test]
+fn test_eval_object_get_missing_is_null() {
+    let mut interp = new_interp();
+    let (e, _) = press::parse_expr(
+                "let(m = { \"a\": 1 }; get(m, \"missing\"))", 0
+    )
+    .expect("parse_expr failed");
+    assert_eq!(interp.eval(&e).unwrap(), Value::Null);
+    // Non-string key on an object yields null.
+    let (e, _) =
+        press::parse_expr("get({ \"a\": 1 }, 5)", 0).expect("parse_expr failed");
+    assert_eq!(interp.eval(&e).unwrap(), Value::Null);
+}
+
+#[test]
+fn test_eval_object_set_updates_and_adds() {
+    let mut interp = new_interp();
+    let (upd, _) = press::parse_expr(
+                "let(m = { \"a\": 1 }; update m = set(m, \"a\", 9); m)", 0
+    )
+    .expect("parse_expr failed");
+    match interp.eval(&upd).unwrap() {
+        Value::Object(o) => {
+            let fields = o.borrow();
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0].1, Value::Number(9.0));
+        }
+        _ => panic!("expected an object"),
+    }
+    let (upd, _) = press::parse_expr(
+                "let(m = { \"a\": 1 }; update m = set(m, \"b\", 2); m)", 0
+    )
+    .expect("parse_expr failed");
+    match interp.eval(&upd).unwrap() {
+        Value::Object(o) => {
+            let fields = o.borrow();
+            assert_eq!(fields.len(), 2);
+            assert_eq!(fields[1].1, Value::Number(2.0));
+        }
+        _ => panic!("expected an object"),
+    }
+}
+
+#[test]
+fn test_eval_object_free_clears() {
+    let mut interp = new_interp();
+    let (upd, _) =
+        press::parse_expr("update m = { \"a\": 1 }", 0).expect("parse_expr failed");
+    interp.eval(&upd).unwrap();
+    let (free, _) = press::parse_expr("free(m)", 0).expect("parse_expr failed");
+    assert_eq!(interp.eval(&free).unwrap(), Value::Null);
+    let (len, _) = press::parse_expr("len(m)", 0).expect("parse_expr failed");
+    assert_eq!(interp.eval(&len).unwrap(), Value::Number(0.0));
+}
+
+#[test]
+fn test_eval_object_truthy() {
+    let mut interp = new_interp();
+    let (e, _) =
+        press::parse_expr("if({})(1)else(2)", 0).expect("parse_expr failed");
+    assert_eq!(interp.eval(&e).unwrap(), Value::Number(2.0));
+    let (e, _) = press::parse_expr(
+                "if({ \"a\": 1 })(1)else(2)", 0
+    )
+    .expect("parse_expr failed");
+    assert_eq!(interp.eval(&e).unwrap(), Value::Number(1.0));
+}
+
+#[test]
+fn test_eval_object_nested() {
+    let mut interp = new_interp();
+    let (e, _) = press::parse_expr(
+                "let(m = { \"inner\": { \"x\": 5 } }; get(get(m, \"inner\"), \"x\"))", 0
+    )
+    .expect("parse_expr failed");
+    assert_eq!(interp.eval(&e).unwrap(), Value::Number(5.0));
+}
+
+#[test]
+fn test_eval_no_gc_builtin() {
+    // Garbage collection is automatic; `gc()` is not part of the language.
+    let mut interp = new_interp();
+    let (gc, _) = press::parse_expr("gc()", 0).expect("parse_expr failed");
+    assert!(interp.eval(&gc).is_err(), "gc() must be unknown");
+}
+
+#[test]
+fn test_eval_cycles_reclaimed_automatically() {
+    let mut interp = new_interp();
+    // Make one self-referential object, remember a weak handle, then drop it
+    // from the environment and allocate enough more cycles to cross the
+    // automatic reclaim interval. Without any user call, the cycle must be
+    // freed.
+    let (mk, _) = press::parse_expr("update a = {}", 0).expect("parse_expr failed");
+    interp.eval(&mk).unwrap();
+    let (set, _) =
+        press::parse_expr("set(a, \"self\", a)", 0).expect("parse_expr failed");
+    interp.eval(&set).unwrap();
+    let weak = match interp.env.variables.get("a") {
+        Some(Value::Object(rc)) => std::rc::Rc::downgrade(rc),
+        _ => panic!("expected an object"),
+    };
+    let (mk2, _) = press::parse_expr("update a = {}", 0).expect("parse_expr failed");
+    let (set2, _) =
+        press::parse_expr("set(a, \"self\", a)", 0).expect("parse_expr failed");
+    for _ in 0..1300 {
+        interp.eval(&mk2).unwrap();
+        interp.eval(&set2).unwrap();
+    }
+    assert!(
+        weak.upgrade().is_none(),
+        "unreachable cycle must be reclaimed automatically"
+    );
+}
+
+
+fn env_with_sweep() -> Environment {
+    let mut env = Environment {
+        variables: std::collections::HashMap::new(),
+        functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
+    };
+    press::parse_def("def (sweep())(tidy())", 0, &mut env).expect("parse_def failed");
+    env
+}
+
+fn make_cycle(interp: &mut Interp) {
+    let (mk, _) = press::parse_expr("update a = {}", 0).expect("parse_expr failed");
+    interp.eval(&mk).unwrap();
+    let (set, _) = press::parse_expr("set(a, \"self\", a)", 0).expect("parse_expr failed");
+    interp.eval(&set).unwrap();
+}
+
+fn object_weak(interp: &Interp) -> std::rc::Weak<std::cell::RefCell<Vec<(String, Value)>>> {
+    match interp.env.variables.get("a") {
+        Some(Value::Object(rc)) => std::rc::Rc::downgrade(rc),
+        _ => panic!("expected an object in `a`"),
+    }
+}
+
+#[test]
+fn test_eval_tidy_collects_unreachable_cycle() {
+    let mut interp = new_interp();
+    make_cycle(&mut interp);
+    let weak = object_weak(&interp);
+    // Overwrite `a`: the old cycle is unreachable but still internally
+    // referenced, so only a collection pass can reclaim it.
+    let (replace, _) = press::parse_expr("update a = {}", 0).expect("parse_expr failed");
+    interp.eval(&replace).unwrap();
+    let (tidy, _) = press::parse_expr("tidy()", 0).expect("parse_expr failed");
+    assert_eq!(interp.eval(&tidy).unwrap(), Value::Null);
+    assert!(
+        weak.upgrade().is_none(),
+        "tidy() must reclaim an unreachable cycle in one pass"
+    );
+}
+
+#[test]
+fn test_eval_tidy_keeps_caller_roots() {
+    let mut interp = interp_from_env(env_with_sweep());
+    make_cycle(&mut interp);
+    let weak = object_weak(&interp);
+    let (call, _) = press::parse_expr("sweep()", 0).expect("parse_expr failed");
+    interp.eval(&call).unwrap();
+    assert!(
+        weak.upgrade().is_some(),
+        "tidy() in a callee must keep values referenced by callers"
+    );
+}
+
+#[test]
+fn test_eval_tidy_in_callee_keeps_caller_roots() {
+    let mut interp = interp_from_env(env_with_sweep());
+    make_cycle(&mut interp);
+    let caller_weak = object_weak(&interp);
+    // The callee builds a second cycle, drops it, then collects. The caller's
+    // cycle must survive the pass.
+    let mut env = Environment {
+        variables: std::collections::HashMap::new(),
+        functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
+    };
+    press::parse_def(
+        "def (sweep())(update a = {}; set(a, \"self\", a); update a = {}; tidy())",
+        0,
+        &mut env,
+    )
+    .expect("parse_def failed");
+    interp.env.functions = env.functions;
+    let (call, _) = press::parse_expr("sweep()", 0).expect("parse_expr failed");
+    interp.eval(&call).unwrap();
+    assert!(
+        caller_weak.upgrade().is_some(),
+        "tidy() must keep caller-rooted cycles"
+    );
+    // A second pass at top level must not disturb the surviving caller cycle.
+    let (tidy, _) = press::parse_expr("tidy()", 0).expect("parse_expr failed");
+    interp.eval(&tidy).unwrap();
+    assert!(
+        caller_weak.upgrade().is_some(),
+        "later tidy() passes must keep caller-rooted cycles"
+    );
+}
+
+#[test]
+fn test_eval_tidy_twice_is_stable() {
+    let mut interp = new_interp();
+    make_cycle(&mut interp);
+    let weak = object_weak(&interp);
+    let (tidy, _) = press::parse_expr("tidy()", 0).expect("parse_expr failed");
+    assert_eq!(interp.eval(&tidy).unwrap(), Value::Null);
+    assert_eq!(interp.eval(&tidy).unwrap(), Value::Null);
+    assert!(
+        weak.upgrade().is_some(),
+        "a second tidy() must not collect a live cycle"
+    );
+}
+
+#[test]
+fn test_eval_tidy_rejects_args() {
+    let mut interp = new_interp();
+    let (tidy, _) = press::parse_expr("tidy(1)", 0).expect("parse_expr failed");
+    assert!(interp.eval(&tidy).is_err(), "tidy() takes no arguments");
+}

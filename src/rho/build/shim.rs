@@ -352,12 +352,16 @@ fn build_wasm_frontend_shim(
             })
             .cloned()
             .collect();
-        let forced_bridge = requested || !library_native.is_empty();
+        // Real library execution is the default. The host bridge runs the
+        // installed library in its own language instead of returning a stub.
+        let forced_bridge = true;
         if forced_bridge {
             let reason = if requested {
                 "forced by rho.list bridge".to_string()
-            } else {
+            } else if !library_native.is_empty() {
                 format!("native files: {}", library_native.join(", "))
+            } else {
+                "default library execution".to_string()
             };
             progress.log(format!(
                 "using host bridge for {}:{} ({})",
@@ -691,7 +695,9 @@ pub(crate) fn build_shim(
     // with native files, or one listed in rho.list `bridge`, runs through the
     // host bridge. Tell the user when the bridge is used.
     let sandbox = store.language_dir(&def.key);
-    let mut forced_bridge = false;
+    // Host bridge is the default execution path for every wasm-frontend
+    // language: stolen libraries run real code, never a stub.
+    let forced_bridge = true;
     let mut bridge_notes = Vec::new();
     let mut member_lists = Vec::new();
     for entry in &shim.entries {
@@ -700,18 +706,17 @@ pub(crate) fn build_shim(
             b == &press::bridge::bridge_key(&def.key, &entry.library)
                 || b == &entry.library
         });
-        if !native.is_empty() || requested {
-            forced_bridge = true;
-            let reason = if requested {
-                "forced by rho.list bridge".to_string()
-            } else {
-                format!("native files: {}", native.join(", "))
-            };
-            bridge_notes.push(format!(
-                "using host bridge for {}:{} ({})",
-                def.key, entry.library, reason
-            ));
-        }
+        let reason = if requested {
+            "forced by rho.list bridge".to_string()
+        } else if !native.is_empty() {
+            format!("native files: {}", native.join(", "))
+        } else {
+            "default library execution".to_string()
+        };
+        bridge_notes.push(format!(
+            "using host bridge for {}:{} ({})",
+            def.key, entry.library, reason
+        ));
         let index = root
             .join("pressINDEX")
             .join(&def.key)

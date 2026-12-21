@@ -13,6 +13,7 @@ pub mod plugins;
 pub mod resolve;
 pub mod rho_scan;
 pub mod runtime;
+pub mod types;
 pub mod value;
 pub mod wasm_lower;
 pub mod wasm_runtime;

@@ -7,10 +7,11 @@
 //! `gcc -no-pie` invocation: `crt1 crti crtbegin [objects] libgcc libgcc_s
 //! libc libgcc libgcc_s crtend crtn` with the host dynamic linker.
 //!
-//! The emulation only claims the hosts press supports (plan P7): Linux
-//! x86-64 and aarch64. On any other host `find_ld_lld()`/`crt_objects()`
-//! fail and the build stops naming the missing tool (no driver fallback
-//! remains since the §18 exit, rev 15).
+//! The Linux emulation (`-flavor gnu -m elf_*`) is the only one press
+//! commits to (plan P7). On macOS and Windows `find_ld_lld()` additionally
+//! probes the common LLVM installations, and `link()` dispatches to
+//! platform-specific argument layouts; if the host's toolchain cannot be
+//! located the build stops naming the missing tool, as on Linux.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,17 +20,12 @@ use std::process::Command;
 /// Locate `ld.lld`: PATH first, then `$LLVM_SYS_211_PREFIX/bin`.
 /// Probing `--version` keeps a broken stub off the default path.
 pub fn find_ld_lld() -> Option<PathBuf> {
-    if Command::new("ld.lld")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
+    if probe_ld_lld(&PathBuf::from("ld.lld")) {
         return Some(PathBuf::from("ld.lld"));
     }
     if let Ok(prefix) = std::env::var("LLVM_SYS_211_PREFIX") {
-        let path = Path::new(&prefix).join("bin").join("ld.lld");
-        if path.exists() {
+        let path = Path::new(&prefix).join("bin").join(ld_lld_name());
+        if probe_ld_lld(&path) {
             return Some(path);
         }
     }
@@ -45,17 +41,67 @@ pub fn find_ld_lld() -> Option<PathBuf> {
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with("llvm-"))
             })
-            .map(|p| p.join("bin").join("ld.lld"))
+            .map(|p| p.join("bin").join(ld_lld_name()))
             .filter(|p| p.is_file())
             .collect();
         candidates.sort();
         // Prefer the newest LLVM directory (highest major sorts last
         // lexicographically for the common llvm-21 shape; take any hit).
         if let Some(path) = candidates.into_iter().next() {
-            return Some(path);
+            if probe_ld_lld(&path) {
+                return Some(path);
+            }
+        }
+    }
+    // Platform-specific fallback locations (no-op on Linux unless the file
+    // happens to exist).
+    for extra in ld_lld_extra_locations() {
+        if probe_ld_lld(&extra) {
+            return Some(extra);
         }
     }
     None
+}
+
+/// Probe a candidate `ld.lld` (or `lld-link.exe` on Windows) by running it
+/// with `--version`; a broken stub on PATH must not be silently used.
+fn probe_ld_lld(path: &Path) -> bool {
+    Command::new(path)
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// The linker driver name for the host: `ld.lld` on Unix-like hosts,
+/// `lld-link.exe` on Windows (which also understands `-flavor link` args).
+fn ld_lld_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "lld-link.exe"
+    } else {
+        "ld.lld"
+    }
+}
+
+/// Additional places to look for the linker on hosts whose standard layout
+/// press does not commit to. Probed only by existence, so this is a no-op on
+/// Linux.
+fn ld_lld_extra_locations() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if cfg!(target_os = "macos") {
+        out.push(PathBuf::from(
+            "/Library/Developer/CommandLineTools/usr/bin/ld.lld",
+        ));
+        out.push(PathBuf::from("/usr/local/opt/llvm/bin/ld.lld"));
+        out.push(PathBuf::from("/opt/homebrew/bin/ld.lld"));
+    }
+    if cfg!(target_os = "windows") {
+        if let Ok(prefix) = std::env::var("LLVM_SYS_211_PREFIX") {
+            out.push(Path::new(&prefix).join("bin").join("ld.lld.exe"));
+        }
+        out.push(PathBuf::from("C:\\Program Files\\LLVM\\bin\\ld.lld.exe"));
+    }
+    out
 }
 
 /// Add every `<root>/<triple>/<version>` directory, newest GCC major first.
@@ -96,9 +142,10 @@ fn push_gcc_dirs(dirs: &mut Vec<PathBuf>, roots: &[&str]) {
     dirs.extend(versions);
 }
 
-/// Library directories for the host triple, most specific first. These are
-/// the only places a distro glibc puts its CRT objects and the gcc runtime
-/// archives; no compiler query is needed to find them.
+/// Library directories for the host triple, most specific first. The Linux
+/// entries are the only ones press commits to (plan P7); macOS and Windows
+/// entries are best-effort fallbacks so a locally installed toolchain can be
+/// found without a compiler driver.
 fn library_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     #[cfg(target_arch = "x86_64")]
@@ -118,6 +165,22 @@ fn library_dirs() -> Vec<PathBuf> {
         &mut dirs,
         &["/usr/lib/gcc", "/usr/lib64/gcc", "/lib/gcc", "/lib64/gcc"],
     );
+    // macOS: the SDK keeps crt1.o and libSystem under the CommandLineTools
+    // SDK; /usr/lib holds them on older systems.
+    if cfg!(target_os = "macos") {
+        dirs.push(PathBuf::from("/usr/lib"));
+        if let Ok(entries) = fs::read_dir("/Library/Developer/CommandLineTools/SDKs") {
+            for sdk in entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+                dirs.push(sdk.join("usr/lib"));
+            }
+        }
+        dirs.push(PathBuf::from("/usr/local/lib"));
+    }
+    // Windows: MSVC-style library directories.
+    if cfg!(target_os = "windows") {
+        dirs.push(PathBuf::from("C:\\Program Files\\Microsoft Visual Studio\\Lib"));
+        dirs.push(PathBuf::from("C:\\Program Files (x86)\\Windows Kits\\10\\Lib"));
+    }
     // A user-supplied sysroot prefix (cross builds, local toolchains).
     if let Ok(sysroot) = std::env::var("PRESS_SYSROOT") {
         let base = PathBuf::from(sysroot);
@@ -166,6 +229,20 @@ pub struct CrtSet {
 }
 
 pub fn crt_objects() -> Result<CrtSet, String> {
+    if cfg!(target_os = "linux") {
+        return linux_crt_objects();
+    }
+    if cfg!(target_os = "macos") {
+        return macos_crt_objects();
+    }
+    if cfg!(target_os = "windows") {
+        return windows_crt_objects();
+    }
+    Err("press does not support linking on this host".to_string())
+}
+
+/// Linux: `crt1 crti crtbegin`, `libgcc libgcc_s libc`, `crtend crtn`.
+fn linux_crt_objects() -> Result<CrtSet, String> {
     let find = |names: &[&str]| -> Result<Vec<PathBuf>, String> {
         let mut out = Vec::new();
         for name in names {
@@ -180,6 +257,83 @@ pub fn crt_objects() -> Result<CrtSet, String> {
         head: find(&["crt1.o", "crti.o", "crtbegin.o"])?,
         tail: find(&["crtend.o", "crtn.o"])?,
         libs: find(&["libgcc.a", "libgcc_s.so.1", "libc.so"])?,
+    })
+}
+
+/// macOS SDK root, if one can be found: `PRESS_SYSROOT`, `xcrun`, or the
+/// usual CommandLineTools / Xcode locations. Used for `-syslibroot` and to
+/// locate `libSystem`.
+fn macos_sysroot() -> Option<PathBuf> {
+    if let Ok(s) = std::env::var("PRESS_SYSROOT") {
+        if Path::new(&s).is_dir() {
+            return Some(PathBuf::from(s));
+        }
+    }
+    if let Ok(out) = Command::new("xcrun").args(["--show-sdk-path"]).output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() && Path::new(&s).is_dir() {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    let mut candidates: Vec<PathBuf> = vec![
+        PathBuf::from("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"),
+        PathBuf::from("/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"),
+    ];
+    if let Ok(entries) = fs::read_dir("/Library/Developer/CommandLineTools/SDKs") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("MacOSX")) {
+                candidates.push(p);
+            }
+        }
+    }
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
+fn macos_lib_system_in(root: &Path) -> Option<PathBuf> {
+    let lib = root.join("usr/lib");
+    for name in ["libSystem.tbd", "libSystem.dylib"] {
+        let p = lib.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// macOS: no CRT object pair is needed by the Mach-O driver (the program's
+/// `_main` is the entry point); only `libSystem` is linked. Returned in
+/// `libs` as the SDK's `libSystem.tbd`/`.dylib`.
+fn macos_crt_objects() -> Result<CrtSet, String> {
+    let sysroot = macos_sysroot();
+    let lib_system = sysroot
+        .as_deref()
+        .and_then(macos_lib_system_in)
+        .or_else(|| find_in_dirs("libSystem.tbd"))
+        .or_else(|| find_in_dirs("libSystem.dylib"))
+        .ok_or_else(|| format!("cannot locate libSystem in {}", search_summary()))?;
+    Ok(CrtSet {
+        head: Vec::new(),
+        tail: Vec::new(),
+        libs: vec![lib_system],
+    })
+}
+
+/// Windows: no CRT object files are strictly required by lld-link; link
+/// against the import libraries that can be found.
+fn windows_crt_objects() -> Result<CrtSet, String> {
+    let mut libs = Vec::new();
+    for name in ["kernel32.lib", "libcmt.lib", "oldnames.lib"] {
+        if let Some(p) = find_in_dirs(name) {
+            libs.push(p);
+        }
+    }
+    Ok(CrtSet {
+        head: Vec::new(),
+        tail: Vec::new(),
+        libs,
     })
 }
 
@@ -252,13 +406,33 @@ fn gnu_link_args(crt: &CrtSet, objects: &[PathBuf], out: &Path) -> Vec<std::ffi:
     args
 }
 
-/// Link `objects` into `out` with `ld.lld`. Returns Err with the linker
-/// path when `ld.lld` or the CRT set is unavailable. Extra `-l*`/`-L*`
-/// flags (shim libraries) are appended after the objects, exactly as the
-/// old driver link did. gcc-driver `-Wl,a,b` flags (found in older
-/// registry entries) are expanded to plain linker arguments, since
-/// `ld.lld` itself rejects the `-Wl,` form.
+/// Link `objects` into `out` with the host's LLD driver. Returns Err naming
+/// the missing tool when `ld.lld`/`lld-link.exe` or the CRT set cannot be
+/// located. Extra `-l*`/`-L*` flags (shim libraries) are appended after the
+/// objects, exactly as the old driver link did. gcc-driver `-Wl,a,b` flags
+/// (found in older registry entries) are expanded to plain linker arguments,
+/// since `ld.lld` itself rejects the `-Wl,` form.
 pub fn link(
+    ld_path: &Path,
+    objects: &[PathBuf],
+    out: &Path,
+    ldflags: &[String],
+) -> Result<(), String> {
+    if cfg!(target_os = "linux") {
+        return linux_link(ld_path, objects, out, ldflags);
+    }
+    if cfg!(target_os = "macos") {
+        return macos_link(ld_path, objects, out, ldflags);
+    }
+    if cfg!(target_os = "windows") {
+        return windows_link(ld_path, objects, out, ldflags);
+    }
+    Err("press does not support linking on this host".to_string())
+}
+
+/// Linux link: `-flavor gnu` with the glibc CRT set and the host dynamic
+/// linker.
+fn linux_link(
     ld_path: &Path,
     objects: &[PathBuf],
     out: &Path,
@@ -275,6 +449,172 @@ pub fn link(
         .map_err(|e| format!("ld.lld invocation failed: {e}"))?;
     if !status.success() {
         return Err("ld.lld link failed".to_string());
+    }
+    Ok(())
+}
+
+/// ld64.lld driver name: `ld64.lld` is the Mach-O LLD driver. `ld.lld`
+/// also accepts `-flavor darwin`; probe both.
+fn find_macho_lld() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = vec![PathBuf::from("ld64.lld")];
+    if let Ok(prefix) = std::env::var("LLVM_SYS_211_PREFIX") {
+        candidates.push(Path::new(&prefix).join("bin").join("ld64.lld"));
+    }
+    for extra in [
+        "/Library/Developer/CommandLineTools/usr/bin/ld64.lld",
+        "/usr/local/opt/llvm/bin/ld64.lld",
+        "/opt/homebrew/bin/ld64.lld",
+        "/opt/homebrew/opt/llvm/bin/ld64.lld",
+    ] {
+        candidates.push(PathBuf::from(extra));
+    }
+    if let Ok(entries) = fs::read_dir("/usr/lib") {
+        let mut llvm: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("llvm-")))
+            .map(|p| p.join("bin").join("ld64.lld"))
+            .filter(|p| p.is_file())
+            .collect();
+        llvm.sort();
+        candidates.extend(llvm);
+    }
+    candidates.into_iter().find(|p| probe_ld_lld(p))
+}
+
+/// Build the `ld64.lld` argument list for a Mach-O executable. `arch` is
+/// `arm64` or `x86_64`; `sysroot` adds `-syslibroot`; `-lSystem` is added
+/// after the objects so libc symbols resolve.
+fn macho_link_args(
+    objects: &[PathBuf],
+    out: &Path,
+    ldflags: &[String],
+    arch: &str,
+    min_version: &str,
+    sysroot: Option<&Path>,
+) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+    let mut args: Vec<OsString> = [
+        "-flavor",
+        "darwin",
+        "-arch",
+        arch,
+        "-platform_version",
+        "macos",
+        min_version,
+        min_version,
+        "-e",
+        "_main",
+        "-o",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    args.push(out.as_os_str().to_owned());
+    if let Some(root) = sysroot {
+        args.push(OsString::from("-syslibroot"));
+        args.push(root.as_os_str().to_owned());
+        args.push(OsString::from("-L"));
+        args.push(root.join("usr/lib").into_os_string());
+    }
+    args.extend(objects.iter().map(|p| p.as_os_str().to_owned()));
+    for flag in expand_driver_flags(ldflags) {
+        args.push(OsString::from(flag));
+    }
+    args.push(OsString::from("-lSystem"));
+    args
+}
+
+/// macOS link: Mach-O `ld64.lld` driver with the SDK sysroot and `-lSystem`.
+/// Best effort: untested on CI (Linux hosts only).
+fn macos_link(
+    _ld_path: &Path,
+    objects: &[PathBuf],
+    out: &Path,
+    ldflags: &[String],
+) -> Result<(), String> {
+    let driver = find_macho_lld()
+        .ok_or_else(|| "cannot locate ld64.lld for Mach-O linking".to_string())?;
+    let sysroot = macos_sysroot();
+    if macos_crt_objects().is_err() && sysroot.is_none() {
+        return Err(format!(
+            "cannot locate libSystem or a macOS SDK (set PRESS_SYSROOT); searched {}",
+            search_summary()
+        ));
+    }
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    };
+    let version = std::env::var("PRESS_MACOS_VERSION").unwrap_or_else(|_| "11.0".to_string());
+    let args = macho_link_args(objects, out, ldflags, arch, &version, sysroot.as_deref());
+    let status = Command::new(&driver)
+        .args(&args)
+        .status()
+        .map_err(|e| format!("ld64.lld invocation failed: {e}"))?;
+    if !status.success() {
+        return Err("ld64.lld link failed".to_string());
+    }
+    Ok(())
+}
+
+/// Build the `lld-link` (COFF) argument list for a Windows x64 console
+/// executable. gcc-style flags from ecosystem files (`-lfoo`, `-Ldir`) are
+/// mapped to `foo.lib` / `/LIBPATH:`; other flags pass through.
+fn windows_link_args(
+    objects: &[PathBuf],
+    out: &Path,
+    ldflags: &[String],
+    lib_dirs: &[PathBuf],
+) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+    let mut args: Vec<OsString> = vec![
+        OsString::from("/nologo"),
+        OsString::from("/MACHINE:X64"),
+        OsString::from("/SUBSYSTEM:CONSOLE"),
+        OsString::from("/ENTRY:mainCRTStartup"),
+    ];
+    args.push(OsString::from(format!("/OUT:{}", out.display())));
+    for dir in lib_dirs {
+        args.push(OsString::from(format!("/LIBPATH:{}", dir.display())));
+    }
+    args.extend(objects.iter().map(|p| p.as_os_str().to_owned()));
+    for flag in expand_driver_flags(ldflags) {
+        if let Some(lib) = flag.strip_prefix("-l") {
+            args.push(OsString::from(format!("{lib}.lib")));
+        } else if let Some(dir) = flag.strip_prefix("-L") {
+            args.push(OsString::from(format!("/LIBPATH:{dir}")));
+        } else {
+            args.push(OsString::from(flag));
+        }
+    }
+    args
+}
+
+/// Windows link: `lld-link.exe` with MSVC-style arguments; best effort
+/// (untested on CI, which runs Linux hosts only).
+fn windows_link(
+    ld_path: &Path,
+    objects: &[PathBuf],
+    out: &Path,
+    ldflags: &[String],
+) -> Result<(), String> {
+    let crt = crt_objects()?;
+    let mut lib_dirs = library_dirs();
+    if let Ok(lib_env) = std::env::var("LIB") {
+        lib_dirs.extend(std::env::split_paths(&lib_env));
+    }
+    let mut args = windows_link_args(objects, out, ldflags, &lib_dirs);
+    for p in crt.head.iter().chain(crt.libs.iter()).chain(crt.tail.iter()) {
+        args.push(p.as_os_str().to_owned());
+    }
+    let status = Command::new(ld_path)
+        .args(&args)
+        .status()
+        .map_err(|e| format!("linker invocation failed: {e}"))?;
+    if !status.success() {
+        return Err("linker link failed".to_string());
     }
     Ok(())
 }
@@ -319,10 +659,10 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn crt_search_covers_the_host_library_dirs() {
-        // On a supported host (P7) the standard dirs must resolve the full
-        // set; on an unsupported one this is a skip, not a failure.
+        // Linux CRT discovery test; macOS and Windows use their own paths.
         if cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64") {
             if std::path::Path::new("/usr/lib").exists() {
                 let crt = crt_objects().expect("CRT set should be locatable");
@@ -339,6 +679,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn macho_args_use_darwin_flavor_entry_and_libsystem() {
+        let args = macho_link_args(
+            &[PathBuf::from("prog.o")],
+            Path::new("press"),
+            &[],
+            "arm64",
+            "11.0",
+            Some(Path::new("/sdk")),
+        );
+        let text: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let pos = |needle: &str| text.iter().position(|a| a == needle).expect(needle);
+        assert_eq!(text[pos("-flavor") + 1], "darwin");
+        assert_eq!(text[pos("-arch") + 1], "arm64");
+        assert_eq!(text[pos("-syslibroot") + 1], "/sdk");
+        assert!(pos("prog.o") < pos("-lSystem"));
+        assert_eq!(text[pos("-o") + 1], "press");
+    }
+
+    #[test]
+    fn windows_args_map_gcc_lib_flags_to_lld_link() {
+        let args = windows_link_args(
+            &[PathBuf::from("prog.o")],
+            Path::new("press.exe"),
+            &[
+                "-ljvm".to_string(),
+                "-Lopt/jdk".to_string(),
+                "-Wl,/DEBUG".to_string(),
+            ],
+            &[PathBuf::from("C:/libs")],
+        );
+        let text: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(text.contains(&"/MACHINE:X64".to_string()));
+        assert!(text.contains(&"/SUBSYSTEM:CONSOLE".to_string()));
+        assert!(text.contains(&"/OUT:press.exe".to_string()));
+        assert!(text.contains(&"/LIBPATH:C:/libs".to_string()));
+        assert!(text.contains(&"jvm.lib".to_string()));
+        assert!(text.contains(&"/LIBPATH:opt/jdk".to_string()));
+        assert!(text.contains(&"/DEBUG".to_string()));
     }
 
     #[test]

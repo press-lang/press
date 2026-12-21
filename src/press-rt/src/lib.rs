@@ -29,7 +29,7 @@ use std::ffi::c_char;
 use std::ptr;
 
 /// ARC block allocation + retain/release (plan §20). Linked into every
-/// `--arc` program; the plugin-host code below is unaffected.
+/// `ARC` program; the plugin-host code below is unaffected.
 pub mod arc;
 mod bridge;
 #[path = "../../bridge_scripts.rs"]
@@ -204,8 +204,57 @@ mod tests {
     #[test]
     fn unrepresentable_values_are_rejected() {
         let mut b = Buf::new();
-        assert!(!b.put_value(encode(5, 123))); // array tag cannot cross v1
+        assert!(!b.put_value(encode(7, 123))); // cell tag cannot cross
         assert!(b.err.is_some());
+    }
+
+    #[test]
+    fn object_and_array_values_roundtrip() {
+        use crate::value::{TAG_ARRAY, TAG_OBJECT};
+        let key_ptr = crate::arc::arc_alloc(5, TAG_STR as u16);
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"name".as_ptr(), key_ptr, 4);
+            *key_ptr.add(4) = 0;
+        }
+        let key = encode(TAG_STR, key_ptr as u64);
+        let obj_payload = crate::arc::arc_alloc(3 * 8, TAG_OBJECT as u16);
+        unsafe {
+            *(obj_payload as *mut i64) = 1;
+            *((obj_payload as *mut u64).add(1)) = key;
+            *((obj_payload as *mut u64).add(2)) = 42.0f64.to_bits();
+        }
+        let obj = encode(TAG_OBJECT, obj_payload as u64);
+        let mut b = Buf::new();
+        assert!(b.put_value(obj), "object must encode: {:?}", b.err);
+        let mut cur = Cursor::new(&b.data);
+        let got = cur.get_value().expect("decode object");
+        assert_eq!(tag_of(got), TAG_OBJECT);
+        let ptr = payload_of(got) as *const u64;
+        assert_eq!(unsafe { *(ptr as *const i64) }, 1);
+        let gk = unsafe { *ptr.add(1) };
+        assert_eq!(tag_of(gk), TAG_STR);
+        assert_eq!(
+            unsafe { CStr::from_ptr(payload_of(gk) as *const c_char) },
+            CStr::from_bytes_with_nul(b"name\0").unwrap()
+        );
+        assert_eq!(unsafe { *ptr.add(2) }, 42.0f64.to_bits());
+        crate::arc::arc_release_local(obj_payload);
+        // Nested array of a number round-trips too.
+        let arr_payload = crate::arc::arc_alloc(2 * 8, TAG_ARRAY as u16);
+        unsafe {
+            *(arr_payload as *mut i64) = 1;
+            *((arr_payload as *mut u64).add(1)) = 3.5f64.to_bits();
+        }
+        let arr = encode(TAG_ARRAY, arr_payload as u64);
+        let mut b2 = Buf::new();
+        assert!(b2.put_value(arr));
+        let mut cur2 = Cursor::new(&b2.data);
+        let got2 = cur2.get_value().expect("decode array");
+        assert_eq!(tag_of(got2), TAG_ARRAY);
+        let ap = payload_of(got2) as *const u64;
+        assert_eq!(unsafe { *(ap as *const i64) }, 1);
+        assert_eq!(unsafe { *ap.add(1) }, 3.5f64.to_bits());
+        crate::arc::arc_release_local(arr_payload);
     }
 
     #[test]

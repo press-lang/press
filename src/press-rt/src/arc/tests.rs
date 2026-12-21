@@ -1,4 +1,5 @@
 use super::*;
+use crate::value::{encode, TAG_NULL, TAG_ARRAY, TAG_OBJECT, PAYLOAD_MASK};
 
 fn counts(payload: *const u8) -> (u32, u32, u16) {
     let h = unsafe { &*header_of(payload) };
@@ -76,7 +77,9 @@ fn deep_release_skips_numbers_and_frees_array() {
 
 #[test]
 fn payload_is_zeroed_and_writable() {
-    let p = arc_alloc(24, 5);
+    // Kind 7 (cell) is not container-scanned, so writing raw bytes into the
+    // payload cannot look like a length header to the cycle scanner.
+    let p = arc_alloc(24, 7);
     for i in 0..24 {
         assert_eq!(unsafe { *p.add(i) }, 0);
     }
@@ -313,4 +316,169 @@ fn leak_tracker_follows_live_blocks() {
     arc_release_local(a);
     arc_release_local(a);
     assert_eq!(leak::live_count(), before);
+}
+
+/// `tidy()` runtime entry point: one mark-sweep pass. A pure cycle with no
+/// external root is reclaimed; a cycle held by an external root survives.
+#[test]
+fn gc_tidy_reclaims_pure_cycle_and_keeps_reachable() {
+    // Pure two-block cycle: strong 1 each, one internal ref each.
+    let a = arc_alloc(2 * 8, TAG_ARRAY as u16);
+    let b = arc_alloc(2 * 8, TAG_ARRAY as u16);
+    unsafe {
+        *(a as *mut i64) = 1;
+        *(b as *mut i64) = 1;
+        *((a as *mut u64).add(1)) = encode(TAG_ARRAY, b as u64 & PAYLOAD_MASK);
+        *((b as *mut u64).add(1)) = encode(TAG_ARRAY, a as u64 & PAYLOAD_MASK);
+    }
+    assert!(is_tracked(a) && is_tracked(b));
+    assert_eq!(press_gc_tidy(), encode(TAG_NULL, 0) as i64);
+    assert!(!is_tracked(a), "tidy() must reclaim a pure cycle");
+    assert!(!is_tracked(b));
+
+    // root -> c -> d -> c, with c kept by an external reference.
+    let root = arc_alloc(2 * 8, TAG_ARRAY as u16);
+    let c = arc_alloc(2 * 8, TAG_ARRAY as u16);
+    let d = arc_alloc(2 * 8, TAG_ARRAY as u16);
+    unsafe {
+        *(root as *mut i64) = 1;
+        *(c as *mut i64) = 1;
+        *(d as *mut i64) = 1;
+        *((root as *mut u64).add(1)) = encode(TAG_ARRAY, c as u64 & PAYLOAD_MASK);
+        *((c as *mut u64).add(1)) = encode(TAG_ARRAY, d as u64 & PAYLOAD_MASK);
+        *((d as *mut u64).add(1)) = encode(TAG_ARRAY, c as u64 & PAYLOAD_MASK);
+    }
+    // The manual stores do not retain; hold c with an extra strong reference
+    // so it has an external root above its internal reference count.
+    arc_retain_local(c);
+    press_gc_tidy();
+    assert!(is_tracked(root), "root survives");
+    assert!(is_tracked(c), "c survives (external root)");
+    assert!(is_tracked(d), "d survives (reachable from c)");
+
+    // Drop the root block; its deep release removes the root's reference
+    // to c, leaving c/d as a pure cycle for the collector.
+    arc_release_local(root);
+    press_gc_tidy();
+    assert!(!is_tracked(c), "tidy() reclaims c once the root is gone");
+    assert!(!is_tracked(d), "tidy() reclaims d once the root is gone");
+}
+
+/// §20.6: a pure two-block cycle with no external root is reclaimed.
+#[test]
+fn cycle_reclaim_frees_pure_cycle() {
+    // a -> b -> a, strong count 1 each, one internal ref each.
+    let a = arc_alloc(2 * 8, TAG_ARRAY as u16); // len + 1 element
+    let b = arc_alloc(2 * 8, TAG_ARRAY as u16);
+    unsafe {
+        *(a as *mut i64) = 1;
+        *(b as *mut i64) = 1;
+        // a[0] = tag(b), b[0] = tag(a)
+        let tag_b = encode(TAG_ARRAY, b as u64 & PAYLOAD_MASK);
+        let tag_a = encode(TAG_ARRAY, a as u64 & PAYLOAD_MASK);
+        *((a as *mut u64).add(1)) = tag_b;
+        *((b as *mut u64).add(1)) = tag_a;
+    }
+    // Both blocks are tracked. Their strong count (1 each) equals their
+    // internal reference count (1 each) — pure cycle.
+    collect_cycles();
+    // Both must have been freed: strong count is now 0 (released by deep
+    // element release during collection).
+    assert!(!is_tracked(a), "a should be freed");
+    assert!(!is_tracked(b), "b should be freed");
+}
+
+/// §20.6: a cycle reachable from an external root survives reclaim.
+#[test]
+fn cycle_reclaim_preserves_reachable_cycle() {
+    // root -> a -> b -> a; root holds a, so both survive.
+    let root = arc_alloc(2 * 8, TAG_ARRAY as u16);
+    let a = arc_alloc(2 * 8, TAG_ARRAY as u16);
+    let b = arc_alloc(2 * 8, TAG_ARRAY as u16);
+    unsafe {
+        *(root as *mut i64) = 1;
+        *(a as *mut i64) = 1;
+        *(b as *mut i64) = 1;
+        // root[0] = tag(a), a[0] = tag(b), b[0] = tag(a)
+        let tag_a = encode(TAG_ARRAY, a as u64 & PAYLOAD_MASK);
+        let tag_b = encode(TAG_ARRAY, b as u64 & PAYLOAD_MASK);
+        *((root as *mut u64).add(1)) = tag_a;
+        *((a as *mut u64).add(1)) = tag_b;
+        *((b as *mut u64).add(1)) = tag_a;
+    }
+    // root owns a reference to a (storing an element retains it), so a has
+    // an external strong count above its internal reference.
+    arc_retain_local(a);
+    collect_cycles();
+    assert!(is_tracked(root), "root survives");
+    assert!(is_tracked(a), "a survives (root holds it)");
+    assert!(is_tracked(b), "b survives (a holds it)");
+    assert_eq!(counts(a).0, 2, "a keeps the root reference");
+
+    // Drop root: now a (strong 1, internal ref from b == 1) and b (strong 1,
+    // internal ref from a == 1) are a pure cycle — collectible.
+    arc_release_local(root);
+    collect_cycles();
+    assert!(!is_tracked(a), "a freed after root dropped");
+    assert!(!is_tracked(b), "b freed after root dropped");
+}
+
+/// §20.6: an object cycle also gets reclaimed.
+#[test]
+fn cycle_reclaim_frees_object_cycle() {
+    // objA -> objB -> objA via "next" key
+    let obj_a = arc_alloc(3 * 8, TAG_OBJECT as u16); // count + 1 pair
+    let obj_b = arc_alloc(3 * 8, TAG_OBJECT as u16);
+    unsafe {
+        *(obj_a as *mut i64) = 1;
+        *(obj_b as *mut i64) = 1;
+        // objA["next"] = tag(objB); objB["next"] = tag(objA)
+        let tag_b = encode(TAG_OBJECT, obj_b as u64 & PAYLOAD_MASK);
+        let tag_a = encode(TAG_OBJECT, obj_a as u64 & PAYLOAD_MASK);
+        // payload: [count][key0][value0]
+        *((obj_a as *mut u64).add(1)) = 0; // key is a number (immediate)
+        *((obj_a as *mut u64).add(2)) = tag_b;
+        *((obj_b as *mut u64).add(1)) = 0;
+        *((obj_b as *mut u64).add(2)) = tag_a;
+    }
+    collect_cycles();
+    assert!(!is_tracked(obj_a), "obj_a freed");
+    assert!(!is_tracked(obj_b), "obj_b freed");
+}
+
+/// §20.6: reclaim does not free blocks still held by an external reference.
+#[test]
+fn cycle_reclaim_does_not_free_externally_held_block() {
+    let a = arc_alloc(16, TAG_ARRAY as u16);
+    unsafe { *(a as *mut i64) = 0; } // empty array
+    // a has strong count 1 from us; no internal refs; not collectible.
+    collect_cycles();
+    assert!(is_tracked(a), "externally held block survives");
+    assert_eq!(counts(a).0, 1, "externally held block keeps its count");
+    arc_release_local(a);
+}
+
+/// Automatic cycle reclamation: once enough allocations happen, the next
+/// allocation triggers reclaim without any user call, and pure cycles are
+/// freed.
+#[test]
+fn cycle_reclaim_runs_automatically() {
+    let a = arc_alloc(2 * 8, TAG_ARRAY as u16);
+    let b = arc_alloc(2 * 8, TAG_ARRAY as u16);
+    unsafe {
+        *(a as *mut i64) = 1;
+        *(b as *mut i64) = 1;
+        *((a as *mut u64).add(1)) = encode(TAG_ARRAY, b as u64 & PAYLOAD_MASK);
+        *((b as *mut u64).add(1)) = encode(TAG_ARRAY, a as u64 & PAYLOAD_MASK);
+    }
+    // Cross the automatic trigger interval with short-lived dummy blocks.
+    // The interval counter is global, so another test may reset it mid-run;
+    // allow a few intervals before requiring the cycle to be gone.
+    for _ in 0..(CYCLE_COLLECT_INTERVAL * 4) {
+        let p = arc_alloc(8, TAG_ARRAY as u16);
+        unsafe { *(p as *mut i64) = 0; }
+        arc_release_local(p);
+    }
+    assert!(!is_tracked(a), "automatic reclaim frees cycle block a");
+    assert!(!is_tracked(b), "automatic reclaim frees cycle block b");
 }

@@ -62,9 +62,9 @@ pub struct Scope {
 /// bind e.g. `spawn(...)` to the library, which cannot even compile (its
 /// first argument is a function name, not a value). Keep this list in sync
 /// with codegen's builtin dispatch.
-const BUILTINS: [&str; 14] = [
-    "arr", "len", "get", "set", "free", "band", "bor", "bxor", "bnot", "shl", "shr", "hash",
-    "spawn", "join",
+const BUILTINS: [&str; 15] = [
+    "arr", "len", "get", "set", "free", "tidy", "band", "bor", "bxor", "bnot", "shl", "shr",
+    "hash", "spawn", "join",
 ];
 
 /// Native press builtins, in declaration order. Public so agent-facing
@@ -174,6 +174,11 @@ fn collect_bindings(expr: &Expr, scope: &mut Scope) {
         Expr::Import { functions, .. } => {
             for f in functions.values() {
                 collect_bindings(&f.body, scope);
+            }
+        }
+        Expr::Object(pairs) => {
+            for (_, v) in pairs {
+                collect_bindings(v, scope);
             }
         }
         Expr::Number(_)

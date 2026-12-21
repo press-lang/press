@@ -8,6 +8,8 @@ pub(crate) const TAG_NULL: u64 = 1;
 pub(crate) const TAG_BOOL_FALSE: u64 = 2;
 pub(crate) const TAG_BOOL_TRUE: u64 = 3;
 pub(crate) const TAG_STR: u64 = 4;
+pub(crate) const TAG_ARRAY: u64 = 5;
+pub(crate) const TAG_OBJECT: u64 = 6;
 
 pub(crate) const NAN_MASK: u64 = 0x7ff8_0000_0000_0000;
 const TAG_MASK: u64 = 0x000f_0000_0000_0000;

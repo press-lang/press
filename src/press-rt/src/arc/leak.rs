@@ -1,8 +1,7 @@
 //! Leak report at exit (§20.4): under `press-arc-leak` every live block is
 //! recorded with its size and kind, and one summary line per block is printed
 //! to stderr at exit. `rho build --debug` enables this together with
-//! poisoning (§20.5). It is a diagnostic: the exit code never changes, and
-//! cycles keep leaking by design (D11).
+//! poisoning (§20.5). It is a diagnostic: the exit code never changes.
 //!
 //! The table lives in a side structure keyed by payload address, so the
 //! 16-byte header layout is identical to a release build (§20.1).
@@ -35,6 +34,7 @@ fn label(kind: u16) -> &'static str {
         0 => "error",
         4 => "string",
         5 => "array",
+        6 => "object",
         7 => "cell",
         _ => "other",
     }
@@ -47,7 +47,7 @@ unsafe extern "C" fn report() {
     }
     let bytes: usize = table.iter().map(|b| b.bytes).sum();
     eprintln!(
-        "press arc leak check: {} block(s), {} byte(s) still live at exit (diagnostic only; cycles leak by design)",
+        "press arc leak check: {} block(s), {} byte(s) still live at exit (diagnostic only)",
         table.len(),
         bytes
     );

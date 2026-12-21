@@ -17,6 +17,12 @@ pub fn interp_from_env(env: Environment) -> Interp {
         scope: press::resolve::Scope::default(),
         import_stack: Vec::new(),
         return_value: None,
+        heap_arrays: Vec::new(),
+        heap_objects: Vec::new(),
+        heap_allocs: 0,
+        roots: Vec::new(),
+        last_result: None,
+        eval_depth: 0,
     }
 }
 

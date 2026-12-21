@@ -46,13 +46,17 @@ pub struct Analysis {
     /// owning codegen unit defines `press_arr_free` eagerly then; other
     /// units only declare it (plan §19.3 option A).
     pub uses_free: bool,
+    /// True when any body or top-level expression calls `tidy()`. The link
+    /// step builds `press_rt` so the `press_gc_tidy` symbol resolves even
+    /// without ARC (where the pass is a no-op because nothing is tracked).
+    pub uses_tidy: bool,
     /// Sorted, deduplicated `spawn(f, ...)` targets. The owning unit builds
     /// each `press_thread_<f>` trampoline once; other units declare them.
     pub spawn_targets: Vec<String>,
     /// ARC counting mode (§20.2): true (ATOMIC) when any `spawn` is
     /// reachable, false (LOCAL) otherwise. A compile-time constant; the
     /// generated code calls the matching retain/release pair with no
-    /// runtime branch. Meaningful only under `--arc`.
+    /// runtime branch. ARC is forced.
     pub arc_atomic: bool,
 }
 
@@ -155,6 +159,7 @@ impl Analysis {
                 .collect::<Result<_, _>>()
                 .map_err(|e| format!("resolve error: {}", e))?;
         }
+        crate::types::check_program(&fn_defs, &body_lines)?;
         let mut function_bodies: HashMap<String, Expr> = HashMap::new();
         let mut function_arity: HashMap<String, usize> = HashMap::new();
         for (name, params, body) in &fn_defs {
@@ -196,9 +201,9 @@ impl Analysis {
                 });
             numeric_functions.insert(name.clone(), numeric);
         }
-        fn calls_free(expr: &Expr) -> bool {
+        fn calls_named(expr: &Expr, name: &str) -> bool {
             match expr {
-                Expr::FunctionCall(name, args) => name == "free" || args.iter().any(calls_free),
+                Expr::FunctionCall(n, args) => n == name || args.iter().any(|a| calls_named(a, name)),
                 Expr::Number(_)
                 | Expr::String(_)
                 | Expr::Boolean(_)
@@ -208,27 +213,32 @@ impl Analysis {
                 | Expr::Use { .. }
                 | Expr::TagDef(_)
                 | Expr::Import { .. } => false,
-                Expr::Neg(e) | Expr::Return(e) | Expr::Update { value: e, .. } => calls_free(e),
-                Expr::BinaryOp { left, right, .. } => calls_free(left) || calls_free(right),
+                Expr::Neg(e) | Expr::Return(e) | Expr::Update { value: e, .. } => calls_named(e, name),
+                Expr::BinaryOp { left, right, .. } => {
+                    calls_named(left, name) || calls_named(right, name)
+                }
                 Expr::Let { bindings, body } => {
                     bindings
                         .iter()
                         .filter_map(|b| b.default.as_ref())
-                        .any(calls_free)
-                        || calls_free(body)
+                        .any(|d| calls_named(d, name))
+                        || calls_named(body, name)
                 }
                 Expr::IfCond(c, t, e) => {
-                    calls_free(c) || calls_free(t) || e.as_ref().is_some_and(|b| calls_free(b))
+                    calls_named(c, name)
+                        || calls_named(t, name)
+                        || e.as_ref().is_some_and(|b| calls_named(b, name))
                 }
                 Expr::Loop { condition, body }
                 | Expr::Try {
                     body,
                     handler: condition,
-                } => calls_free(condition) || calls_free(body),
-                Expr::ForeignCall { args, .. } => args.iter().any(calls_free),
-                Expr::Block(exprs) => exprs.iter().any(calls_free),
+                } => calls_named(condition, name) || calls_named(body, name),
+                Expr::ForeignCall { args, .. } => args.iter().any(|a| calls_named(a, name)),
+                Expr::Block(exprs) => exprs.iter().any(|e| calls_named(e, name)),
+                Expr::Object(pairs) => pairs.iter().any(|(_, v)| calls_named(v, name)),
                 Expr::FunctionDef(_, _, body) | Expr::TaggedFunctionDef { body, .. } => {
-                    calls_free(body)
+                    calls_named(body, name)
                 }
             }
         }
@@ -293,6 +303,11 @@ impl Analysis {
                         collect_spawns(e, out);
                     }
                 }
+                Expr::Object(pairs) => {
+                    for (_, v) in pairs {
+                        collect_spawns(v, out);
+                    }
+                }
                 Expr::FunctionDef(_, _, body) | Expr::TaggedFunctionDef { body, .. } => {
                     collect_spawns(body, out)
                 }
@@ -307,12 +322,17 @@ impl Analysis {
         }
         let spawn_targets: Vec<String> = spawn_set.into_iter().collect();
         let uses_free =
-            fn_defs.iter().any(|(_, _, b)| calls_free(b)) || body_lines.iter().any(calls_free);
+            fn_defs.iter().any(|(_, _, b)| calls_named(b, "free"))
+                || body_lines.iter().any(|e| calls_named(e, "free"));
+        let uses_tidy =
+            fn_defs.iter().any(|(_, _, b)| calls_named(b, "tidy"))
+                || body_lines.iter().any(|e| calls_named(e, "tidy"));
         let arc_atomic = !spawn_targets.is_empty();
         Ok(Analysis {
             spawn_targets,
             arc_atomic,
             uses_free,
+            uses_tidy,
             fn_defs,
             body_lines,
             function_bodies,
@@ -340,6 +360,7 @@ pub(crate) fn infer_kind(
         Expr::Boolean(_) => ReprKind::Bool,
         Expr::String(_)
         | Expr::Null
+        | Expr::Object(_)
         | Expr::Steal { .. }
         | Expr::Use { .. }
         | Expr::Import { .. }
@@ -364,7 +385,7 @@ pub(crate) fn infer_kind(
         }
         Expr::FunctionCall(name, _) => match name.as_str() {
             "len" => ReprKind::Num,
-            "arr" | "get" | "set" | "free" | "spawn" | "join" => ReprKind::Boxed,
+            "arr" | "get" | "set" | "free" | "tidy" | "spawn" | "join" => ReprKind::Boxed,
             _ => function_returns.get(name).copied().unwrap_or(ReprKind::Num),
         },
         Expr::Let { bindings, body } => {
@@ -441,6 +462,7 @@ fn visit_calls(
                     | "get"
                     | "set"
                     | "free"
+                    | "tidy"
                     | "band"
                     | "bor"
                     | "bxor"
@@ -504,6 +526,11 @@ fn visit_calls(
         Expr::Block(exprs) => {
             for e in exprs {
                 visit_calls(e, env, kinds);
+            }
+        }
+        Expr::Object(pairs) => {
+            for (_, v) in pairs {
+                visit_calls(v, env, kinds);
             }
         }
         Expr::Update { value, .. } => visit_calls(value, env, kinds),

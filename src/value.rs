@@ -10,6 +10,11 @@ pub const TAG_BOOL_FALSE: u64 = 0x0002;
 pub const TAG_BOOL_TRUE: u64 = 0x0003;
 pub const TAG_STR: u64 = 0x0004;
 pub const TAG_ARRAY: u64 = 0x0005;
+/// Keyed object (JSON object): payload layout is `[count: i64]` followed by
+/// `count` pairs of `[key: press_val][value: press_val]`. Keys are strings.
+/// Shares the otherwise unused foreign tag slot (the NaN-box format has no
+/// spare fourth tag bit).
+pub const TAG_OBJECT: u64 = 0x0006;
 pub const TAG_FOREIGN: u64 = 0x0006;
 pub const TAG_CELL: u64 = 0x0007;
 /// Foreign-call failure. The payload is a pointer to a NUL-terminated message

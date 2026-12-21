@@ -1,6 +1,6 @@
 # N-body: 100 steps of float arithmetic via a recursive function.
 # Definitions must be one line each: press parses one expression per line.
-def G()(6.674e-11)
-def dt()(0.01)
-def step(px, py, vx, vy, m, remaining)(if(remaining < 1)(px + py)else(let(dx = 1.0 - px, dy = 0.0 - py, r2 = dx*dx + dy*dy, r3 = r2*r2*r2, fx = G()*m*dx/r3, fy = G()*m*dy/r3, vx2 = vx + fx*dt(), vy2 = vy + fy*dt(), px2 = px + vx2*dt(), py2 = py + vy2*dt(); step(px2, py2, vx2, vy2, m, remaining - 1))))
+def (G())(6.674e-11)
+def (dt())(0.01)
+def (step(px, py, vx, vy, m, remaining))(if(remaining < 1)(px + py)else(let(dx = 1.0 - px, dy = 0.0 - py, r2 = dx*dx + dy*dy, r3 = r2*r2*r2, fx = G()*m*dx/r3, fy = G()*m*dy/r3, vx2 = vx + fx*dt(), vy2 = vy + fy*dt(), px2 = px + vx2*dt(), py2 = py + vy2*dt(); step(px2, py2, vx2, vy2, m, remaining - 1))))
 step(0.0, 0.0, 0.0, 1.0, 5.972e24, 100)

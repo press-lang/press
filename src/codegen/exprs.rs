@@ -6,6 +6,7 @@ impl<'ctx> Codegen<'ctx> {
             Expr::String(s) => Ok(Repr::Boxed(self.val_string(s))),
             Expr::Boolean(b) => Ok(Repr::Bool(self.i1.const_int(*b as u64, false))),
             Expr::Null => Ok(Repr::Boxed(self.tag_const(value::TAG_NULL, 0))),
+            Expr::Object(pairs) => self.compile_object_literal(pairs),
             Expr::Variable(name) => {
                 if let Some(slot) = self.mutable_slots.get(name).copied() {
                     return self.slot_load(slot);
@@ -219,5 +220,104 @@ impl<'ctx> Codegen<'ctx> {
             ValueKind::Basic(BasicValueEnum::PointerValue(p)) => Ok(p),
             _ => Err("malloc did not return a pointer".into()),
         }
+    }
+
+    /// Lower an object literal `{ "k": v, ... }` to a TAG_OBJECT ARC block:
+    /// `[count: i64][key: press_val][value: press_val] * count` (§20.1).
+    /// Keys are string literals (enforced by the parser). Keys and values are
+    /// retained so the block owns its elements; the result is a fresh owned
+    /// press_val, so callers transfer it without an extra retain.
+    pub(super) fn compile_object_literal(
+        &mut self,
+        pairs: &[(String, Box<Expr>)],
+    ) -> Result<Repr<'ctx>, String> {
+        let n = pairs.len();
+        let size = self.i64.const_int(((1 + 2 * n) * 8) as u64, false);
+        let payload = if self.arc_enabled {
+            // ARC always uses press_arc_alloc, which prepends the ARC header; its body
+            // is defined by press_rt and linked into every binary.
+            let kind = self.i32.const_int(value::TAG_OBJECT as u64, false);
+            let call = self
+                .builder
+                .build_call(
+                    self.press_arc_alloc,
+                    &[size.into(), kind.into()],
+                    "obj_alloc",
+                )
+                .map_err(|e| format!("object allocation: {e}"))?;
+            match call.try_as_basic_value() {
+                ValueKind::Basic(BasicValueEnum::PointerValue(p)) => p,
+                _ => return Err("press_arc_alloc did not return a payload".into()),
+            }
+        } else {
+            // Without ARC there is no header: a zeroed block of payload bytes
+            // suffices, and nothing ever frees it (same as `arr()`).
+            let call = self
+                .builder
+                .build_call(
+                    self.calloc_fn,
+                    &[size.into(), self.i64.const_int(1, false).into()],
+                    "obj_calloc",
+                )
+                .map_err(|e| format!("object allocation: {e}"))?;
+            match call.try_as_basic_value() {
+                ValueKind::Basic(BasicValueEnum::PointerValue(p)) => p,
+                _ => return Err("calloc did not return a payload".into()),
+            }
+        };
+        let i64_ptr = self.i64.ptr_type(AddressSpace::default());
+        let data = match self
+            .builder
+            .build_bit_cast(payload, i64_ptr, "obj_data")
+            .unwrap()
+        {
+            BasicValueEnum::PointerValue(p) => p,
+            _ => unreachable!(),
+        };
+        let count_slot = unsafe {
+            self.builder.build_in_bounds_gep(
+                self.i64,
+                data,
+                &[self.i64.const_int(0, false)],
+                "obj_count_slot",
+            )
+        }.unwrap();
+        self.builder
+            .build_store(count_slot, self.i64.const_int(n as u64, false))
+            .unwrap();
+        for (i, (key, value)) in pairs.iter().enumerate() {
+            let key_b = self.val_string(key);
+            let val_v = self.compile_expr(value)?;
+            let val_b = self.as_boxed(val_v);
+            if self.arc_enabled {
+                // The object owns one reference per entry. A borrowed value
+                // is retained; a freshly produced value transfers its own
+                // reference into the slot (no extra retain, no leak).
+                self.emit_retain(key_b);
+                if !Self::expr_produces_owned(value) {
+                    self.emit_retain(val_b);
+                }
+            }
+            let key_slot = unsafe {
+                self.builder.build_in_bounds_gep(
+                    self.i64,
+                    data,
+                    &[self.i64.const_int((1 + 2 * i) as u64, false)],
+                    "obj_key_slot",
+                )
+            }.unwrap();
+            let val_slot = unsafe {
+                self.builder.build_in_bounds_gep(
+                    self.i64,
+                    data,
+                    &[self.i64.const_int((2 + 2 * i) as u64, false)],
+                    "obj_val_slot",
+                )
+            }.unwrap();
+            self.builder.build_store(key_slot, key_b).unwrap();
+            self.builder.build_store(val_slot, val_b).unwrap();
+        }
+        let bits = self.builder.build_ptr_to_int(payload, self.i64, "obj_bits").unwrap();
+        Ok(Repr::Boxed(self.val_tagged(value::TAG_OBJECT, bits)))
     }
 }

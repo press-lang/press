@@ -192,6 +192,19 @@ The expression subset is small:
 - Booleans: `true`, `false`
 - Null: `null`
 
+### Operators
+
+Binary operators work on numbers: `+`, `-`, `*`, `/`, and the comparisons
+`==`, `!=`, `<`, `<=`, `>`, `>=`. `*` and `/` bind tightest, then `+` and
+`-`, then comparisons. Operators are left-associative.
+
+```
+1 + 2 * 3          // 7
+(x + 1) / 2
+x < 10
+-x                 // unary minus
+```
+
 ### Bindings
 
 ```
@@ -217,7 +230,7 @@ if (1) ( 42 )
 if (0) ( 1 )else( 2 )
 ```
 
-The condition is in parentheses. The then-block and else-block are in parentheses. `else` must attach directly to the `)` of the then-block, with no space.
+The condition is in parentheses. The then-block and else-block are in parentheses. A space before `else` is allowed: both `)else(` and `) else (` work.
 
 ### Loops
 
@@ -261,6 +274,25 @@ len(a)               // 10
 `arr` allocates a native block of `press_val`; `get`, `set` and `len` lower to
 direct indexing, so stateful programs do not cross into another language to
 read or write state.
+
+### Objects (maps and structs)
+
+Objects are one value type used for both maps and structs. They are written as
+object literals with string keys:
+
+```
+update m = { "a": 42, "b": 7 }
+get(m, "a")            // 42; missing keys return null
+set(m, "a", 9)         // update an existing key, or add a new one
+set(m, "child", { "x": 5 })
+len(m)                 // number of entries
+free(m)                // release early
+```
+
+Objects are NaN-boxed with `TAG_OBJECT` and use the same ARC block layout as
+arrays (`[count: i64][key, value] * count`), so the parser, type checker, LLVM
+codegen, reference counting, interpreter, plugin wire protocol and WASM host
+bridge all carry objects. Keys must be strings.
 
 ### Imports (steal)
 
@@ -524,7 +556,7 @@ Test files:
 - `tests/import_all_languages_test.rs` — imports every language in `ecosystems/`: checks the compiled registry matches the on-disk TOML files exactly, then parses, resolves, `rho`-scans and LLVM-compiles `steal( lib @ <language> )` for each primary key, alias and `use()` spelling. Adding a language file without embedding it in `environment_languages()` fails this test.
 - `tests/wasm_lower_test.rs` — the WASM→LLVM lane (§4): differential vs Node on hand-written fixtures, full-host-access WASI imports, multi-result ABI stub, and the §21.5 `wasm-smith` fuzz gate; skips when `wat2wasm`/`node`/`rustc` are absent.
 - `tests/registry_wasm_frontend_all_test.rs`, `tests/registry_wasm_frontend_build_test.rs` — all-backend WASM frontend registry/build/run checks, Python spawn, and fallback-frontend refusal.
-- `tests/arc_test.rs` — ARC retain/release behaviour (default), `--no-arc` legacy mode, immortal literals, ATOMIC selection under `spawn`, bounded RSS.
+- `tests/arc_test.rs` — mandatory ARC (no ARC flags; `--arc`/`--no-arc` are unknown), retain/release behaviour, immortal literals, ATOMIC selection under `spawn`, bounded RSS, and compiled `tidy()`.
 - `tests/reproducibility_test.rs` — deterministic IR through the real `rho build`.
 - `tests/pressui_test.rs` — pressUI language-shape and validation gates.
 
@@ -536,7 +568,10 @@ form is rejected.
 
 Press compiles ahead of time through LLVM. Values are NaN-boxed, numeric locals
 stay unboxed, arrays are native, and foreign calls go through one stable ABI
-with compile-time resolution. Lua, Python, Ruby, JavaScript, TypeScript, Java,
+with compile-time resolution. Binary operators, mutable `update` variables
+(including across loop iterations), `try`, `return`, `spawn`/`join`, bitwise
+builtins and tail-call optimization are in the compiler. Ambiguous bare
+foreign calls are a compile error; add `as` aliases or call `name(args)@lang`. Lua, Python, Ruby, JavaScript, TypeScript, Java,
 and Kotlin build through the WASM frontend lane (`press_wasm_frontend`)
 behind that ABI, alongside the `wasm-aot` lane. Current
 performance deltas are in
@@ -549,15 +584,15 @@ the roadmap, its decisions, and its measured baselines.
 These are deliberate decisions from the migration plan, documented rather than
 half-implemented:
 
-- **Linux only.** macOS and Windows are not supported.
+- **Platforms.** Linux is tested on CI (`ubuntu-latest` and Fedora/Arch
+  containers). macOS and Windows linking paths exist (`ld64.lld` with the
+  macOS SDK and `lld-link` with MSVC libraries, selected by the host target),
+  but they are not exercised on CI and need a host toolchain to verify.
 - **64-bit targets only.** A `press_val` is a NaN-boxed `u64`: an `f64` inline,
   otherwise a tag plus a 48-bit payload. This assumes 64-bit pointers that fit
-  in 48 bits (x86-64 and aarch64 Linux); 32-bit targets are not supported.
-- **Cycles still leak.** `rho build` uses reference counting by default
-  (16-byte headers, immortal literals, `--debug` leak report). The legacy
-  leaking allocator is still available with `--no-arc`, but it is not the
-  default. There is no cycle collector, so reference cycles leak in both modes
-  (the leak report says so in `--debug` builds).
+  in 48 bits (x86-64 and aarch64 Linux, macOS and Windows x64); 32-bit targets
+  are not supported.
+- **Automatic reference counting with a manual collection point (no tracing GC).** `rho build` uses ARC unconditionally (16-byte headers, immortal literals); there are no ARC flags and `--no-arc`/`--arc` are rejected as unknown options. Values are freed when their reference count reaches zero, and unreachable reference cycles are reclaimed automatically by the ARC runtime (and by the interpreter) without any user call. For an explicit, deterministic pass, call `tidy()`: it performs one non-recursive mark-and-sweep at that point from the current frame plus the live values of its callers, and returns Null. There is no user-facing `gc()`.
 - **Spawn targets and guest instances.** Guest modules get full host access.
   Thread classes are registry data (`threadsafe` in `ecosystems/*.toml`):
   `spawn()` targets reaching a `serialized` or `free` lane are allowed (a

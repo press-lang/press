@@ -105,7 +105,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.build_return(None).unwrap();
     }
 
-    /// Emit a retain of a boxed value (no-op unless `--arc`). The runtime
+    /// Emit a retain of a boxed value (ARC is always enabled). The runtime
     /// body tag-checks, so immediates are safe to pass.
     pub(super) fn emit_retain(&self, v: IntValue<'ctx>) {
         if self.arc_enabled {
@@ -115,7 +115,7 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// Emit a release of a boxed value (no-op unless `--arc`).
+    /// Emit a release of a boxed value (ARC is always enabled). The runtime
     pub(super) fn emit_release(&mut self, v: IntValue<'ctx>) {
         if !self.arc_enabled {
             return;
@@ -306,8 +306,9 @@ impl<'ctx> Codegen<'ctx> {
     /// Variables, params, `get`/`set` results and slot loads are borrowed.
     pub(super) fn expr_produces_owned(expr: &Expr) -> bool {
         match expr {
-            Expr::String(_) => true,
-            Expr::ForeignCall { .. } => true,
+            Expr::String(_)
+            | Expr::Object(_)
+            | Expr::ForeignCall { .. } => true,
             Expr::FunctionCall(name, _) => !matches!(
                 name.as_str(),
                 "len"
@@ -348,7 +349,7 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// Under `--arc`, copy a foreign-owned STR/ERROR result into a press
+    /// ARC copies a foreign-owned STR/ERROR result into a press
     /// ARC block (§20/§5.1). Other tags pass through. Null payload (error
     /// without message) passes through — release treats null as no-op, and
     /// `arc_counted_tag` still matches tag ERROR but the press_rt entry
@@ -458,9 +459,11 @@ impl<'ctx> Codegen<'ctx> {
             .unwrap();
         let is_str = self.is_tag(v, value::TAG_STR);
         let is_arr = self.is_tag(v, value::TAG_ARRAY);
+        let is_obj = self.is_tag(v, value::TAG_OBJECT);
         let is_err = self.is_tag(v, value::TAG_ERROR);
         let a = self.builder.build_or(is_str, is_arr, "arc_t1").unwrap();
-        let b = self.builder.build_or(a, is_err, "arc_t2").unwrap();
-        self.builder.build_and(not_num, b, "arc_counted").unwrap()
+        let b = self.builder.build_or(a, is_obj, "arc_t2").unwrap();
+        let c = self.builder.build_or(b, is_err, "arc_t3").unwrap();
+        self.builder.build_and(not_num, c, "arc_counted").unwrap()
     }
 }

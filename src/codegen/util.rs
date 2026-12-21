@@ -79,6 +79,12 @@ pub(super) fn validate_press_ui_runs(
             validate_press_ui_runs(right, definitions, returns)
         }
         Expr::Update { value, .. } => validate_press_ui_runs(value, definitions, returns),
+        Expr::Object(pairs) => {
+            for (_, v) in pairs {
+                validate_press_ui_runs(v, definitions, returns)?;
+            }
+            Ok(())
+        }
         Expr::Import { functions, .. } => {
             for function in functions.values() {
                 validate_press_ui_runs(&function.body, definitions, returns)?;
@@ -143,6 +149,9 @@ pub(super) fn expr_first_foreign(
         Expr::Import { functions, .. } => functions
             .values()
             .find_map(|f| expr_first_foreign(&f.body, bodies, seen)),
+        Expr::Object(pairs) => pairs
+            .iter()
+            .find_map(|(_, v)| expr_first_foreign(v, bodies, seen)),
         Expr::Number(_)
         | Expr::String(_)
         | Expr::Boolean(_)
@@ -202,6 +211,11 @@ pub(super) fn collect_updates(expr: &Expr, out: &mut BTreeSet<String>) {
         Expr::Block(exprs) => {
             for e in exprs {
                 collect_updates(e, out);
+            }
+        }
+        Expr::Object(pairs) => {
+            for (_, v) in pairs {
+                collect_updates(v, out);
             }
         }
         Expr::BinaryOp { left, right, .. } => {

@@ -4,9 +4,10 @@
 use std::ffi::{c_char, c_int, c_void};
 
 use crate::sys::{errno, poll, pollfd, recv, send, EINTR, EAGAIN, MSG_NOSIGNAL, MSG_WAITALL, POLLIN};
+use crate::arc;
 use crate::value::{
-    encode, is_number, payload_of, press_val, tag_of, CANONICAL_NAN, TAG_BOOL_FALSE,
-    TAG_BOOL_TRUE, TAG_ERROR, TAG_NULL, TAG_STR,
+    encode, is_number, payload_of, press_val, tag_of, CANONICAL_NAN, TAG_ARRAY, TAG_BOOL_FALSE,
+    TAG_BOOL_TRUE, TAG_ERROR, TAG_NULL, TAG_OBJECT, TAG_STR,
 };
 
 pub(crate) const W_NULL: u8 = 0;
@@ -15,6 +16,11 @@ pub(crate) const W_TRUE: u8 = 2;
 pub(crate) const W_NUMBER: u8 = 3;
 pub(crate) const W_STRING: u8 = 4;
 pub(crate) const W_ERROR: u8 = 5;
+/// Nested container kinds: `[count: u32]` followed by `count` values
+/// (objects: `count` key/value pairs, keys are W_STRING).
+pub(crate) const W_ARRAY: u8 = 6;
+pub(crate) const W_OBJECT: u8 = 7;
+const MAX_VALUE_DEPTH: usize = 64;
 
 pub(crate) const M_HELLO: u8 = 1;
 pub(crate) const M_CALL: u8 = 2;
@@ -70,9 +76,18 @@ impl Buf {
         self.put_u32(s.len() as u32);
         self.put_bytes(s);
     }
-    /// Encode one press_val. Returns false for kinds that cannot cross a
-    /// process boundary (arrays, foreign handles, cells).
+    /// Encode one press_val. Numbers, strings, booleans, null, errors,
+    /// arrays and objects (maps/structs) cross the boundary; foreign handles
+    /// and cells do not.
     pub(crate) fn put_value(&mut self, v: press_val) -> bool {
+        self.put_value_depth(v, 0)
+    }
+
+    fn put_value_depth(&mut self, v: press_val, depth: usize) -> bool {
+        if depth > MAX_VALUE_DEPTH {
+            self.err = Some("value is nested too deeply to pass to a plugin");
+            return false;
+        }
         if is_number(v) {
             self.put_u8(W_NUMBER);
             self.put_u64(v);
@@ -115,8 +130,57 @@ impl Buf {
                 }
                 true
             }
+            TAG_ARRAY => {
+                let ptr = payload_of(v) as *const u64;
+                if ptr.is_null() {
+                    self.put_u8(W_ARRAY);
+                    self.put_u32(0);
+                    return true;
+                }
+                let len = unsafe { *(ptr as *const i64) };
+                if len < 0 {
+                    self.err = Some("negative array length in wire value");
+                    return false;
+                }
+                self.put_u8(W_ARRAY);
+                self.put_u32(len as u32);
+                for i in 0..len as usize {
+                    let elem = unsafe { *ptr.add(1 + i) };
+                    if !self.put_value_depth(elem, depth + 1) {
+                        return false;
+                    }
+                }
+                true
+            }
+            TAG_OBJECT => {
+                let ptr = payload_of(v) as *const u64;
+                if ptr.is_null() {
+                    self.put_u8(W_OBJECT);
+                    self.put_u32(0);
+                    return true;
+                }
+                let count = unsafe { *(ptr as *const i64) };
+                if count < 0 {
+                    self.err = Some("negative object size in wire value");
+                    return false;
+                }
+                self.put_u8(W_OBJECT);
+                self.put_u32(count as u32);
+                for i in 0..count as usize {
+                    let key = unsafe { *ptr.add(1 + 2 * i) };
+                    let val = unsafe { *ptr.add(2 + 2 * i) };
+                    if !self.put_value_depth(key, depth + 1)
+                        || !self.put_value_depth(val, depth + 1)
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
             _ => {
-                self.err = Some("only numbers, strings, booleans and null can be passed to a plugin");
+                self.err = Some(
+                    "only numbers, strings, booleans, null, arrays and objects can be passed to a plugin",
+                );
                 false
             }
         }
@@ -198,6 +262,14 @@ impl<'a> Cursor<'a> {
         Some(String::from_utf8_lossy(bytes).into_owned())
     }
     pub(crate) fn get_value(&mut self) -> Option<press_val> {
+        self.get_value_depth(0)
+    }
+
+    fn get_value_depth(&mut self, depth: usize) -> Option<press_val> {
+        if depth > MAX_VALUE_DEPTH {
+            self.err = Some("value from plugin is nested too deeply");
+            return None;
+        }
         match self.get_u8()? {
             W_NULL => Some(encode(TAG_NULL, 0)),
             W_FALSE => Some(encode(TAG_BOOL_FALSE, 0)),
@@ -214,13 +286,61 @@ impl<'a> Cursor<'a> {
                 if !self.need(len) {
                     return None;
                 }
-                // Copied into a leaked block: press strings live for the
-                // process lifetime (there is no collector).
-                let mut copy = self.p[self.pos..self.pos + len].to_vec();
-                copy.push(0);
+                // Copy into a press-owned ARC block so the receiving press
+                // code can retain/release it like any other string.
+                let payload = arc::arc_alloc(len + 1, kind as u16);
+                if payload.is_null() {
+                    self.err = Some("out of memory decoding string from plugin");
+                    return None;
+                }
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.p[self.pos..self.pos + len].as_ptr(),
+                        payload,
+                        len,
+                    );
+                    *payload.add(len) = 0;
+                }
                 self.pos += len;
-                let leaked = Box::leak(copy.into_boxed_slice());
-                Some(encode(kind, leaked.as_ptr() as u64))
+                Some(encode(kind, payload as u64))
+            }
+            W_ARRAY => {
+                let count = self.get_u32()? as usize;
+                let payload = arc::arc_alloc((1 + count) * 8, TAG_ARRAY as u16);
+                if payload.is_null() {
+                    self.err = Some("out of memory decoding array from plugin");
+                    return None;
+                }
+                let slots = payload as *mut u64;
+                unsafe { *slots = count as u64 };
+                for i in 0..count {
+                    let elem = self.get_value_depth(depth + 1)?;
+                    unsafe { *slots.add(1 + i) = elem };
+                }
+                Some(encode(TAG_ARRAY, payload as u64))
+            }
+            W_OBJECT => {
+                let count = self.get_u32()? as usize;
+                let payload = arc::arc_alloc((1 + 2 * count) * 8, TAG_OBJECT as u16);
+                if payload.is_null() {
+                    self.err = Some("out of memory decoding object from plugin");
+                    return None;
+                }
+                let slots = payload as *mut u64;
+                unsafe { *slots = count as u64 };
+                for i in 0..count {
+                    let key = self.get_value_depth(depth + 1)?;
+                    if tag_of(key) != TAG_STR {
+                        self.err = Some("object key from plugin is not a string");
+                        return None;
+                    }
+                    let val = self.get_value_depth(depth + 1)?;
+                    unsafe {
+                        *slots.add(1 + 2 * i) = key;
+                        *slots.add(2 + 2 * i) = val;
+                    }
+                }
+                Some(encode(TAG_OBJECT, payload as u64))
             }
             _ => {
                 self.err = Some("unknown value kind from plugin");

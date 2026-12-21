@@ -29,7 +29,7 @@ impl<'ctx> Codegen<'ctx> {
         let press_release = module.add_function("press_release", release_ty, None);
         // ARC slow paths in press_rt (plan §20.2): allocate a headered block,
         // and mode-specific retain/release on a payload pointer. Declared in
-        // every unit; defined by press_rt, linked only under `--arc`.
+        // every unit; defined by press_rt and linked unconditionally (ARC is forced).
         let arc_alloc_ty = i8_ptr.fn_type(&[i64.into(), i32.into()], false);
         let press_arc_alloc = module.add_function("press_arc_alloc", arc_alloc_ty, None);
         let arc_retain_ty = i8_ptr.fn_type(&[i8_ptr.into()], false);
@@ -40,7 +40,7 @@ impl<'ctx> Codegen<'ctx> {
         let press_release_atomic =
             module.add_function("press_release_atomic", arc_release_ty, None);
         // Boundary copy (§20/§5.1): shim/plugin strings are foreign-owned
-        // process-lifetime buffers; under --arc they are copied into press
+        // process-lifetime buffers; they are copied into press
         // blocks before generated code may refcount them.
         let arc_copy_ty = i8_ptr.fn_type(&[i8_ptr.into(), i32.into()], false);
         let press_arc_copy_cstr = module.add_function("press_arc_copy_cstr", arc_copy_ty, None);
@@ -102,6 +102,8 @@ impl<'ctx> Codegen<'ctx> {
         let press_arr_get = module.add_function("press_arr_get", arr_get_ty, None);
         let arr_set_ty = i64.fn_type(&[i64.into(), i64.into(), i64.into()], false);
         let press_arr_set = module.add_function("press_arr_set", arr_set_ty, None);
+        let gc_ty = i64.fn_type(&[], false);
+        let press_gc_tidy = module.add_function("press_gc_tidy", gc_ty, None);
         let hash_ty = f64.fn_type(&[i64.into()], false);
         let press_hash = module.add_function("press_hash", hash_ty, None);
         // POSIX threads; `-pthread` is passed at link time.
@@ -219,6 +221,7 @@ impl<'ctx> Codegen<'ctx> {
             press_arr_get,
             press_arr_set,
             press_hash,
+            press_gc_tidy,
             foreign_cache: HashMap::new(),
             strings: HashMap::new(),
             functions: HashMap::new(),
@@ -243,7 +246,7 @@ impl<'ctx> Codegen<'ctx> {
         };
         if owns_runtime {
             // press_retain/press_release bodies are built in apply_analysis,
-            // once the --arc flag is known (no-op vs real, §20).
+            // once ARC is fixed (no-op vs real, §20).
             cg.build_press_hash_body();
             cg.build_press_truthy_body();
             cg.build_press_steal_body();
@@ -416,7 +419,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// String literal: the bytes live in a read-only global; the payload is
-    /// the low 48 bits of its address. Under `--arc` (§20.1) the global
+    /// the low 48 bits of its address. ARC (§20.1) the global
     /// carries a 16-byte immortal header (strong=1, IMMORTAL) and the
     /// payload points past it, so retain/release never write `.rodata`.
     pub(super) fn val_string(&mut self, s: &str) -> IntValue<'ctx> {

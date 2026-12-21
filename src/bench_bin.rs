@@ -20,15 +20,12 @@ fn repo_root() -> PathBuf {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: press_bench <source.pressl> <output_dir> [--arc] [--debug]");
+        eprintln!("usage: press_bench <source.pressl> <output_dir> [--debug]");
         std::process::exit(1);
     }
-    let arc = args.iter().any(|a| a == "--arc");
+    // Production `rho build` forces ARC (see src/rho/build/mod.rs); this bench
+    // tool builds ARC as well (there is deliberately no --arc flag).
     let debug = args.iter().any(|a| a == "--debug");
-    if debug && !arc {
-        eprintln!("--debug requires --arc: the leak report and poisoning describe ARC blocks");
-        std::process::exit(1);
-    }
     let src_path = PathBuf::from(&args[1]);
     let out_dir = PathBuf::from(&args[2]);
 
@@ -49,10 +46,10 @@ fn main() {
     let src = fs::read_to_string(&src_path).expect("cannot read source");
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
-    // --arc (plan §20): real retain/release bodies + headered blocks. The
-    // cache-key in run.sh's compile_fixture is the binary mtime, so an
-    // --arc bench binary must be built into its own cache entry by callers.
-    cg.set_arc(arc);
+    // ARC (plan §20, forced): real retain/release bodies + headered
+    // blocks. The cache-key in run.sh's compile_fixture is the binary mtime,
+    // so an ARC bench binary must be built into its own cache entry by callers.
+    cg.set_arc(true);
     cg.compile_entry(&src).expect("compile_entry failed");
 
     let ll = out_dir.join("press.ll");
@@ -67,16 +64,14 @@ fn main() {
     press::emit::write_object(cg.module(), &o).expect("object emission failed");
     println!("Object written to: {}", o.display());
 
-    // With --arc the generated code calls `press_arc_alloc` /
+    // With ARC forced, the generated code calls `press_arc_alloc` /
     // `press_retain_*` / `press_release_*`, which live in the `press_rt`
     // staticlib (src/press-rt/src/arc.rs, plan §20). `rho build`
     // links that archive via `build_plugin_host`; the bench must do the
-    // same or its --arc binaries fail to link (undefined references).
+    // same or its binaries fail to link (undefined references).
     let mut objects: Vec<PathBuf> = vec![o.clone()];
-    if arc {
-        let archive = build_press_rt_archive(&out_dir, debug);
-        objects.push(archive);
-    }
+    let archive = build_press_rt_archive(&out_dir, debug);
+    objects.push(archive);
 
     // Stage 5 of the no-C pipeline (§18.2): link with `ld.lld` through the
     // shared helper. No C driver fallback remains (§18 exit): hosts
@@ -105,8 +100,7 @@ fn build_press_rt_archive(out_dir: &PathBuf, debug: bool) -> PathBuf {
     let crate_toml = root.join("src/press-rt/Cargo.toml");
     // §20.4/§20.5: --debug mirrors `rho build --debug` — press_rt built with
     // poisoning + exit-time leak report. The feature set gets its own
-    // target dir (and staged name) so a debug archive is never reused for a
-    // plain --arc link or vice versa.
+    // target dir so a debug archive is never reused by a normal build.
     let tag = if debug { "-debug" } else { "" };
     let target_dir = out_dir.join(format!(".cargo-rt{tag}"));
     let mut cargo = std::process::Command::new("cargo");

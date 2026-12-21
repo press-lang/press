@@ -6,7 +6,9 @@ pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         &i[pos + 3..]
     };
     let bs = r.find('(').ok_or("expected `(` after `let`, e.g. `let( x = 1; x )`")?;
-    // Find the matching ')' by tracking paren depth
+    // Find the matching ')' by tracking paren depth. Braces/brackets nest
+    // inside expressions (object literals, arrays) and do not close the
+    // `let(...)` group.
     let after_open = &r[bs + 1..];
     let mut depth = 1usize;
     let mut close = 0usize;
@@ -27,7 +29,41 @@ pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         return Err("missing closing `)` in `let()`".to_string());
     }
     let inner = &after_open[..close];
-    let segments: Vec<&str> = inner.split(';').collect();
+    // Split `inner` into top-level segments on `;` and `,`, but only when not
+    // inside `()`, `[]`, `{}` or a string, so object/map literals like
+    // `{ "a": 1, "b": 2 }` keep their commas.
+    let mut segments: Vec<&str> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut depth: u32 = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let chars: Vec<char> = inner.chars().collect();
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let c = chars[idx];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else {
+            match c {
+                '"' => in_string = true,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                ';' | ',' if depth == 0 => {
+                    segments.push(&inner[seg_start..idx]);
+                    seg_start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        idx += 1;
+    }
+    segments.push(&inner[seg_start..]);
     // `let( bindings )` with no body is a statement form: at top level it
     // binds the names for the following statements. Inside other expressions
     // it yields null.
@@ -44,26 +80,48 @@ pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         if seg.is_empty() {
             continue;
         }
-        for binding_str in seg.split(',') {
-            let binding_str = binding_str.trim();
-            if binding_str.is_empty() {
+        // Find the first top-level `=`, so object/map literal values like
+        // `{ "a": 1, "b": 2 }` keep their commas.
+        let mut depth: u32 = 0;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut eq_pos: Option<usize> = None;
+        for (i, c) in seg.char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_string = false;
+                }
                 continue;
             }
-            if let Some(eq_pos) = binding_str.find('=') {
-                let name = binding_str[..eq_pos].trim().to_string();
-                let default_str = binding_str[eq_pos + 1..].trim();
-                let (default_expr, _) = parse_expr(default_str, 0)?;
-                bindings.push(LetBinding {
-                    name,
-                    default: Some(default_expr),
-                });
-            } else {
-                let name = binding_str.to_string();
-                bindings.push(LetBinding {
-                    name,
-                    default: None,
-                });
+            match c {
+                '"' => in_string = true,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                '=' if depth == 0 => {
+                    eq_pos = Some(i);
+                    break;
+                }
+                _ => {}
             }
+        }
+        if let Some(eq_pos) = eq_pos {
+            let name = seg[..eq_pos].trim().to_string();
+            let default_str = seg[eq_pos + 1..].trim();
+            let (default_expr, _) = parse_expr(default_str, 0)?;
+            bindings.push(LetBinding {
+                name,
+                default: Some(default_expr),
+            });
+        } else {
+            let name = seg.to_string();
+            bindings.push(LetBinding {
+                name,
+                default: None,
+            });
         }
     }
     Ok((
@@ -162,6 +220,9 @@ pub(super) fn parse_primary(i: &str, pos: usize) -> Result<(Expr, usize), String
         // if/else, loop, let and def bodies.
         let (inner, _) = parse_block(i, pos)?;
         return Ok((inner, p + 1));
+    }
+    if i[ws..].starts_with('{') {
+        return parse_object(i, ws);
     }
     let (first, end) = parse_value(i, pos)?;
     let after = &i[end..].trim_start();
@@ -379,6 +440,50 @@ pub(super) fn parse_operator(rest: &str) -> Option<(BinOp, usize)> {
         Some('<') => Some((BinOp::Lt, 1)),
         Some('>') => Some((BinOp::Gt, 1)),
         _ => None,
+    }
+}
+
+/// Parse `{ "k1": v1, "k2": v2, ... }` — an object literal. Keys must be
+/// string literals; both maps and structs are represented by the single
+/// `Object` value type. An empty `{}` is a valid empty object.
+pub(super) fn parse_object(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let mut p = pos + 1; // skip the opening '{'
+    let mut pairs: Vec<(String, Box<Expr>)> = Vec::new();
+    loop {
+        p = skip_ws(i, p);
+        if i[p..].starts_with('}') {
+            return Ok((Expr::Object(pairs), p + 1));
+        }
+        if !pairs.is_empty() {
+            if !i[p..].starts_with(',') {
+                return Err(format!(
+                    "expected `,` between object entries or `}}` to close the object literal"
+                ));
+            }
+            p += 1;
+            p = skip_ws(i, p);
+            if i[p..].starts_with('}') {
+                return Ok((Expr::Object(pairs), p + 1)); // trailing comma is allowed
+            }
+        }
+        if !i[p..].starts_with('"') {
+            return Err(
+                "expected a string key in an object literal, e.g. `{ \"a\": 1 }`".to_string(),
+            );
+        }
+        let (key_expr, end) = parse_str(i, p)?;
+        let key = match key_expr {
+            Expr::String(s) => s,
+            _ => unreachable!(),
+        };
+        p = skip_ws(i, end);
+        if !i[p..].starts_with(':') {
+            return Err("expected `:` after an object key, e.g. `{ \"a\": 1 }`".to_string());
+        }
+        p = skip_ws(i, p + 1);
+        let (value, end) = parse_expr(i, p)?;
+        p = skip_ws(i, end);
+        pairs.push((key, Box::new(value)));
     }
 }
 

@@ -1,6 +1,5 @@
-//! ARC gate (plan §20.6): with `--arc`, heap programs are bounded and agree
-//! with flag-off output; flag-off IR carries no ARC calls (the pre-ARC
-//! compiler is byte-identical when the flag is off).
+//! ARC gate (plan §20.6): ARC is mandatory. `rho build` has no ARC flags;
+//! `--arc`/`--no-arc` are rejected as unknown options.
 //!
 //! The test drives the real `rho build` the way `reproducibility_test` does:
 //! no shims, no plugins. Lua/plugin boundaries are covered by `shim_test`
@@ -20,20 +19,15 @@ fn temp_project(name: &str, program: &str) -> PathBuf {
     dir
 }
 
-fn build(dir: &Path, arc: bool) -> String {
+fn build(dir: &Path) -> String {
     let rho = env!("CARGO_BIN_EXE_rho");
-    let mut args = vec!["build".to_string(), dir.to_str().unwrap().to_string()];
-    if !arc {
-        args.push("--no-arc".to_string());
-    }
     let output = Command::new(rho)
-        .args(&args)
+        .args(["build", dir.to_str().unwrap()])
         .output()
         .expect("run rho build");
     assert!(
         output.status.success(),
-        "rho build{} failed: {}\n{}",
-        if arc { "" } else { " --no-arc" },
+        "rho build failed: {}\n{}",
         dir.display(),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -41,8 +35,7 @@ fn build(dir: &Path, arc: bool) -> String {
     let run = Command::new(&bin).output().expect("run built binary");
     assert!(
         run.status.success(),
-        "binary failed (arc={}): {}",
-        arc,
+        "binary failed: {}",
         String::from_utf8_lossy(&run.stderr)
     );
     String::from_utf8_lossy(&run.stdout).trim().to_string()
@@ -59,81 +52,80 @@ def (spin(n, acc))(if(n < 1)(acc)else(spin(n - 1, mksum(n, acc))))\n\
 spin(200000, 0)\n";
 
 #[test]
-fn arc_and_flag_off_agree_on_array_loop() {
-    let dir = temp_project("loop", LOOP_PROGRAM);
-    let off = build(&dir, false);
-    let on = build(&dir, true);
-    assert_eq!(off, "", "flag-off program must produce no output");
-    assert_eq!(on, off, "--arc must not change results");
-
-    // Flag off: no ARC allocation calls in the emitted IR. (Declarations of
-    // the press_rt entry points are harmless; calls are the behaviour.)
-    let dir_off = temp_project("loop_off", LOOP_PROGRAM);
-    build(&dir_off, false);
+fn tidy_builtin_runs_in_compiled_programs() {
+    let program = "def (sweep())(tidy())\nlet(x = arr(4))\nset(x, 0, 7)\nsweep()\nget(x, 0)\n";
+    let dir = temp_project("tidy", program);
+    build(&dir);
     assert!(
-        !ir(&dir_off).contains("call ptr @press_arc_alloc"),
-        "flag-off IR must not call press_arc_alloc"
-    );
-    // Flag on: headered allocation is used.
-    let dir_on = temp_project("loop_on", LOOP_PROGRAM);
-    build(&dir_on, true);
-    assert!(
-        ir(&dir_on).contains("call ptr @press_arc_alloc"),
-        "--arc IR must allocate through press_arc_alloc"
+        ir(&dir).contains("press_gc_tidy"),
+        "ARC IR must call the tidy runtime entry point"
     );
 }
 
-/// String literals under `--arc` carry immortal headers: a literal bound,
+#[test]
+fn arc_loop_allocates_through_arc() {
+    let dir = temp_project("loop", LOOP_PROGRAM);
+    assert_eq!(build(&dir), "", "ARC loop program must produce no output");
+    assert!(
+        ir(&dir).contains("call ptr @press_arc_alloc"),
+        "ARC IR must allocate through press_arc_alloc"
+    );
+}
+
+/// String literals under ARC carry immortal headers: a literal bound,
 /// used, and released at scope exit must not corrupt the program. The gate
-/// is cross-mode agreement plus a clean exit (the absolute `len` value is a
-/// pre-existing quirk of the numeric `len` builtin on strings).
+/// is a clean exit (the absolute `len` value is a pre-existing quirk of the
+/// numeric `len` builtin on strings).
 #[test]
 fn arc_string_literals_survive_loop() {
     let program = "def (pick(s))(if(len(s) < 1)(s)else(s))\n\
 def (spin(n))(if(n < 1)(0)else(let(s = \"abcd\"; len(pick(s)) + spin(n - 1))))\n\
 spin(1000)\n";
     let dir = temp_project("strlit", program);
-    let off = build(&dir, false);
-    let on = build(&dir, true);
-    assert_eq!(on, off, "string literals must agree across modes");
+    assert_eq!(build(&dir), "", "string literal loop must produce no output");
 }
 
 /// `spawn` reachability selects ATOMIC counting (§20.2): the IR references
-/// the atomic pair and results agree with flag-off.
+/// the atomic pair.
 #[test]
 fn arc_spawn_selects_atomic() {
     let program = "def (worker(n))(let(a = arr(8); set(a, 0, n); get(a, 0) + n))\n\
 def (spin(n, acc))(if(n < 1)(acc)else(spin(n - 1, acc + join(spawn(worker, n)))))\n\
 spin(200, 0)\n";
     let dir = temp_project("spawn", program);
-    let off = build(&dir, false);
-    let on = build(&dir, true);
-    assert_eq!(on, off, "spawn results must agree across modes");
+    build(&dir);
     assert!(
         ir(&dir).contains("@press_retain_atomic") || ir(&dir).contains("@press_release_atomic"),
         "ATOMIC pair must be referenced for a spawn program"
     );
 }
 
-/// `--debug` (§20.4/§20.5): the flag needs `--arc`, poisons freed blocks and
-/// prints one exit-time leak line per live block. A cyclic array leaks by
-/// design (D11), so it is the fixture that must produce the report.
+#[test]
+fn build_rejects_arc_flags() {
+    let dir = temp_project("arc_flags", "1\n");
+    for flag in ["--arc", "--no-arc"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rho"))
+            .args(["build", dir.to_str().unwrap(), flag])
+            .output()
+            .expect("run rho build");
+        assert!(
+            !out.status.success(),
+            "{flag} must be rejected; ARC is forced"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unknown build option"),
+            "expected an unknown-option error for {flag}, got: {stderr}"
+        );
+    }
+}
+
+/// `--debug` (§20.4/§20.5): poisons freed blocks and prints one exit-time
+/// leak line per live block. A cyclic array leaks by design (D11), so it is
+/// the fixture that must produce the report.
 #[test]
 fn arc_debug_reports_leaks() {
     let rho = env!("CARGO_BIN_EXE_rho");
-
-    // --debug with --no-arc is refused with a named reason.
-    let dir = temp_project("debug_no_arc", "1\n");
-    let out = Command::new(rho)
-        .args(["build", dir.to_str().unwrap(), "--no-arc", "--debug"])
-        .output()
-        .expect("run rho build");
-    assert!(!out.status.success(), "--debug with --no-arc must fail");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("--debug requires --arc"),
-        "expected a named reason, got: {stderr}"
-    );
 
     // A cyclic array: the slot retains the array, so even the escaping let
     // value leaves a live block behind and the report must name it.
@@ -168,8 +160,8 @@ fn arc_debug_reports_leaks() {
     );
 }
 
-/// A balanced `--arc --debug` program frees everything, so the report stays
-/// silent: the diagnostic must not cry wolf.
+/// A balanced `--debug` program (ARC is forced) frees everything, so the
+/// report stays silent: the diagnostic must not cry wolf.
 #[test]
 fn arc_debug_clean_program_is_quiet() {
     let program = "def (mksum(n, acc))(let(a = arr(4); set(a, 0, n) + acc))\n\
@@ -177,7 +169,7 @@ def (spin(n, acc))(if(n < 1)(acc)else(spin(n - 1, mksum(n, acc))))\n\
 spin(2000, 0)\n";
     let dir = temp_project("debug_clean", program);
     let output = Command::new(env!("CARGO_BIN_EXE_rho"))
-        .args(["build", dir.to_str().unwrap(), "--arc", "--debug"])
+        .args(["build", dir.to_str().unwrap(), "--debug"])
         .output()
         .expect("run rho build");
     assert!(
@@ -205,7 +197,7 @@ spin(2000, 0)\n";
 fn arc_debug_escaping_let_value_is_not_freed() {
     let dir = temp_project("debug_escape", "let(a = arr(2); set(a, 0, 7); a)\n");
     let output = Command::new(env!("CARGO_BIN_EXE_rho"))
-        .args(["build", dir.to_str().unwrap(), "--arc", "--debug"])
+        .args(["build", dir.to_str().unwrap(), "--debug"])
         .output()
         .expect("run rho build");
     assert!(
@@ -221,7 +213,7 @@ fn arc_debug_escaping_let_value_is_not_freed() {
 }
 
 /// Bounded growth (§20.6): peak RSS of the loop fixture at N and at 10x N
-/// must not scale with N under `--arc`. Skipped when `/usr/bin/time` is
+/// must not scale with N under ARC (forced). Skipped when `/usr/bin/time` is
 /// unavailable (CI hosts vary); the equality tests above still gate
 /// correctness.
 #[test]
@@ -238,7 +230,7 @@ spin({}, 0)\n",
             n
         );
         let dir = temp_project("rss", &program);
-        build(&dir, true);
+        build(&dir);
         let out = Command::new(time_bin)
             .args(["-f", "%M", dir.join("press").to_str().unwrap()])
             .output()

@@ -25,14 +25,18 @@
 //! poisoned block. Release builds skip the checks entirely.
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::collections::HashMap;
 // §20.5.2: under the loom model checker the header atomics are loom's
 // instrumented types (the layout and API are identical); every other build
 // uses std. Only the two count words and the fence need swapping - kind,
 // flags and aux stay plain integers in both worlds.
 #[cfg(not(loom))]
-use std::sync::atomic::{fence, AtomicU32, Ordering};
+use std::sync::atomic::{fence, AtomicU32, AtomicUsize, Ordering};
 #[cfg(loom)]
 use loom::sync::atomic::{fence, AtomicU32, Ordering};
+#[cfg(not(loom))]
+use std::sync::RwLock;
+use std::sync::{Mutex, OnceLock};
 
 pub const FLAG_IMMORTAL: u16 = 0x0001;
 pub const FLAG_POISONED: u16 = 0x0002;
@@ -64,22 +68,106 @@ const HEADER_OFFSET: usize = HEADER_SIZE;
 #[cfg(loom)]
 const HEADER_OFFSET: usize = (std::mem::size_of::<Header>() + 15) & !15;
 
+/// Block registry for automatic cycle reclamation (§20.6). Every ARC block
+/// is recorded here on allocation and removed on free. The collector runs
+/// by itself from the allocation path (no user-visible `gc()`), using trial
+/// deletion: blocks whose strong count equals the number of references
+/// they receive from other tracked blocks have no external root and are a
+/// reference cycle (or feed one), so they are freed together.
+struct TrackedBlock {
+    payload: usize,
+    kind: u16,
+    bytes: usize,
+}
+
+/// Safety: payload addresses are only dereferenced under the CYCLE_TABLE
+/// lock, so the struct is safe to send and share between threads.
+unsafe impl Send for TrackedBlock {}
+unsafe impl Sync for TrackedBlock {}
+
+static CYCLE_TABLE: OnceLock<Mutex<Vec<TrackedBlock>>> = OnceLock::new();
+
+fn cycle_table() -> &'static Mutex<Vec<TrackedBlock>> {
+    CYCLE_TABLE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn cycle_register(payload: *mut u8, bytes: usize, kind: u16) {
+    let mut table = cycle_table().lock().unwrap_or_else(|e| e.into_inner());
+    table.push(TrackedBlock {
+        payload: payload as usize,
+        kind,
+        bytes,
+    });
+}
+
+fn cycle_unregister(payload: *mut u8) {
+    let addr = payload as usize;
+    let mut table = cycle_table().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = table.iter().position(|b| b.payload == addr) {
+        table.swap_remove(i);
+    }
+}
+
+// Automatic cycle reclamation trigger. `HEAP_LOCK` serializes retain,
+// release and allocation (shared readers) against one collector pass
+// (exclusive writer), so the trial-deletion graph is consistent even in
+// ATOMIC/spawn programs. The collector is opportunistic (`try_write`), so
+// a contended allocation never blocks on it; the next allocation retries.
+#[cfg(not(loom))]
+const CYCLE_COLLECT_INTERVAL: usize = 1024;
+#[cfg(not(loom))]
+static ALLOCS_SINCE_COLLECT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(loom))]
+static HEAP_LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+
+#[cfg(not(loom))]
+fn heap_lock() -> &'static RwLock<()> {
+    HEAP_LOCK.get_or_init(|| RwLock::new(()))
+}
+
+#[cfg(not(loom))]
+fn maybe_collect_cycles() {
+    if ALLOCS_SINCE_COLLECT.load(Ordering::Relaxed) < CYCLE_COLLECT_INTERVAL {
+        return;
+    }
+    let Ok(_guard) = heap_lock().try_write() else {
+        return;
+    };
+    if ALLOCS_SINCE_COLLECT.swap(0, Ordering::Relaxed) < CYCLE_COLLECT_INTERVAL {
+        return;
+    }
+    collect_cycles_locked();
+}
+
+#[cfg(loom)]
+fn maybe_collect_cycles() {}
+
 /// Leak report at exit (§20.4): under `press-arc-leak` every live block is
 /// recorded with its size and kind, and one summary line per block is printed
 /// to stderr at exit. `rho build --debug` enables this together with
-/// poisoning (§20.5). It is a diagnostic: the exit code never changes, and
-/// cycles keep leaking by design (D11).
+/// poisoning (§20.5). It is a diagnostic: the exit code never changes.
 ///
 /// The table lives in a side structure keyed by payload address, so the
 /// 16-byte header layout is identical to a release build (§20.1).
 #[cfg(feature = "press-arc-leak")]
 mod leak;
 
-
 /// Allocate a zeroed ARC block of `payload_bytes` (rounded up to 16) with a
 /// fresh header (`strong = 1`). Returns a pointer to the payload (offset 16
 /// past the header). `kind` is the press tag. Null on allocation failure.
 pub fn arc_alloc(payload_bytes: usize, kind: u16) -> *mut u8 {
+    #[cfg(not(loom))]
+    let out = {
+        let _guard = heap_lock().read().unwrap_or_else(|e| e.into_inner());
+        arc_alloc_raw(payload_bytes, kind)
+    };
+    #[cfg(loom)]
+    let out = arc_alloc_raw(payload_bytes, kind);
+    maybe_collect_cycles();
+    out
+}
+
+fn arc_alloc_raw(payload_bytes: usize, kind: u16) -> *mut u8 {
     let units = (payload_bytes + HEADER_SIZE - 1) / HEADER_SIZE;
     let total = HEADER_OFFSET + units * HEADER_SIZE;
     let layout = match Layout::from_size_align(total, 16) {
@@ -106,6 +194,9 @@ pub fn arc_alloc(payload_bytes: usize, kind: u16) -> *mut u8 {
     let payload = unsafe { raw.add(HEADER_OFFSET) };
     #[cfg(feature = "press-arc-leak")]
     leak::register(payload, total, kind);
+    cycle_register(payload, total, kind);
+    #[cfg(not(loom))]
+    ALLOCS_SINCE_COLLECT.fetch_add(1, Ordering::Relaxed);
     payload
 }
 
@@ -143,6 +234,12 @@ fn check_poisoned(_payload: *const u8) {}
 /// Retain one strong reference (LOCAL mode: plain increment).
 /// Returns the value unchanged, as the C ABI convention requires.
 pub fn arc_retain_local(payload: *mut u8) -> *mut u8 {
+    #[cfg(not(loom))]
+    let _guard = heap_lock().read().unwrap_or_else(|e| e.into_inner());
+    arc_retain_local_raw(payload)
+}
+
+fn arc_retain_local_raw(payload: *mut u8) -> *mut u8 {
     if payload.is_null() {
         return payload;
     }
@@ -161,6 +258,12 @@ pub fn arc_retain_local(payload: *mut u8) -> *mut u8 {
 
 /// Release one strong reference (LOCAL mode). Frees the block at count 0.
 pub fn arc_release_local(payload: *mut u8) {
+    #[cfg(not(loom))]
+    let _guard = heap_lock().read().unwrap_or_else(|e| e.into_inner());
+    arc_release_local_raw(payload)
+}
+
+fn arc_release_local_raw(payload: *mut u8) {
     if payload.is_null() {
         return;
     }
@@ -178,6 +281,12 @@ pub fn arc_release_local(payload: *mut u8) {
 
 /// Retain one strong reference (ATOMIC mode, §20.2).
 pub fn arc_retain_atomic(payload: *mut u8) -> *mut u8 {
+    #[cfg(not(loom))]
+    let _guard = heap_lock().read().unwrap_or_else(|e| e.into_inner());
+    arc_retain_atomic_raw(payload)
+}
+
+fn arc_retain_atomic_raw(payload: *mut u8) -> *mut u8 {
     if payload.is_null() {
         return payload;
     }
@@ -197,6 +306,12 @@ pub fn arc_retain_atomic(payload: *mut u8) -> *mut u8 {
 /// Release one strong reference (ATOMIC mode, §20.2): `fetch_sub(Release)`,
 /// then an acquire fence before the free when the count reaches zero.
 pub fn arc_release_atomic(payload: *mut u8) {
+    #[cfg(not(loom))]
+    let _guard = heap_lock().read().unwrap_or_else(|e| e.into_inner());
+    arc_release_atomic_raw(payload)
+}
+
+fn arc_release_atomic_raw(payload: *mut u8) {
     if payload.is_null() {
         return;
     }
@@ -219,6 +334,7 @@ fn tag_of(v: u64) -> u64 {
 
 const TAG_STR_RT: u64 = 4;
 const TAG_ARRAY_RT: u64 = 5;
+const TAG_OBJECT_RT: u64 = 6;
 const TAG_ERROR_RT: u64 = 0;
 
 /// Release the payload of one press_val element (deep): counted tags only,
@@ -231,7 +347,11 @@ unsafe fn release_element(v: u64, atomic: bool) {
         return;
     }
     let tag = tag_of(v);
-    if tag != TAG_STR_RT && tag != TAG_ARRAY_RT && tag != TAG_ERROR_RT {
+    if tag != TAG_STR_RT
+        && tag != TAG_ARRAY_RT
+        && tag != TAG_OBJECT_RT
+        && tag != TAG_ERROR_RT
+    {
         return;
     }
     let payload = (v & 0x0000_FFFF_FFFF_FFFF) as *mut u8;
@@ -239,9 +359,9 @@ unsafe fn release_element(v: u64, atomic: bool) {
         return;
     }
     if atomic {
-        arc_release_atomic(payload);
+        arc_release_atomic_raw(payload);
     } else {
-        arc_release_local(payload);
+        arc_release_local_raw(payload);
     }
 }
 
@@ -259,9 +379,21 @@ unsafe fn arc_free_block(payload: *mut u8, atomic: bool) {
                 unsafe { release_element(elem, atomic) };
             }
         }
+    } else if header.kind == TAG_OBJECT_RT as u16 {
+        // Payload layout: [count: i64][key, value] * count
+        let count = unsafe { *(payload as *const i64) };
+        if count > 0 {
+            for i in 0..count as usize {
+                let key = unsafe { *((payload as *const u64).add(1 + 2 * i)) };
+                let val = unsafe { *((payload as *const u64).add(2 + 2 * i)) };
+                unsafe { release_element(key, atomic) };
+                unsafe { release_element(val, atomic) };
+            }
+        }
     }
     #[cfg(feature = "press-arc-leak")]
     leak::unregister(payload);
+    cycle_unregister(payload);
     let bytes = unsafe { block_bytes(payload) };
     let layout = Layout::from_size_align(bytes, 16).unwrap();
     let raw = unsafe { (payload as *mut u8).sub(HEADER_OFFSET) };
@@ -341,11 +473,226 @@ pub extern "C" fn press_arc_copy_cstr(src: *const u8, kind: u16) -> *mut u8 {
 
 /// `press_arc_free_block(payload*)`: release one strong reference, choosing
 /// the mode is the caller's job — this entry point is the LOCAL slow path
-/// used by `press_arr_free` under `--arc` when no atomics are needed…
+/// used by `press_arr_free` (ARC is forced; LOCAL mode when no threads)…
 /// (kept for the shim export; generated code uses the mode-specific pair).
 #[no_mangle]
 pub extern "C" fn press_arc_release(payload: *mut u8) {
     arc_release_local(payload);
+}
+
+/// If `v` is a tagged press_val whose payload points at a tracked ARC block,
+/// return that block's index. Numbers, booleans, null and foreign pointers
+/// return None. Only STR/ARRAY/OBJECT payloads can be block addresses.
+unsafe fn press_val_to_block_idx(
+    v: u64,
+    addr_to_idx: &HashMap<usize, usize>,
+) -> Option<usize> {
+    // Numbers have clear quiet-NaN bits — never pointers.
+    if v & 0x7FF8_0000_0000_0000 != 0x7FF8_0000_0000_0000 {
+        return None;
+    }
+    let tag = ((v >> 48).wrapping_sub(8)) & 0xF;
+    // Only counted tags can point to ARC blocks (immediates have payload 0).
+    if tag != TAG_STR_RT && tag != TAG_ARRAY_RT && tag != TAG_OBJECT_RT {
+        return None;
+    }
+    let payload = (v & 0x0000_FFFF_FFFF_FFFF) as *mut u8;
+    if payload.is_null() {
+        return None;
+    }
+    addr_to_idx.get(&(payload as usize)).copied()
+}
+
+/// Scan one tracked block's payload for tagged press_val pointers to other
+/// tracked blocks. `out` receives their indices. Strings and errors are leaf
+/// nodes: their payloads are raw bytes or C strings, not press_val fields.
+unsafe fn scan_block_references(
+    b: &TrackedBlock,
+    addr_to_idx: &HashMap<usize, usize>,
+    out: &mut Vec<usize>,
+) {
+    if b.payload == 0 {
+        return;
+    }
+    let ptr = b.payload as *mut u8;
+    match b.kind {
+        k if k == TAG_ARRAY_RT as u16 => {
+            let len = unsafe { *(ptr as *const i64) };
+            if len <= 0 {
+                return;
+            }
+            let elems = unsafe { (ptr as *const u64).add(1) };
+            for i in 0..len as usize {
+                let v = unsafe { *elems.add(i) };
+                if let Some(idx) = press_val_to_block_idx(v, addr_to_idx) {
+                    out.push(idx);
+                }
+            }
+        }
+        k if k == TAG_OBJECT_RT as u16 => {
+            let count = unsafe { *(ptr as *const i64) };
+            if count <= 0 {
+                return;
+            }
+            let pairs = unsafe { (ptr as *const u64).add(1) };
+            for i in 0..(count as usize * 2) {
+                let v = unsafe { *pairs.add(i) };
+                if let Some(idx) = press_val_to_block_idx(v, addr_to_idx) {
+                    out.push(idx);
+                }
+            }
+        }
+        k if k == TAG_STR_RT as u16 || k == TAG_ERROR_RT as u16 => {}
+        _ => {}
+    }
+}
+
+/// Free a garbage block without touching strong counts: trial deletion has
+/// already established the block (and every block it references internally)
+/// is unreachable from outside, so all garbage blocks are deallocated
+/// together. Element references between garbage blocks become dangling but
+/// never matter — both sides are freed. Elements pointing to externally-held
+/// (non-garbage) blocks must NOT be released, since those blocks stay alive.
+/// `bytes` is the total block size including the 16-byte header.
+unsafe fn cycle_free_block(payload: *mut u8, kind: u16, bytes: usize) {
+    #[cfg(feature = "press-arc-leak")]
+    leak::unregister(payload);
+    cycle_unregister(payload);
+    let layout = Layout::from_size_align(bytes, 16).unwrap();
+    let raw = unsafe { (payload as *mut u8).sub(HEADER_OFFSET) };
+    unsafe { dealloc(raw, layout) };
+}
+
+/// Automatic cycle reclamation using trial deletion (§20.6).
+///
+/// Walks every tracked ARC block, builds the reference graph, and frees
+/// blocks that are only reachable through reference cycles — blocks whose
+/// strong count equals the number of references they receive from other
+/// tracked blocks (no external root holds them). A cycle still reachable
+/// from a live value keeps an external strong reference (the stack slot or
+/// variable), so its strong count exceeds its internal reference count and
+/// it survives.
+///
+/// Called by `maybe_collect_cycles` after it takes the exclusive `HEAP_LOCK`
+/// (so no retain/release/allocation runs concurrently). No user-facing
+/// entry point exists: ARC reclaims unreachable cycles on its own.
+fn collect_cycles_locked() {
+    let table = match cycle_table().lock() {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    let n = table.len();
+    if n == 0 {
+        return;
+    }
+
+    // Map payload address -> index for fast lookup.
+    let mut addr_to_idx: HashMap<usize, usize> = HashMap::with_capacity(n);
+    for (i, b) in table.iter().enumerate() {
+        addr_to_idx.insert(b.payload, i);
+    }
+
+    // internal_refs[i] = indices of tracked blocks that block i references.
+    let mut internal_refs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, b) in table.iter().enumerate() {
+        unsafe { scan_block_references(b, &addr_to_idx, &mut internal_refs[i]) };
+    }
+
+    // internal_count[j] = how many tracked blocks reference block j.
+    let mut internal_count: Vec<usize> = vec![0; n];
+    for i in 0..n {
+        for &j in &internal_refs[i] {
+            internal_count[j] += 1;
+        }
+    }
+
+    // strong_count[i] = current strong count of block i.
+    let mut strong_count: Vec<u32> = vec![0; n];
+    for (i, b) in table.iter().enumerate() {
+        let h = unsafe { &*header_of(b.payload as *const u8) };
+        strong_count[i] = h.strong.load(Ordering::Relaxed);
+    }
+
+    // A block whose strong count exceeds the references it receives from
+    // other tracked blocks has an external root (a stack slot, a variable, a
+    // temporary). Mark everything reachable from those roots as live; blocks
+    // not reached are reachable only through cycles (or garbage feeding a
+    // cycle) and are reclaimed.
+    let mut live: Vec<bool> = vec![false; n];
+    let mut worklist: Vec<usize> = Vec::new();
+    for i in 0..n {
+        if strong_count[i] as usize > internal_count[i] {
+            worklist.push(i);
+        }
+    }
+    while let Some(i) = worklist.pop() {
+        if live[i] {
+            continue;
+        }
+        live[i] = true;
+        for &j in &internal_refs[i] {
+            if !live[j] {
+                worklist.push(j);
+            }
+        }
+    }
+    let garbage: Vec<bool> = (0..n).map(|i| !live[i]).collect();
+
+    // Free the garbage without re-checking strong counts (arc_release_* would
+    // do that and could double-free). Drop the lock first — cycle_free_block
+    // re-acquires it via cycle_unregister / leak::unregister.
+    let to_free: Vec<(*mut u8, u16, usize)> = table
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| garbage[*i])
+        .map(|(i, b)| (b.payload as *mut u8, b.kind, b.bytes))
+        .collect();
+
+    drop(table);
+
+    for (payload, kind, bytes) in to_free {
+        unsafe { cycle_free_block(payload, kind, bytes) };
+    }
+}
+
+/// Test-only: true when a payload is still in the cycle-tracking table.
+#[cfg(test)]
+fn is_tracked(payload: *const u8) -> bool {
+    let addr = payload as usize;
+    cycle_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|b| b.payload == addr)
+}
+
+/// Test-only entry point: takes the same exclusive lock the automatic
+/// trigger uses, then runs one cycle-reclaim pass.
+#[cfg(test)]
+fn collect_cycles() {
+    #[cfg(not(loom))]
+    let _guard = heap_lock().write().unwrap_or_else(|e| e.into_inner());
+    #[cfg(not(loom))]
+    ALLOCS_SINCE_COLLECT.store(0, Ordering::Relaxed);
+    collect_cycles_locked();
+}
+
+/// Manual collection entry point for `tidy()`: takes the same exclusive lock
+/// the automatic trigger uses and runs one mark-sweep pass over the tracked
+/// heap. External roots are the blocks whose strong count exceeds the
+/// references they receive from other tracked blocks; the mark phase is an
+/// iterative worklist, so the pass is non-recursive and collects cycles with
+/// no external root. Returns the encoded Null value, matching builtins that
+/// return no value.
+#[no_mangle]
+pub extern "C" fn press_gc_tidy() -> i64 {
+    #[cfg(not(loom))]
+    {
+        let _guard = heap_lock().write().unwrap_or_else(|e| e.into_inner());
+        ALLOCS_SINCE_COLLECT.store(0, Ordering::Relaxed);
+        collect_cycles_locked();
+    }
+    crate::value::encode(crate::value::TAG_NULL, 0) as i64
 }
 
 #[cfg(test)]

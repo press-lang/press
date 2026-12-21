@@ -84,11 +84,10 @@ fn main() {
         .filter(|(rel, _)| bridge::is_native_extension(&lang, rel))
         .map(|(rel, _)| rel.clone())
         .collect();
-    let forced_bridge = env::var("PRESS_WASM_BRIDGE").is_ok_and(|v| {
-        let v = v.trim();
-        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
-    });
-    let use_bridge = forced_bridge || !native.is_empty();
+    let _ = native;
+    // Real execution is the default: every member export calls the host
+    // bridge, which runs the installed library in its own language.
+    let use_bridge = true;
 
     // Member names come from the build's source scan (or a hand-curated
     // pressINDEX list). Each member gets its own export, plus the generic

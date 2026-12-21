@@ -88,6 +88,11 @@ fn collect_steals(expr: &Expr, out: &mut Vec<RhoEntry>) {
                 collect_steals(it, out);
             }
         }
+        Expr::Object(pairs) => {
+            for (_, v) in pairs {
+                collect_steals(v, out);
+            }
+        }
         Expr::FunctionCall(_, args) | Expr::ForeignCall { args, .. } => {
             for a in args {
                 collect_steals(a, out);
@@ -153,6 +158,7 @@ fn contains_press_ui(expr: &Expr) -> bool {
         Expr::BinaryOp { left, right, .. } => contains_press_ui(left) || contains_press_ui(right),
         Expr::Update { value, .. } => contains_press_ui(value),
         Expr::Import { functions, .. } => functions.values().any(|f| contains_press_ui(&f.body)),
+        Expr::Object(pairs) => pairs.iter().any(|(_, v)| contains_press_ui(v)),
         Expr::Steal { .. }
         | Expr::Use { .. }
         | Expr::TagDef(_)
@@ -242,6 +248,11 @@ fn collect_foreign_targets(expr: &Expr, out: &mut Vec<ForeignTarget>) {
         Expr::Block(items) => {
             for it in items {
                 collect_foreign_targets(it, out);
+            }
+        }
+        Expr::Object(pairs) => {
+            for (_, v) in pairs {
+                collect_foreign_targets(v, out);
             }
         }
         Expr::FunctionCall(_, args) => {

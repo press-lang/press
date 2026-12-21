@@ -120,6 +120,15 @@ fn codegen_negation_of_literal() {
 }
 
 #[test]
+fn codegen_object_literal() {
+    // Object literal, `get`/`set` on string keys, and `len` must compile,
+    // link and run without trapping.
+    assert_eq!(run_compiled("let(m = { \"a\": 42, \"b\": 7 }; set(m, \"a\", 9); len(m))\n"), "");
+    assert_eq!(run_compiled("let(m = { \"a\": 1 }; set(m, \"nested\", { \"x\": 5 }); len(m))\n"), "");
+    assert_eq!(run_compiled("let(m = { \"a\": 1 }; free(m); len(m))\n"), "");
+}
+
+#[test]
 fn codegen_negation_of_variable() {
     assert_eq!(run_compiled("update x = 5\n-x\n"), "");
 }

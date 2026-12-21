@@ -246,19 +246,15 @@ pub(crate) fn build_with_llvm(
     }
 
     // press_rt also carries the ARC slow paths (§20.2: press_arc_alloc,
-    // retain/release LOCAL+ATOMIC). Under --arc it is linked unconditionally;
+    // retain/release LOCAL+ATOMIC. press_rt links press_arc_alloc unconditionally;
     // with no plugins its generated table is empty and the host stays inert.
-    let store_for_bridge = EnvironmentStore::from_env();
-    let has_bridge = shims.iter().any(|s| {
-        s.def.shim_lang.as_deref() == Some("wasm-frontend")
-            && (!s.bridge.is_empty()
-                || !press::bridge::native_files(
-                    &s.def.key,
-                    &store_for_bridge.language_dir(&s.def.key),
-                )
-                .is_empty())
-    });
-    if (arc || has_bridge) && plugins.is_empty() {
+    // Every wasm-frontend language links the host bridge by default, so
+    // stolen libraries execute real code. The bundle provides the bridge
+    // runtime (`press_rt`) as well as ARC.
+    let has_bridge = shims
+        .iter()
+        .any(|s| s.def.shim_lang.as_deref() == Some("wasm-frontend"));
+    if (arc || has_bridge || analysis.uses_tidy) && plugins.is_empty() {
         let objects_new = progress.step("Build press_rt (ARC runtime)", || {
             build_plugin_host(progress, root, plugins, &rt_features)
         })?;

@@ -39,13 +39,17 @@ RSS (compiled `inc` fixture): 19,076 KB.
   columns before interpreting it. `inc` is roughly 18.6 ms vs ~0.02 ms of actual
   loop time, i.e. ~1000x off C on the tight numeric path.
 - Fixtures use recursion (`def f(...)(if(...)(...)else(f(...)))`) rather than
-  `loop` + `update`. Mutable variables are not yet implemented in codegen (the
-  `update` path emits SSA values that do not dominate loop headers), and 10^6
-  recursive calls overflow the 8 MB stack. 10^5 is the largest safe count.
+  `loop` + `update`. Mutable variables were not yet implemented in codegen
+  when this baseline was recorded (the `update` path emitted SSA values that
+  do not dominate loop headers); they work now, through memory slots.
+  Recursive calls are tail-call optimized, so these fixtures run in constant
+  stack.
 - `nbody` currently hides its work in 100 recursive steps, so startup dominates
   both columns; it is mostly a correctness fixture at this size.
 - Decimal and scientific numeric literals were fixed in `src/parser.rs` before
   recording this baseline; without that fix `6.674e-11` silently parsed as `6`.
+- This section is a historical baseline. See the last section for current
+  numbers.
 - Build artifacts live in `bench/binaries/` (gitignored). `bench/run.sh` rebuilds
   a fixture whenever its source or `target/debug/press_bench` is newer.
 
@@ -315,12 +319,13 @@ into libc and `linker::link` uses explicit CRT paths) and the new
 
 Binary size (compiled `inc`): 10,352 bytes. RSS (compiled `inc`): 1,912 KB.
 The six numeric/startup fixtures are within noise of the tables above
-(`alloc_loop` is new). `alloc_loop` measures the flag-off leaking allocator:
-its 8.05x is the pre-ARC cost the `--arc` flag (§20) exists to remove —
-under `--arc` the peak-RSS gate (`tests/arc_test.rs`,
-`arc_loop_rss_is_bounded`) holds while wall time is comparable; at 10^5
-iterations both modes peak at ~53 MB / ~60 MB RSS respectively (the ARC
-binary is larger because it statically links `press_rt`).
+(`alloc_loop` is new). `alloc_loop` measures the ARC build (the bench tool no longer has a `--arc`
+flag; `rho build` forces ARC and there is no legacy leaking-allocator mode
+to rebuild for comparison). Its 8.05x legacy pre-ARC cost is historical:
+the table rows predate the ARC-only switch, so re-run `bench/run.sh` for
+current ARC figures. The peak-RSS gate (`tests/arc_test.rs`,
+`arc_loop_rss_is_bounded`) applies to ARC and holds while wall time is
+comparable; the ARC binary is larger because it statically links `press_rt`.
 
 ## Revision 15 rerun + wasm-aot crossing (2026-12-13)
 
@@ -402,3 +407,34 @@ The remaining migrated languages (2026-12-20, same host, 10^5 calls):
 
 Compiled-language sources above use the same WASM guest lane; a package with
 native `.so`/`.a`/`.o`/`.dll` files goes through the host bridge instead.
+
+## Current numbers (2026-12-20) — 25 runs, median
+
+Same host and fixtures as the baseline. The fixtures now use the current
+`def (name(params))(body)` syntax and include `alloc_loop` (ARC release on
+each round).
+
+| fixture | press (µs) | C ref (µs) | press / C |
+|---|---:|---:|---:|
+| inc (10^5 recursive increments) | 849 | 831 | 1.02x |
+| nbody (100 float steps) | 815 | 831 | 0.98x |
+| seq (10^5 recursive sums) | 795 | 863 | 0.92x |
+| seq_arr (10^5 fill + sum, native arrays) | 1,313 | 1,677 | 0.78x |
+| alloc_loop (10^5 array allocs) | 775 | 3,752 | 0.20x |
+| fannkuch-style count (10^5 steps) | 815 | 861 | 0.94x |
+| startup (trivial program) | 807 | 837 | 0.96x |
+
+Binary size (compiled `inc` fixture): 11,088 bytes.
+RSS (compiled `inc` fixture): 1,528 KB.
+
+Every fixture is now within process-startup noise (~0.8 ms) of the C
+reference. The numeric path is no longer orders of magnitude behind C; the
+old ~1000x claim in the baseline notes applied to the pre-NaN-boxing compiler.
+`alloc_loop` is faster than its C reference because the press loop is
+tail-recursive with a single release per round.
+
+Reproduce with:
+
+```sh
+bash bench/run.sh 25
+```

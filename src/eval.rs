@@ -1,7 +1,7 @@
 use crate::expr::{BinOp, Expr, Value};
 use crate::parser::Environment;
 use crate::value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Interpreter-side foreign-library resolution is no longer the integration
@@ -26,6 +26,24 @@ pub struct Interp {
     pub import_stack: Vec<String>,
     /// When set, the current function call should return this value immediately.
     pub return_value: Option<Value>,
+    /// Heap cells created by this interpreter, tracked so unreachable
+    /// reference cycles can be reclaimed automatically (§20.6). The runtime
+    /// runs this on its own; `tidy()` runs the same mark-and-sweep pass on
+    /// demand. Only the current interpreter's variables, the pending return
+    /// value, the last top-level result and the current result are roots.
+    pub heap_arrays: Vec<std::rc::Weak<std::cell::RefCell<Vec<Value>>>>,
+    pub heap_objects: Vec<std::rc::Weak<std::cell::RefCell<Vec<(String, Value)>>>>,
+    /// Allocations since the last automatic cycle reclaim.
+    pub heap_allocs: usize,
+    /// Values owned by enclosing frames, captured when a callee is entered.
+    /// A callee's tidy() must not collect objects still referenced by its
+    /// callers, so each frame carries the root values of its callers.
+    pub roots: Vec<Value>,
+    /// Last top-level result, kept as a root so it survives an automatic
+    /// reclaim triggered by the next evaluation.
+    pub last_result: Option<Value>,
+    /// Recursive `eval` nesting depth; the reclaim runs only at depth 0.
+    pub eval_depth: usize,
 }
 
 impl Interp {
@@ -41,6 +59,12 @@ impl Interp {
             scope: crate::resolve::Scope::default(),
             import_stack: Vec::new(),
             return_value: None,
+            heap_arrays: Vec::new(),
+            heap_objects: Vec::new(),
+            heap_allocs: 0,
+            roots: Vec::new(),
+            last_result: None,
+            eval_depth: 0,
         }
     }
 
@@ -48,6 +72,129 @@ impl Interp {
     /// same `build_scope` + `resolve_call` logic as a rewrite pass.
     pub fn set_scope(&mut self, scope: crate::resolve::Scope) {
         self.scope = scope;
+    }
+
+    fn track_array(&mut self, cell: &std::rc::Rc<std::cell::RefCell<Vec<Value>>>) {
+        self.heap_arrays.push(std::rc::Rc::downgrade(cell));
+        self.heap_allocs += 1;
+    }
+
+    fn track_object(&mut self, cell: &std::rc::Rc<std::cell::RefCell<Vec<(String, Value)>>>) {
+        self.heap_objects.push(std::rc::Rc::downgrade(cell));
+        self.heap_allocs += 1;
+    }
+
+    /// Mark every heap cell reachable from `v`, pushing nested values onto
+    /// `stack`. `marked` holds the identity of every visited cell.
+    fn mark_value(
+        marked: &mut HashSet<*const ()>,
+        stack: &mut Vec<Value>,
+        v: Value,
+    ) {
+        match v {
+            Value::Array(cell) => {
+                let ptr = std::rc::Rc::as_ptr(&cell) as *const std::cell::RefCell<Vec<Value>>;
+                if marked.insert(ptr as *const ()) {
+                    let borrow = cell.borrow();
+                    for elem in borrow.iter() {
+                        stack.push(elem.clone());
+                    }
+                }
+            }
+            Value::Object(cell) => {
+                let ptr =
+                    std::rc::Rc::as_ptr(&cell) as *const std::cell::RefCell<Vec<(String, Value)>>;
+                if marked.insert(ptr as *const ()) {
+                    let borrow = cell.borrow();
+                    for (_, elem) in borrow.iter() {
+                        stack.push(elem.clone());
+                    }
+                }
+            }
+            Value::Number(_)
+            | Value::String(_)
+            | Value::Boolean(_)
+            | Value::Null => {}
+        }
+    }
+
+    /// Automatic cycle reclaim threshold (allocated cells since the last
+    /// pass). Runs without any user call: a long-running program cannot pile
+    /// up unreachable object/array cycles forever.
+    const RECLAIM_INTERVAL: usize = 1024;
+
+    /// Mark from `roots`, then sweep: every tracked cell not reachable from
+    /// the roots has its contents dropped, which breaks reference cycles and
+    /// frees the cells once their strong references fall to zero. Marking is
+    /// iterative (explicit worklist), so the pass is non-recursive and
+    /// terminates on cycles; a cycle with no external root is unreachable and
+    /// is swept.
+    fn mark_and_sweep(&mut self, roots: &[Value]) {
+        let mut marked: HashSet<*const ()> = HashSet::new();
+        let mut stack: Vec<Value> = roots.to_vec();
+        while let Some(v) = stack.pop() {
+            Self::mark_value(&mut marked, &mut stack, v);
+        }
+        let contains = |marked: &HashSet<*const ()>, cell: &std::rc::Rc<std::cell::RefCell<Vec<Value>>>| {
+            let ptr = std::rc::Rc::as_ptr(cell) as *const ();
+            marked.contains(&ptr)
+        };
+        let contains_obj = |marked: &HashSet<*const ()>,
+                            cell: &std::rc::Rc<std::cell::RefCell<Vec<(String, Value)>>>| {
+            let ptr = std::rc::Rc::as_ptr(cell) as *const ();
+            marked.contains(&ptr)
+        };
+        self.heap_arrays.retain(|w| {
+            match w.upgrade() {
+                Some(cell) => {
+                    if contains(&marked, &cell) {
+                        true
+                    } else {
+                        cell.borrow_mut().clear();
+                        false
+                    }
+                }
+                None => false,
+            }
+        });
+        self.heap_objects.retain(|w| {
+            match w.upgrade() {
+                Some(cell) => {
+                    if contains_obj(&marked, &cell) {
+                        true
+                    } else {
+                        cell.borrow_mut().clear();
+                        false
+                    }
+                }
+                None => false,
+            }
+        });
+        self.heap_allocs = 0;
+    }
+
+    /// Mark from the current frame plus the pending return value, the last
+    /// top-level result, and `keep`, then sweep. Used by the automatic
+    /// reclaim, which only runs where the root set is complete.
+    fn reclaim_cycles(&mut self, keep: &[Value]) {
+        let mut roots: Vec<Value> = self.env.variables.values().cloned().collect();
+        if let Some(rv) = &self.return_value {
+            roots.push(rv.clone());
+        }
+        if let Some(prev) = &self.last_result {
+            roots.push(prev.clone());
+        }
+        roots.extend(keep.iter().cloned());
+        self.mark_and_sweep(&roots);
+    }
+
+    /// Run the automatic cycle reclaim when the allocation threshold has
+    /// been reached. Called only at top-level evaluation boundaries, where
+    /// the root set is complete.
+    fn maybe_reclaim(&mut self, keep: &[Value]) {
+        if self.heap_allocs >= Self::RECLAIM_INTERVAL {
+            self.reclaim_cycles(keep);
+        }
     }
 
     fn call_function(&mut self, f: crate::expr::Function, args: &[Expr]) -> Result<Value, String> {
@@ -59,6 +206,15 @@ impl Interp {
             ));
         }
         let mut fi = Interp::new();
+        // Carry the caller's live values as roots so a tidy() inside the
+        // callee cannot collect objects its callers still reference.
+        fi.roots = self
+            .env
+            .variables
+            .values()
+            .chain(self.roots.iter())
+            .cloned()
+            .collect();
         fi.import_stack = self.import_stack.clone();
         fi.scope = self.scope.clone();
         fi.env.functions = self.env.functions.clone();
@@ -69,6 +225,11 @@ impl Interp {
             fi.env.variables.insert(p.clone(), v);
         }
         let result = fi.eval_box(&f.body)?;
+        // Heap cells allocated inside the callee stay tracked by the caller,
+        // so cycles formed in a function body are reclaimed automatically.
+        self.heap_arrays.append(&mut fi.heap_arrays);
+        self.heap_objects.append(&mut fi.heap_objects);
+        self.heap_allocs += fi.heap_allocs;
         if let Some(ret_val) = fi.return_value.take() {
             Ok(ret_val)
         } else {
@@ -87,12 +248,40 @@ impl Interp {
         crate::resolve::resolve_call(name, &self.scope, &press).ok()?
     }
 
+    /// Evaluate one expression. At the top level of an embedding (after the
+    /// recursive evaluation unwinds) the automatic cycle reclaim may run;
+    /// the result stays rooted while it does.
     pub fn eval(&mut self, ex: &Expr) -> Result<Value, String> {
+        self.eval_depth += 1;
+        let result = self.eval_inner(ex);
+        self.eval_depth -= 1;
+        if self.eval_depth == 0 {
+            match &result {
+                Ok(v) => {
+                    self.maybe_reclaim(std::slice::from_ref(v));
+                    self.last_result = Some(v.clone());
+                }
+                Err(_) => self.maybe_reclaim(&[]),
+            }
+        }
+        result
+    }
+
+    fn eval_inner(&mut self, ex: &Expr) -> Result<Value, String> {
         match ex {
             Expr::Number(n) => Ok(Value::Number(*n)),
             Expr::String(s) => Ok(Value::String(s.clone())),
             Expr::Boolean(b) => Ok(Value::Boolean(*b)),
             Expr::Null => Ok(Value::Null),
+            Expr::Object(pairs) => {
+                let mut fields = Vec::with_capacity(pairs.len());
+                for (k, v) in pairs {
+                    fields.push((k.clone(), self.eval(v)?));
+                }
+                let obj = std::rc::Rc::new(std::cell::RefCell::new(fields));
+                self.track_object(&obj);
+                Ok(Value::Object(obj))
+            }
             Expr::Variable(n) => self
                 .env
                 .variables
@@ -105,6 +294,9 @@ impl Interp {
                 }
                 if matches!(n.as_str(), "arr" | "len" | "get" | "set" | "free") {
                     return self.eval_array_builtin(n, args);
+                }
+                if n == "tidy" {
+                    return self.eval_gc_builtin(args);
                 }
                 if matches!(
                     n.as_str(),
@@ -303,6 +495,12 @@ impl Interp {
                             scope: self.scope.clone(),
                             import_stack: self.import_stack.clone(),
                             return_value: None,
+                            heap_arrays: Vec::new(),
+                            heap_objects: Vec::new(),
+                            heap_allocs: 0,
+                            roots: Vec::new(),
+                            last_result: None,
+                            eval_depth: 0,
                         };
                         temp_interp.eval(&expr)?;
                         imported_env = temp_interp.env;
@@ -333,6 +531,25 @@ impl Interp {
         self.eval(body)
     }
 
+    /// Manual, non-recursive mark-and-sweep: one pass from the current frame's
+    /// variables plus the captured caller roots, then sweep. `tidy()` performs
+    /// exactly one such pass and returns Null.
+    fn eval_gc_builtin(&mut self, args: &[Expr]) -> Result<Value, String> {
+        if !args.is_empty() {
+            return Err("tidy() takes no arguments".to_string());
+        }
+        let mut roots: Vec<Value> = self.env.variables.values().cloned().collect();
+        roots.extend(self.roots.iter().cloned());
+        if let Some(rv) = &self.return_value {
+            roots.push(rv.clone());
+        }
+        if let Some(prev) = &self.last_result {
+            roots.push(prev.clone());
+        }
+        self.mark_and_sweep(&roots);
+        Ok(Value::Null)
+    }
+
     fn eval_array_builtin(&mut self, name: &str, args: &[Expr]) -> Result<Value, String> {
         match name {
             "arr" => {
@@ -341,9 +558,9 @@ impl Interp {
                 }
                 let n = to_f64(&self.eval(&args[0])?) as i64;
                 let n = n.max(0) as usize;
-                Ok(Value::Array(std::rc::Rc::new(std::cell::RefCell::new(
-                    vec![Value::Number(0.0); n],
-                ))))
+                let a = std::rc::Rc::new(std::cell::RefCell::new(vec![Value::Number(0.0); n]));
+                self.track_array(&a);
+                Ok(Value::Array(a))
             }
             "len" => {
                 if args.len() != 1 {
@@ -352,7 +569,8 @@ impl Interp {
                 match self.eval(&args[0])? {
                     Value::Array(a) => Ok(Value::Number(a.borrow().len() as f64)),
                     Value::String(s) => Ok(Value::Number(s.len() as f64)),
-                    _ => Err("len() expects an array".to_string()),
+                    Value::Object(o) => Ok(Value::Number(o.borrow().len() as f64)),
+                    _ => Err("len() expects an array, object, or string".to_string()),
                 }
             }
             "get" => {
@@ -370,15 +588,28 @@ impl Interp {
                             Ok(a[idx as usize].clone())
                         }
                     }
-                    _ => Err("get() expects an array".to_string()),
+                    Value::Object(o) => {
+                        let o = o.borrow();
+                        let key = match self.eval(&args[1])? {
+                            Value::String(s) => s,
+                            _ => return Ok(Value::Null),
+                        };
+                        match o.iter().find(|(k, _)| k == &key) {
+                            Some((_, v)) => Ok(v.clone()),
+                            None => Ok(Value::Null),
+                        }
+                    }
+                    _ => Err("get() expects an array or object".to_string()),
                 }
             }
             "free" => {
                 if args.len() != 1 {
                     return Err(format!("free() takes 1 arg, got {}", args.len()));
                 }
-                if let Value::Array(a) = self.eval(&args[0])? {
-                    a.borrow_mut().clear();
+                match self.eval(&args[0])? {
+                    Value::Array(a) => a.borrow_mut().clear(),
+                    Value::Object(o) => o.borrow_mut().clear(),
+                    _ => {}
                 }
                 Ok(Value::Null)
             }
@@ -386,11 +617,11 @@ impl Interp {
                 if args.len() != 3 {
                     return Err(format!("set() takes 3 args, got {}", args.len()));
                 }
-                let arr = self.eval(&args[0])?;
-                let idx = to_f64(&self.eval(&args[1])?) as i64;
+                let target = self.eval(&args[0])?;
                 let val = self.eval(&args[2])?;
-                match arr {
+                match target {
                     Value::Array(a) => {
+                        let idx = to_f64(&self.eval(&args[1])?) as i64;
                         let mut a = a.borrow_mut();
                         if idx < 0 || idx as usize >= a.len() {
                             return Err("set() index out of bounds".to_string());
@@ -398,7 +629,19 @@ impl Interp {
                         a[idx as usize] = val.clone();
                         Ok(val)
                     }
-                    _ => Err("set() expects an array".to_string()),
+                    Value::Object(o) => {
+                        let key = match self.eval(&args[1])? {
+                            Value::String(s) => s,
+                            _ => return Err("set() key on an object must be a string".to_string()),
+                        };
+                        let mut o = o.borrow_mut();
+                        match o.iter().position(|(k, _)| k == &key) {
+                            Some(i) => o[i] = (key, val.clone()),
+                            None => o.push((key, val.clone())),
+                        }
+                        Ok(val)
+                    }
+                    _ => Err("set() expects an array or object".to_string()),
                 }
             }
             _ => unreachable!(),
@@ -431,9 +674,15 @@ impl Interp {
                 if f.params.len() != 1 {
                     return Err("spawn(): target must take exactly one argument".into());
                 }
-                let v = self.eval(&args[1])?;
+let v = self.eval(&args[1])?;
                 let mut fi = Interp::new();
-                fi.import_stack = self.import_stack.clone();
+                fi.roots = self
+                    .env
+                    .variables
+                    .values()
+                    .chain(self.roots.iter())
+                    .cloned()
+                    .collect();
                 fi.env.variables.insert(f.params[0].clone(), v);
                 fi.eval_box(&f.body)?;
                 Ok(Value::Null)
@@ -492,6 +741,7 @@ impl Interp {
             Value::Number(n) => *n != 0.0,
             Value::String(s) => !s.is_empty(),
             Value::Array(a) => !a.borrow().is_empty(),
+            Value::Object(o) => !o.borrow().is_empty(),
         }
     }
 }
@@ -524,6 +774,7 @@ fn hash_value(v: &Value) -> f64 {
         ),
         Value::Null => hash_u64(OFFSET, value::encode(value::TAG_NULL, 0)),
         Value::Array(a) => hash_u64(OFFSET, a.borrow().len() as u64),
+        Value::Object(o) => hash_u64(OFFSET, o.borrow().len() as u64),
     };
     (h & MASK53) as f64
 }
@@ -541,6 +792,7 @@ fn to_f64(v: &Value) -> f64 {
         Value::Null => 0.0,
         Value::String(_) => 0.0,
         Value::Array(a) => a.borrow().len() as f64,
+        Value::Object(o) => o.borrow().len() as f64,
     }
 }
 

@@ -7,6 +7,10 @@ pub enum Value {
     Boolean(bool),
     Null,
     Array(std::rc::Rc<std::cell::RefCell<Vec<Value>>>),
+    /// Keyed object (map/struct): an ordered vector of `(string key, value)`
+    /// pairs. Mirrors the codegen/runtime layout `[count][key, value]*count`
+    /// under `TAG_OBJECT`.
+    Object(std::rc::Rc<std::cell::RefCell<Vec<(String, Value)>>>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +75,9 @@ pub enum Expr {
     Boolean(bool),
     Null,
     Variable(String),
+    /// Keyed object literal: `{ "k1": v1, "k2": v2, ... }`. Keys are string
+    /// literals; both maps and structs are represented by this one type.
+    Object(Vec<(String, Box<Expr>)>),
     Neg(Box<Expr>),
     Let {
         bindings: Vec<LetBinding>,
@@ -152,6 +159,14 @@ pub fn expr_to_string(expr: &Expr) -> String {
         Expr::Boolean(b) => b.to_string(),
         Expr::Null => "null".to_string(),
         Expr::Variable(name) => name.clone(),
+            Expr::Object(pairs) => {
+                let ps = pairs
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", expr_to_string_str(k), expr_to_string(v)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{{{}}}", ps)
+            }
         Expr::Neg(e) => format!("(- {})", expr_to_string(e)),
         Expr::Let { bindings, body } => {
             let bs = bindings

@@ -132,7 +132,7 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         if self.arc_enabled {
                             // Foreign results cross the boundary as copies
-                            // under --arc; spawned threads sharing the shim
+                            // under ARC; spawned threads sharing the shim
                             // still serialize on its lock. Nothing extra to
                             // emit here — the lock lives in the shim.
                         }
@@ -300,6 +300,20 @@ impl<'ctx> Codegen<'ctx> {
                 .build_signed_int_to_float(result, self.f64, "fromint")
                 .map_err(|e| e.to_string())?,
         ))
+    }
+
+    pub(super) fn compile_tidy_builtin(&mut self, args: &[Expr]) -> Result<Repr<'ctx>, String> {
+        if !args.is_empty() {
+            return Err("tidy() takes no arguments".to_string());
+        }
+        let call = self
+            .builder
+            .build_call(self.press_gc_tidy, &[], "gc_tidy")
+            .map_err(|e| e.to_string())?;
+        match call.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::IntValue(v)) => Ok(Repr::Boxed(v)),
+            _ => Err("press_gc_tidy did not return a press_val".to_string()),
+        }
     }
 
     pub(super) fn compile_array_builtin(&mut self, name: &str, args: &[Expr]) -> Result<Repr<'ctx>, String> {

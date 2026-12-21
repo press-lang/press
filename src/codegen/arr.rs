@@ -38,7 +38,7 @@ impl<'ctx> Codegen<'ctx> {
             _ => unreachable!(),
         };
         // (count + 1) qwords: one length header + count payload slots, zeroed.
-        // Under --arc (§20) the block additionally carries the 16-byte ARC
+        // ARC (§20) always carries the 16-byte ARC
         // header *before* the payload: press_rt's press_arc_alloc prepends
         // it, so the payload pointer still lands on slot 0 and every existing
         // offset calculation (arr_index_checked etc.) is unchanged.
@@ -120,7 +120,9 @@ impl<'ctx> Codegen<'ctx> {
             BasicValueEnum::IntValue(v) => v,
             _ => unreachable!(),
         };
-        let ok = self.is_tag(a, value::TAG_ARRAY);
+        let is_arr = self.is_tag(a, value::TAG_ARRAY);
+        let is_obj = self.is_tag(a, value::TAG_OBJECT);
+        let ok = self.builder.build_or(is_arr, is_obj, "len_is_coll").unwrap();
         let good = self.ctx.append_basic_block(self.press_arr_len, "len_good");
         let bad = self.ctx.append_basic_block(self.press_arr_len, "len_bad");
         self.builder
@@ -234,7 +236,8 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     pub(super) fn build_press_arr_get_body(&self) {
-        let entry = self.ctx.append_basic_block(self.press_arr_get, "entry");
+        let parent = self.press_arr_get;
+        let entry = self.ctx.append_basic_block(parent, "entry");
         self.builder.position_at_end(entry);
         let a = match self.press_arr_get.get_nth_param(0).unwrap() {
             BasicValueEnum::IntValue(v) => v,
@@ -244,7 +247,15 @@ impl<'ctx> Codegen<'ctx> {
             BasicValueEnum::IntValue(v) => v,
             _ => unreachable!(),
         };
-        let parent = self.press_arr_get;
+        let is_obj = self.is_tag(a, value::TAG_OBJECT);
+        let obj_blk = self.ctx.append_basic_block(parent, "get_obj");
+        let arr_blk = self.ctx.append_basic_block(parent, "get_arr");
+        self.builder
+            .build_conditional_branch(is_obj, obj_blk, arr_blk)
+            .unwrap();
+
+        // Array path: integer index.
+        self.builder.position_at_end(arr_blk);
         let (elem_ptr, oob) = self.arr_index_checked(parent, a, idx_val, "get");
         let v = match self.builder.build_load(self.i64, elem_ptr, "got").unwrap() {
             BasicValueEnum::IntValue(v) => v,
@@ -255,10 +266,115 @@ impl<'ctx> Codegen<'ctx> {
         self.builder
             .build_return(Some(&self.tag_const(value::TAG_NULL, 0)))
             .unwrap();
+
+        // Object path: string key lookup.
+        let obj_start = self.ctx.append_basic_block(parent, "get_obj_start");
+        let obj_cond = self.ctx.append_basic_block(parent, "get_obj_cond");
+        let obj_body = self.ctx.append_basic_block(parent, "get_obj_body");
+        let obj_next = self.ctx.append_basic_block(parent, "get_obj_next");
+        let obj_found = self.ctx.append_basic_block(parent, "get_obj_found");
+        let obj_miss = self.ctx.append_basic_block(parent, "get_obj_miss");
+        self.builder.position_at_end(obj_blk);
+        let key_ok = self.is_tag(idx_val, value::TAG_STR);
+        self.builder
+            .build_conditional_branch(key_ok, obj_start, obj_miss)
+            .unwrap();
+        self.builder.position_at_end(obj_start);
+        let idx_slot = self.builder.build_alloca(self.i64, "obj_i").unwrap();
+        self.builder
+            .build_store(idx_slot, self.i64.const_int(0, false))
+            .unwrap();
+        self.builder.build_unconditional_branch(obj_cond).unwrap();
+        self.builder.position_at_end(obj_miss);
+        self.builder
+            .build_return(Some(&self.tag_const(value::TAG_NULL, 0)))
+            .unwrap();
+        self.builder.position_at_end(obj_cond);
+        let i = match self.builder.build_load(self.i64, idx_slot, "obj_i_val").unwrap() {
+            BasicValueEnum::IntValue(v) => v,
+            _ => unreachable!(),
+        };
+        let data = match self
+            .builder
+            .build_bit_cast(
+                self.payload_ptr(a),
+                self.i64.ptr_type(AddressSpace::default()),
+                "obj_data",
+            )
+            .unwrap()
+        {
+            BasicValueEnum::PointerValue(p) => p,
+            _ => unreachable!(),
+        };
+        let count = match self.builder.build_load(self.i64, data, "obj_count").unwrap() {
+            BasicValueEnum::IntValue(v) => v,
+            _ => unreachable!(),
+        };
+        let in_range = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, i, count, "obj_in")
+            .unwrap();
+        self.builder
+            .build_conditional_branch(in_range, obj_body, obj_miss)
+            .unwrap();
+        self.builder.position_at_end(obj_body);
+        let two = self.i64.const_int(2, false);
+        let one = self.i64.const_int(1, false);
+        let two_i = self.builder.build_int_mul(i, two, "two_i").unwrap();
+        let key_index = self.builder.build_int_add(two_i, one, "key_i").unwrap();
+        let key_slot = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.i64, data, &[key_index], "obj_key_slot")
+        }
+        .unwrap();
+        let key_v = match self.builder.build_load(self.i64, key_slot, "obj_key").unwrap() {
+            BasicValueEnum::IntValue(v) => v,
+            _ => unreachable!(),
+        };
+        let key_is_str = self.is_tag(key_v, value::TAG_STR);
+        let key_ptr = self.payload_ptr(key_v);
+        let arg_ptr = self.payload_ptr(idx_val);
+        let cmp = match self
+            .builder
+            .build_call(self.strcmp_fn, &[key_ptr.into(), arg_ptr.into()], "obj_cmp")
+            .unwrap()
+            .try_as_basic_value()
+            .basic()
+        {
+            Some(BasicValueEnum::IntValue(v)) => v,
+            _ => unreachable!(),
+        };
+        let eq = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, cmp, self.i32.const_int(0, false), "obj_eq")
+            .unwrap();
+        let matched = self.builder.build_and(key_is_str, eq, "obj_match").unwrap();
+        self.builder
+            .build_conditional_branch(matched, obj_found, obj_next)
+            .unwrap();
+        self.builder.position_at_end(obj_found);
+        let two = self.i64.const_int(2, false);
+        let val_index = self.builder.build_int_add(two_i, two, "val_i").unwrap();
+        let val_slot = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.i64, data, &[val_index], "obj_val_slot")
+        }
+        .unwrap();
+        let val = match self.builder.build_load(self.i64, val_slot, "obj_val").unwrap() {
+            BasicValueEnum::IntValue(v) => v,
+            _ => unreachable!(),
+        };
+        self.builder.build_return(Some(&val)).unwrap();
+        self.builder.position_at_end(obj_next);
+        let one2 = self.i64.const_int(1, false);
+        let next_i = self.builder.build_int_add(i, one2, "next_i").unwrap();
+        self.builder.build_store(idx_slot, next_i).unwrap();
+        self.builder.build_unconditional_branch(obj_cond).unwrap();
     }
 
     pub(super) fn build_press_arr_set_body(&self) {
-        let entry = self.ctx.append_basic_block(self.press_arr_set, "entry");
+        let parent = self.press_arr_set;
+        let entry = self.ctx.append_basic_block(parent, "entry");
         self.builder.position_at_end(entry);
         let a = match self.press_arr_set.get_nth_param(0).unwrap() {
             BasicValueEnum::IntValue(v) => v,
@@ -272,7 +388,15 @@ impl<'ctx> Codegen<'ctx> {
             BasicValueEnum::IntValue(v) => v,
             _ => unreachable!(),
         };
-        let parent = self.press_arr_set;
+        let is_obj = self.is_tag(a, value::TAG_OBJECT);
+        let obj_blk = self.ctx.append_basic_block(parent, "set_obj");
+        let arr_blk = self.ctx.append_basic_block(parent, "set_arr");
+        self.builder
+            .build_conditional_branch(is_obj, obj_blk, arr_blk)
+            .unwrap();
+
+        // Array path.
+        self.builder.position_at_end(arr_blk);
         let (elem_ptr, oob) = self.arr_index_checked(parent, a, idx_val, "set");
         // §20.3 rule 2: the slot retains the new value, then releases the
         // displaced one. (ARC only; flag-off IR is unchanged.)
@@ -281,7 +405,6 @@ impl<'ctx> Codegen<'ctx> {
             if let Ok(BasicValueEnum::IntValue(old)) =
                 self.builder.build_load(self.i64, elem_ptr, "set_old")
             {
-                // Runtime body: never in a tail context — emit directly.
                 self.builder
                     .build_call(self.press_release, &[old.into()], "arc_release_set_old")
                     .unwrap();
@@ -301,6 +424,117 @@ impl<'ctx> Codegen<'ctx> {
         self.builder
             .build_return(Some(&self.tag_const(value::TAG_NULL, 0)))
             .unwrap();
+
+        // Object path: replace an existing string key.
+        let obj_start = self.ctx.append_basic_block(parent, "set_obj_start");
+        let obj_cond = self.ctx.append_basic_block(parent, "set_obj_cond");
+        let obj_body = self.ctx.append_basic_block(parent, "set_obj_body");
+        let obj_next = self.ctx.append_basic_block(parent, "set_obj_next");
+        let obj_found = self.ctx.append_basic_block(parent, "set_obj_found");
+        let obj_miss = self.ctx.append_basic_block(parent, "set_obj_miss");
+        self.builder.position_at_end(obj_blk);
+        let key_ok = self.is_tag(idx_val, value::TAG_STR);
+        self.builder
+            .build_conditional_branch(key_ok, obj_start, obj_miss)
+            .unwrap();
+        self.builder.position_at_end(obj_start);
+        let idx_slot = self.builder.build_alloca(self.i64, "obj_i").unwrap();
+        self.builder
+            .build_store(idx_slot, self.i64.const_int(0, false))
+            .unwrap();
+        self.builder.build_unconditional_branch(obj_cond).unwrap();
+        self.builder.position_at_end(obj_miss);
+        self.builder
+            .build_return(Some(&self.tag_const(value::TAG_NULL, 0)))
+            .unwrap();
+        self.builder.position_at_end(obj_cond);
+        let i = match self.builder.build_load(self.i64, idx_slot, "obj_i_val").unwrap() {
+            BasicValueEnum::IntValue(v) => v,
+            _ => unreachable!(),
+        };
+        let data = match self
+            .builder
+            .build_bit_cast(
+                self.payload_ptr(a),
+                self.i64.ptr_type(AddressSpace::default()),
+                "obj_data",
+            )
+            .unwrap()
+        {
+            BasicValueEnum::PointerValue(p) => p,
+            _ => unreachable!(),
+        };
+        let count = match self.builder.build_load(self.i64, data, "obj_count").unwrap() {
+            BasicValueEnum::IntValue(v) => v,
+            _ => unreachable!(),
+        };
+        let in_range = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, i, count, "obj_in")
+            .unwrap();
+        self.builder
+            .build_conditional_branch(in_range, obj_body, obj_miss)
+            .unwrap();
+        self.builder.position_at_end(obj_body);
+        let two = self.i64.const_int(2, false);
+        let one = self.i64.const_int(1, false);
+        let two_i = self.builder.build_int_mul(i, two, "two_i").unwrap();
+        let key_index = self.builder.build_int_add(two_i, one, "key_i").unwrap();
+        let key_slot = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.i64, data, &[key_index], "obj_key_slot")
+        }
+        .unwrap();
+        let key_v = match self.builder.build_load(self.i64, key_slot, "obj_key").unwrap() {
+            BasicValueEnum::IntValue(v) => v,
+            _ => unreachable!(),
+        };
+        let key_is_str = self.is_tag(key_v, value::TAG_STR);
+        let key_ptr = self.payload_ptr(key_v);
+        let arg_ptr = self.payload_ptr(idx_val);
+        let cmp = match self
+            .builder
+            .build_call(self.strcmp_fn, &[key_ptr.into(), arg_ptr.into()], "obj_cmp")
+            .unwrap()
+            .try_as_basic_value()
+            .basic()
+        {
+            Some(BasicValueEnum::IntValue(v)) => v,
+            _ => unreachable!(),
+        };
+        let eq = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, cmp, self.i32.const_int(0, false), "obj_eq")
+            .unwrap();
+        let matched = self.builder.build_and(key_is_str, eq, "obj_match").unwrap();
+        self.builder
+            .build_conditional_branch(matched, obj_found, obj_next)
+            .unwrap();
+        self.builder.position_at_end(obj_found);
+        let two2 = self.i64.const_int(2, false);
+        let val_index = self.builder.build_int_add(two_i, two2, "val_i").unwrap();
+        let val_slot = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.i64, data, &[val_index], "obj_val_slot")
+        }
+        .unwrap();
+        if self.arc_enabled {
+            self.emit_retain(val);
+            if let Ok(BasicValueEnum::IntValue(old)) =
+                self.builder.build_load(self.i64, val_slot, "set_obj_old")
+            {
+                self.builder
+                    .build_call(self.press_release, &[old.into()], "arc_release_set_obj_old")
+                    .unwrap();
+            }
+        }
+        self.builder.build_store(val_slot, val).unwrap();
+        self.builder.build_return(Some(&val)).unwrap();
+        self.builder.position_at_end(obj_next);
+        let one2 = self.i64.const_int(1, false);
+        let next_i = self.builder.build_int_add(i, one2, "next_i").unwrap();
+        self.builder.build_store(idx_slot, next_i).unwrap();
+        self.builder.build_unconditional_branch(obj_cond).unwrap();
     }
 
     /// Release an array's native block. The handle is passed by value, so it
@@ -319,8 +553,10 @@ impl<'ctx> Codegen<'ctx> {
             _ => unreachable!("press_arr_free argument is not i64"),
         };
         let is_arr = self.is_tag(arg, value::TAG_ARRAY);
+        let is_obj = self.is_tag(arg, value::TAG_OBJECT);
+        let free_ok = self.builder.build_or(is_arr, is_obj, "free_coll").unwrap();
         self.builder
-            .build_conditional_branch(is_arr, free_blk, done)
+            .build_conditional_branch(free_ok, free_blk, done)
             .unwrap();
 
         self.builder.position_at_end(free_blk);

@@ -251,9 +251,11 @@ pub fn parse_if(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     let tb = then_content[..then_close].trim();
     let (tbody_expr, _) = parse_expr(tb, 0)?;
     rpos += then_close + 1; // skip past ')'
-                            // `else` must be attached directly to the closing
-                            // `)` of the then branch: `)else(`. Whitespace
-                            // between them means the else is not part of the if.
+                            // Whitespace is allowed between the then branch and
+                            // `else`: both `)else(` and `) else (` are accepted.
+    while rpos < r.len() && r[rpos..].starts_with(char::is_whitespace) {
+        rpos += 1;
+    }
     let eb = if r[rpos..].starts_with("else") {
         rpos += 4; // skip 'else'
                    // Skip whitespace to find '('

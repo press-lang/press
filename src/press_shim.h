@@ -39,6 +39,7 @@ typedef uint32_t press_status;
 #define PRESS_TAG_ARRAY      UINT64_C(5)
 #define PRESS_TAG_FOREIGN    UINT64_C(6)
 #define PRESS_TAG_CELL       UINT64_C(7)
+#define PRESS_TAG_OBJECT     UINT64_C(6)
 /* Tags are stored offset by 8; logical tag 0 uses raw tag bits 8. */
 #define PRESS_TAG_ERROR      UINT64_C(0)
 

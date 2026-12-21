@@ -140,18 +140,16 @@ fn library_roots(root: &Path, library: &str, exts: &[&str]) -> Vec<PathBuf> {
     }
 }
 
-/// Scan installed library sources for likely member names. The build sends
-/// the result to the frontend and writes it to `pressINDEX`.
-pub fn scan_library_members(language: &str, root: &Path, library: &str) -> Vec<String> {
-    let mut names = std::collections::BTreeSet::new();
-    let exts: &[&str] = match language {
+/// Source file extensions scanned for members in one ecosystem.
+fn source_extensions(language: &str) -> &'static [&'static str] {
+    match language {
         "python" | "python-binary" | "python-wheel" => &["py"],
         "ruby" => &["rb"],
-        "lua" => &["lua"],
+        "lua" | "lua5" | "lua54" => &["lua"],
         "javascript" => &["js", "mjs", "cjs"],
         "typescript" => &["ts", "tsx", "js"],
         "java" => &["java"],
-        "kotlin" => &["kt", "kts"],
+        "kotlin" => &["kt", "kts", "java"],
         "c" | "cpp" => &["c", "cc", "cpp", "cxx", "h", "hpp"],
         "rust" => &["rs"],
         "go" => &["go"],
@@ -159,114 +157,179 @@ pub fn scan_library_members(language: &str, root: &Path, library: &str) -> Vec<S
         "php" => &["php"],
         "swift" => &["swift"],
         _ => &[],
-    };
+    }
+}
+
+/// Every source file that belongs to one library. Handles both a package
+/// directory and a single-file module (for example `mylib.py`).
+fn library_source_files(language: &str, root: &Path, library: &str) -> Vec<PathBuf> {
+    let exts = source_extensions(language);
     if exts.is_empty() || !root.is_dir() {
         return Vec::new();
     }
-    let mut pending: Vec<PathBuf> = library_roots(root, library, exts);
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for hit in library_roots(root, library, exts) {
+        if hit.is_file() {
+            if hit
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| exts.contains(&e.to_ascii_lowercase().as_str()))
+            {
+                files.push(hit);
+            }
             continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with('.') || n == "__pycache__")
-                {
-                    continue;
-                }
-                pending.push(path);
-            } else if path.is_file() {
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if !exts.contains(&ext.as_str()) {
-                    continue;
-                }
-                let Ok(text) = fs::read_to_string(&path) else {
-                    continue;
-                };
-                for line in text.lines() {
-                    let line = line.trim();
-                    let candidate = match language {
-                        "python" | "python-binary" | "python-wheel" => line
-                            .strip_prefix("def ")
-                            .or_else(|| line.strip_prefix("async def "))
-                            .and_then(|rest| rest.split('(').next()),
-                        "ruby" => line
-                            .strip_prefix("def ")
-                            .map(|rest| rest.trim_start_matches("self."))
-                            .and_then(|rest| rest.split(['(', ' ', ';']).next()),
-                        "lua" => line
-                            .strip_prefix("function ")
-                            .or_else(|| line.strip_prefix("local function "))
-                            .and_then(|rest| rest.split('(').next()),
-                        "javascript" | "typescript" => line
-                            .strip_prefix("export function ")
-                            .or_else(|| line.strip_prefix("async function "))
-                            .or_else(|| line.strip_prefix("function "))
-                            .and_then(|rest| rest.split('(').next()),
-                        "java" | "kotlin" | "c" | "cpp" | "csharp" | "swift" => {
-                            if !line.contains('(')
-                                || line.ends_with(';')
-                                || line.starts_with("//")
-                                || line.starts_with('#')
-                                || line.starts_with("if ")
-                                || line.starts_with("for ")
-                                || line.starts_with("while ")
-                                || line.starts_with("return ")
-                                || line.starts_with("switch ")
-                            {
-                                None
-                            } else {
-                                let before = line.split('(').next().unwrap_or("");
-                                let before = before
-                                    .strip_prefix("function ")
-                                    .or_else(|| before.strip_prefix("func "))
-                                    .unwrap_or(before);
-                                before.split_whitespace().last()
-                            }
-                        }
-                        "rust" => line
-                            .strip_prefix("pub fn ")
-                            .or_else(|| line.strip_prefix("pub async fn "))
-                            .or_else(|| line.strip_prefix("fn "))
-                            .or_else(|| line.strip_prefix("async fn "))
-                            .and_then(|rest| rest.split('(').next()),
-                        "go" => line
-                            .strip_prefix("func ")
-                            .and_then(|rest| rest.split('(').next())
-                            .map(|rest| rest.split_whitespace().last().unwrap_or(rest)),
-                        "php" => line
-                            .strip_prefix("function ")
-                            .and_then(|rest| rest.split('(').next()),
-                        _ => None,
-                    };
-                    if let Some(name) = candidate {
-                        let name = name.trim();
-                        if is_identifier(name)
-                            && !matches!(
-                                name,
-                                "if" | "for" | "while" | "switch" | "catch" | "new"
-                            )
-                        {
-                            names.insert(name.to_string());
-                        }
+        }
+        if !hit.is_dir() {
+            continue;
+        }
+        let mut pending = vec![hit];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| {
+                            n.starts_with('.') || n == "__pycache__" || n == "target"
+                        })
+                    {
+                        continue;
+                    }
+                    pending.push(path);
+                } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    if exts.contains(&ext.to_ascii_lowercase().as_str()) {
+                        files.push(path);
                     }
                 }
             }
         }
     }
-    if names.is_empty() {
-        // Fall back to the package name as a single member so the module
-        // still carries the library identity.
-        if is_identifier(library) {
-            names.insert(library.replace('-', "_"));
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Parse one source line into `(member name, parameter list)` when it looks
+/// like a function definition in the given language.
+fn member_signature(language: &str, line: &str) -> Option<(String, String)> {
+    let line = line.trim();
+    let rest: &str = match language {
+        "python" | "python-binary" | "python-wheel" => line
+            .strip_prefix("def ")
+            .or_else(|| line.strip_prefix("async def "))?,
+        "ruby" => line
+            .strip_prefix("def ")
+            .map(|r| r.trim_start_matches("self."))?,
+        "lua" | "lua5" | "lua54" => line
+            .strip_prefix("local function ")
+            .or_else(|| line.strip_prefix("function "))?,
+        "javascript" | "typescript" => line
+            .strip_prefix("export async function ")
+            .or_else(|| line.strip_prefix("export function "))
+            .or_else(|| line.strip_prefix("async function "))
+            .or_else(|| line.strip_prefix("function "))?,
+        "rust" => line
+            .strip_prefix("pub async fn ")
+            .or_else(|| line.strip_prefix("pub fn "))
+            .or_else(|| line.strip_prefix("async fn "))
+            .or_else(|| line.strip_prefix("fn "))?,
+        "go" => line.strip_prefix("func ")?,
+        "php" => line.strip_prefix("function ")?,
+        "java" | "kotlin" | "c" | "cpp" | "csharp" | "swift" => {
+            if !line.contains('(')
+                || line.ends_with(';')
+                || line.starts_with("//")
+                || line.starts_with('#')
+                || line.starts_with("if ")
+                || line.starts_with("for ")
+                || line.starts_with("while ")
+                || line.starts_with("return ")
+                || line.starts_with("switch ")
+            {
+                return None;
+            }
+            let before = line.split('(').next().unwrap_or("").trim();
+            let before = before
+                .strip_prefix("function ")
+                .or_else(|| before.strip_prefix("func "))
+                .unwrap_or(before);
+            let name = before
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .trim_start_matches("fn");
+            let open = line.find('(')?;
+            let after = &line[open + 1..];
+            let mut depth = 0i32;
+            let mut end = after.len();
+            for (i, c) in after.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        if depth == 0 {
+                            end = i;
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            return Some((name.to_string(), after[..end].to_string()));
+        }
+        _ => return None,
+    };
+    let open = rest.find('(')?;
+    let before = rest[..open].trim();
+    if language == "ruby" {
+        let name = before.split([' ', ';']).next().unwrap_or("");
+        return Some((name.to_string(), String::new()));
+    }
+    let name = if matches!(language, "go") {
+        before.split_whitespace().last().unwrap_or(before)
+    } else {
+        before.split_whitespace().last().unwrap_or(before)
+    };
+    let after = &rest[open + 1..];
+    let mut depth = 0i32;
+    let mut end = after.len();
+    for (i, c) in after.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    end = i;
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    Some((name.to_string(), after[..end].to_string()))
+}
+
+/// Scan installed library sources for likely member names. The build sends
+/// the result to the frontend and writes it to `pressINDEX`.
+pub fn scan_library_members(language: &str, root: &Path, library: &str) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for path in library_source_files(language, root, library) {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            if let Some((name, _)) = member_signature(language, line) {
+                let name = name.trim();
+                if is_identifier(name)
+                    && !matches!(name, "if" | "for" | "while" | "switch" | "catch" | "new")
+                {
+                    names.insert(name.to_string());
+                }
+            }
         }
     }
     names.into_iter().collect()
@@ -282,7 +345,7 @@ pub struct HostBridge {
     stdout: BufReader<ChildStdout>,
 }
 
-pub use crate::bridge_scripts::{bridge_interpreter, loader_script};
+pub use crate::bridge_scripts::{bridge_interpreter, bridge_loader_extension, loader_script};
 
 impl HostBridge {
     /// Start the persistent host process for one language in `sandbox`.
@@ -294,7 +357,20 @@ impl HostBridge {
         let (program, flags) = bridge_interpreter(language)
             .ok_or_else(|| format!("bridge: no host interpreter for {language}"))?;
         let mut command = Command::new(program);
-        command.args(flags).arg(&script).current_dir(sandbox);
+        command.args(flags);
+        if let Some(ext) = bridge_loader_extension(language) {
+            let dir = std::env::temp_dir().join(format!("press-bridge-{}-{}", std::process::id(), language));
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("bridge: cannot create loader dir: {e}"))?;
+            let name = if ext == "java" { "PressBridge.java".to_string() } else { format!("loader.{ext}") };
+            let file = dir.join(name);
+            std::fs::write(&file, &script)
+                .map_err(|e| format!("bridge: cannot write loader script: {e}"))?;
+            command.arg(&file);
+        } else {
+            command.arg(&script);
+        }
+        command.current_dir(sandbox);
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         let mut child = command
             .spawn()
@@ -439,112 +515,18 @@ pub fn scan_library_arities(
 ) -> Vec<(String, usize)> {
     let names = scan_library_members(language, root, library);
     let mut arities: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    let exts: &[&str] = match language {
-        "python" | "python-binary" | "python-wheel" => &["py"],
-        "ruby" => &["rb"],
-        "lua" => &["lua"],
-        "javascript" => &["js", "mjs", "cjs"],
-        "typescript" => &["ts", "tsx", "js"],
-        "java" | "kotlin" => &["java", "kt", "kts"],
-        "c" | "cpp" => &["c", "cc", "cpp", "cxx", "h", "hpp"],
-        "rust" => &["rs"],
-        "go" => &["go"],
-        "csharp" => &["cs"],
-        "php" => &["php"],
-        "swift" => &["swift"],
-        _ => &[],
-    };
-    if !exts.is_empty() && root.is_dir() {
-        let mut pending: Vec<PathBuf> = library_roots(root, library, exts);
-        while let Some(dir) = pending.pop() {
-            let Ok(entries) = fs::read_dir(&dir) else {
+    for path in library_source_files(language, root, library) {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let Some((name, params)) = member_signature(language, line) else {
                 continue;
             };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    if path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with('.') || n == "__pycache__" || n == "target")
-                    {
-                        continue;
-                    }
-                    pending.push(path);
-                } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                    if !exts.contains(&ext.to_ascii_lowercase().as_str()) {
-                        continue;
-                    }
-                    let Ok(text) = fs::read_to_string(&path) else {
-                        continue;
-                    };
-                    for line in text.lines() {
-                        let line = line.trim();
-                        let candidate = line
-                            .strip_prefix("def ")
-                            .or_else(|| line.strip_prefix("async def "))
-                            .or_else(|| line.strip_prefix("function "))
-                            .or_else(|| line.strip_prefix("export function "))
-                            .or_else(|| line.strip_prefix("export async function "))
-                            .or_else(|| line.strip_prefix("local function "))
-                            .or_else(|| line.strip_prefix("fn "))
-                            .or_else(|| line.strip_prefix("pub fn "))
-                            .or_else(|| line.strip_prefix("pub async fn "))
-                            .or_else(|| line.strip_prefix("async fn "))
-                            .or_else(|| line.strip_prefix("func "))
-                            .or_else(|| line.strip_prefix("fun "))
-                            .or_else(|| line.strip_prefix("public "));
-                        let candidate = candidate.or_else(|| {
-                            if matches!(
-                                language,
-                                "c" | "cpp" | "java" | "kotlin" | "csharp" | "swift" | "php"
-                            ) && line.contains('(')
-                                && !line.ends_with(';')
-                                && !line.starts_with("//")
-                                && !line.starts_with('#')
-                                && !line.starts_with("if ")
-                                && !line.starts_with("for ")
-                                && !line.starts_with("while ")
-                                && !line.starts_with("return ")
-                                && !line.starts_with("switch ")
-                            {
-                                Some(line)
-                            } else {
-                                None
-                            }
-                        });
-                        let Some(rest) = candidate else { continue };
-                        let Some(open) = rest.find('(') else { continue };
-                        let before = rest[..open].trim();
-                        let name = before
-                            .split_whitespace()
-                            .last()
-                            .unwrap_or("")
-                            .trim_start_matches("fn");
-                        if !names.iter().any(|n| n == name) {
-                            continue;
-                        }
-                        let after = &rest[open + 1..];
-                        let mut depth = 0i32;
-                        let mut end = after.len();
-                        for (i, c) in after.char_indices() {
-                            match c {
-                                '(' => depth += 1,
-                                ')' => {
-                                    if depth == 0 {
-                                        end = i;
-                                        break;
-                                    }
-                                    depth -= 1;
-                                }
-                                _ => {}
-                            }
-                        }
-                        let params = &after[..end];
-                        arities.insert(name.to_string(), params_arity(params));
-                    }
-                }
+            if !names.iter().any(|n| n == &name) {
+                continue;
             }
+            arities.insert(name, params_arity(&params));
         }
     }
     names

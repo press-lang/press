@@ -4,5 +4,5 @@
 # leaks by design (the pre-ARC behaviour the flag exists to fix, §20.6 gate).
 # Tail-recursive so it runs in constant stack; `len(a)` is the accumulator,
 # mirroring the C reference exactly.
-def spin(n, acc)(if(n < 1)(acc)else(let(a = arr(64); spin(n - 1, acc + len(a)))))
+def (spin(n, acc))(if(n < 1)(acc)else(let(a = arr(64); spin(n - 1, acc + len(a)))))
 spin(100000, 0)

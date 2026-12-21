@@ -17,6 +17,9 @@ impl<'ctx> Codegen<'ctx> {
         if matches!(name, "spawn" | "join") {
             return self.compile_thread_builtin(name, args);
         }
+        if name == "tidy" {
+            return self.compile_tidy_builtin(args);
+        }
         // Native array builtins are lowered directly, no foreign call.
         if matches!(name, "arr" | "len" | "get" | "set" | "free") {
             return self.compile_array_builtin(name, args);

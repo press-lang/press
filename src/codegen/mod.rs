@@ -37,7 +37,7 @@ pub struct Codegen<'ctx> {
     press_retain: FunctionValue<'ctx>,
     press_release: FunctionValue<'ctx>,
     /// press_rt ARC entry points (§20.2), declared always, defined by
-    /// press_rt and linked only under `--arc`.
+    /// press_rt and linked unconditionally (ARC is forced).
     press_arc_alloc: FunctionValue<'ctx>,
     press_retain_local: FunctionValue<'ctx>,
     press_retain_atomic: FunctionValue<'ctx>,
@@ -78,6 +78,7 @@ pub struct Codegen<'ctx> {
     press_arr_set: FunctionValue<'ctx>,
     /// `hash(value) -> number`: FNV-1a over string bytes or the value's bits.
     press_hash: FunctionValue<'ctx>,
+    press_gc_tidy: FunctionValue<'ctx>,
     pthread_create: FunctionValue<'ctx>,
     pthread_join: FunctionValue<'ctx>,
     /// One trampoline per spawned press function, created on first `spawn`.
@@ -129,7 +130,7 @@ pub struct Codegen<'ctx> {
     /// resolver, foreign dispatcher, array helpers). Other units declare
     /// those symbols and reference the definitions across objects.
     owns_runtime: bool,
-    /// `--arc` (plan §20): when true, press-allocated blocks carry 16-byte
+    /// ARC is forced (plan §20): press-allocated blocks carry 16-byte
     /// headers and lowering emits retain/release per the ownership rules.
     /// When false, codegen is byte-identical to the pre-ARC compiler.
     arc_enabled: bool,

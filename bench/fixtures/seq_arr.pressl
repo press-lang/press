@@ -3,6 +3,6 @@
 # functions capture params only, not top-level bindings. Both loops are
 # tail-recursive so they run in constant stack space. Compare against
 # bench/c/seq_arr.c.
-def fill(a, n, acc)(if(n < 1)(acc)else(fill(a, n - 1, acc + set(a, n - 1, n))))
-def total(a, n, acc)(if(n < 1)(acc)else(total(a, n - 1, acc + get(a, n - 1))))
+def (fill(a, n, acc))(if(n < 1)(acc)else(fill(a, n - 1, acc + set(a, n - 1, n))))
+def (total(a, n, acc))(if(n < 1)(acc)else(total(a, n - 1, acc + get(a, n - 1))))
 let(a = arr(100000); fill(a, 100000, 0) + total(a, 100000, 0))

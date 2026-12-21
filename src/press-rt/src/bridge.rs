@@ -6,8 +6,8 @@
 use crate::bridge_scripts;
 use crate::sys::{atexit, c_str};
 use crate::value::{
-    encode, error_value, is_number, tag_of, press_val, TAG_BOOL_FALSE, TAG_BOOL_TRUE, TAG_NULL,
-    TAG_STR,
+    encode, error_value, is_number, tag_of, press_val, TAG_ARRAY, TAG_BOOL_FALSE, TAG_BOOL_TRUE,
+    TAG_NULL, TAG_OBJECT, TAG_STR,
 };
 use std::collections::HashMap;
 use std::ffi::c_char;
@@ -47,9 +47,20 @@ fn start_host(language: &str, sandbox: &str) -> Result<HostProcess, String> {
     let (program, flags) = bridge_scripts::bridge_interpreter(language)
         .ok_or_else(|| format!("no host interpreter for {language}"))?;
     let mut command = Command::new(program);
+    command.args(flags);
+    if let Some(ext) = bridge_scripts::bridge_loader_extension(language) {
+        let dir = std::env::temp_dir().join(format!("press-bridge-{}-{}", std::process::id(), language));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create bridge loader dir: {e}"))?;
+        let name = if ext == "java" { "PressBridge.java".to_string() } else { format!("loader.{ext}") };
+        let file = dir.join(name);
+        std::fs::write(&file, &script)
+            .map_err(|e| format!("cannot write bridge loader script: {e}"))?;
+        command.arg(&file);
+    } else {
+        command.arg(&script);
+    }
     command
-        .args(flags)
-        .arg(&script)
         .current_dir(sandbox)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -395,30 +406,119 @@ fn press_to_json(value: press_val) -> Json {
                     Json::Str(unsafe { c_str(ptr) }.to_string_lossy().into_owned())
                 }
             }
+            TAG_ARRAY => {
+                let bits = value & crate::value::PAYLOAD_MASK;
+                let ptr = bits as usize as *const u64;
+                if ptr.is_null() {
+                    return Json::Array(Vec::new());
+                }
+                let len = unsafe { *(ptr as *const i64) };
+                let mut items = Vec::new();
+                if len > 0 {
+                    for i in 0..len as usize {
+                        let elem = unsafe { *ptr.add(1 + i) };
+                        items.push(press_to_json(elem));
+                    }
+                }
+                Json::Array(items)
+            }
+            TAG_OBJECT => {
+                let bits = value & crate::value::PAYLOAD_MASK;
+                let ptr = bits as usize as *const u64;
+                if ptr.is_null() {
+                    return Json::Object(Vec::new());
+                }
+                let count = unsafe { *(ptr as *const i64) };
+                let mut fields = Vec::new();
+                if count > 0 {
+                    for i in 0..count as usize {
+                        let key = unsafe { *ptr.add(1 + 2 * i) };
+                        let val = unsafe { *ptr.add(2 + 2 * i) };
+                        let key_str = if tag_of(key) == TAG_STR {
+                            let kp = (key & crate::value::PAYLOAD_MASK) as usize as *const c_char;
+                            if kp.is_null() {
+                                String::new()
+                            } else {
+                                unsafe { c_str(kp) }.to_string_lossy().into_owned()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        fields.push((key_str, press_to_json(val)));
+                    }
+                }
+                Json::Object(fields)
+            }
             _ => Json::Null,
         }
     }
 }
 
+/// Copy a string into an ARC block (kind TAG_STR) so generated code can
+/// release values nested in arrays and objects safely.
+fn arc_string(s: &str) -> press_val {
+    let bytes = s.as_bytes();
+    let payload = crate::arc::arc_alloc(bytes.len() + 1, TAG_STR as u16);
+    if payload.is_null() {
+        return encode(TAG_NULL, 0);
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), payload, bytes.len());
+        *payload.add(bytes.len()) = 0;
+    }
+    encode(TAG_STR, payload as u64)
+}
+
 fn json_to_press(value: &Json) -> press_val {
+    json_to_press_at(value, true)
+}
+
+fn json_to_press_at(value: &Json, top: bool) -> press_val {
     match value {
         Json::Null => encode(TAG_NULL, 0),
         Json::Bool(true) => encode(TAG_BOOL_TRUE, 0),
         Json::Bool(false) => encode(TAG_BOOL_FALSE, 0),
         Json::Number(n) => n.to_bits(),
         Json::Str(s) => {
-            let mut bytes = s.as_bytes().to_vec();
-            bytes.push(0);
-            let leaked = Box::leak(bytes.into_boxed_slice());
-            encode(TAG_STR, leaked.as_ptr() as u64)
+            if top {
+                // Top-level strings are copied into a press ARC block by the
+                // generated foreign-call wrapper, so a plain C string is fine.
+                let mut bytes = s.as_bytes().to_vec();
+                bytes.push(0);
+                let leaked = Box::leak(bytes.into_boxed_slice());
+                encode(TAG_STR, leaked.as_ptr() as u64)
+            } else {
+                arc_string(s)
+            }
         }
-        Json::Array(_) | Json::Object(_) => {
-            let mut text = String::new();
-            push_json(&mut text, value);
-            let mut bytes = text.into_bytes();
-            bytes.push(0);
-            let leaked = Box::leak(bytes.into_boxed_slice());
-            encode(TAG_STR, leaked.as_ptr() as u64)
+        Json::Array(items) => {
+            let payload = crate::arc::arc_alloc((1 + items.len()) * 8, TAG_ARRAY as u16);
+            if payload.is_null() {
+                return encode(TAG_NULL, 0);
+            }
+            let slots = payload as *mut u64;
+            unsafe {
+                *slots = items.len() as u64;
+                for (i, item) in items.iter().enumerate() {
+                    *slots.add(1 + i) = json_to_press_at(item, false);
+                }
+            }
+            encode(TAG_ARRAY, payload as u64)
+        }
+        Json::Object(fields) => {
+            let payload = crate::arc::arc_alloc((1 + 2 * fields.len()) * 8, TAG_OBJECT as u16);
+            if payload.is_null() {
+                return encode(TAG_NULL, 0);
+            }
+            let slots = payload as *mut u64;
+            unsafe {
+                *slots = fields.len() as u64;
+                for (i, (key, val)) in fields.iter().enumerate() {
+                    *slots.add(1 + 2 * i) = arc_string(key);
+                    *slots.add(2 + 2 * i) = json_to_press_at(val, false);
+                }
+            }
+            encode(TAG_OBJECT, payload as u64)
         }
     }
 }
