@@ -461,6 +461,9 @@ fn cycle_reclaim_does_not_free_externally_held_block() {
 /// Automatic cycle reclamation: once enough allocations happen, the next
 /// allocation triggers reclaim without any user call, and pure cycles are
 /// freed.
+// Automatic collection (`maybe_collect_cycles` and `CYCLE_COLLECT_INTERVAL`)
+// is disabled under loom, so this test does not exist there.
+#[cfg(not(loom))]
 #[test]
 fn cycle_reclaim_runs_automatically() {
     let a = arc_alloc(2 * 8, TAG_ARRAY as u16);

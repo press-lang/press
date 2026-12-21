@@ -672,7 +672,8 @@ fn macho_link_args(
     for spec in crate::abi::shim_specs() {
         if !seen.contains(&spec.getter) {
             seen.push(spec.getter.clone());
-            args.push(OsString::from(format!("-U_{}", spec.getter)));
+            args.push(OsString::from("-U"));
+            args.push(OsString::from(format!("_{}", spec.getter)));
         }
     }
     for flag in expand_driver_flags(ldflags) {
@@ -890,8 +891,10 @@ mod tests {
         assert!(pos("prog.o") < pos("-lSystem"));
         assert_eq!(text[pos("-o") + 1], "press");
         // Extern-weak shim getters must be whitelisted: ld64.lld rejects
-        // undefined weak references otherwise.
-        assert!(text.contains(&"-U_press_shim_python".to_string()));
+        // undefined weak references otherwise. `-U` takes the symbol as a
+        // separate argument.
+        assert!(text.contains(&"-U".to_string()));
+        assert!(text.contains(&"_press_shim_python".to_string()));
     }
 
     #[test]
