@@ -485,7 +485,7 @@ reports which command to install and verify. Package names come from the
 sudo; `rho build` checks the password before starting so the build does not
 stall. Non-interactive runs never prompt and never install.
 
-### Release packages (Ubuntu, Fedora, Arch Linux)
+### Release packages and binaries (Ubuntu, Fedora, Arch Linux, macOS, Windows)
 
 Every run of the `Build compiler + rho` workflow (`build-compiler-rho.yml`,
 on pushes, pull requests and manual runs) produces a package for each
@@ -505,14 +505,20 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The `build.yml` workflow runs on tag pushes and produces:
+The `build.yml` workflow runs on tag pushes, builds `presslang` and `rho` on
+Linux, macOS and Windows, and produces:
 
-- `presslang` and `rho` release binaries (artifact: `press-binaries`)
+- Linux binaries `presslang` and `rho` (artifact: `press-binaries-ubuntu-latest`)
+- A macOS archive `presslang-macos-<arch>.tar.gz` containing both binaries
+  (artifact: `press-binaries-macos-latest`)
+- A Windows archive `presslang-windows-<arch>.zip` containing both binaries
+  (artifact: `press-binaries-windows-latest`)
 - A `.deb` package (artifact: `presslang-deb`)
 - A `.rpm` package (artifact: `presslang-rpm`)
 - An Arch Linux package (artifact: `presslang-pacman`)
 - A GitHub Release named after the tag, with these files attached:
-  `presslang`, `rho`, `presslang.deb`, `presslang.rpm` and
+  `presslang`, `rho`, `presslang-macos-<arch>.tar.gz`,
+  `presslang-windows-<arch>.zip`, `presslang.deb`, `presslang.rpm` and
   `presslang.pkg.tar.zst`
 
 Install the package for your distro:
