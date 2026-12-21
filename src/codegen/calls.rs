@@ -73,6 +73,9 @@ impl<'ctx> Codegen<'ctx> {
                 .build_call(target, &[boxed.into()], "thread_call")
                 .map_err(|e| e.to_string())?;
         }
+        if self.arc_enabled {
+            self.emit_release(boxed);
+        }
         self.builder
             .build_call(self.free_fn, &[raw.into()], "thread_free_arg")
             .map_err(|e| e.to_string())?;
@@ -146,6 +149,12 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 let r = self.compile_expr(&args[1])?;
                 let boxed = self.as_boxed(r);
+                // No aliasing: the thread gets its own deep copy.
+                let boxed = if self.arc_enabled {
+                    self.emit_copy_boxed(boxed)
+                } else {
+                    boxed
+                };
                 let arg_ptr = self.malloc_bytes(8)?;
                 self.builder
                     .build_store(arg_ptr, boxed)
@@ -407,7 +416,14 @@ impl<'ctx> Codegen<'ctx> {
                 let r1 = self.compile_expr(&args[1])?;
                 let i = self.as_boxed(r1);
                 let r2 = self.compile_expr(&args[2])?;
-                let v = self.as_boxed(r2);
+                let v_orig = self.as_boxed(r2);
+                let orig_owned = Self::expr_produces_owned(&args[2]);
+                // No aliasing: store a deep copy of the value.
+                let v = if self.arc_enabled {
+                    self.emit_copy_boxed(v_orig)
+                } else {
+                    v_orig
+                };
                 let call = self
                     .builder
                     .build_call(
@@ -416,12 +432,13 @@ impl<'ctx> Codegen<'ctx> {
                         "arr_set",
                     )
                     .map_err(|e| e.to_string())?;
-                // §20.3 rule 2: the array store retains `v` (or takes a fresh
-                // value's transfer) inside press_arr_set; a fresh temporary
-                // argument is released by us once stored. The array argument
-                // itself is borrowed for the call.
-                if self.arc_enabled && Self::expr_produces_owned(&args[2]) {
+                // press_arr_set retains the value for the slot; release our
+                // fresh copy reference (and the original temporary if fresh).
+                if self.arc_enabled {
                     self.emit_release(v);
+                    if orig_owned {
+                        self.emit_release(v_orig);
+                    }
                 }
                 match call.try_as_basic_value() {
                     ValueKind::Basic(BasicValueEnum::IntValue(v)) => Ok(Repr::Boxed(v)),

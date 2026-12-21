@@ -17,7 +17,7 @@ impl<'ctx> Codegen<'ctx> {
         if matches!(name, "spawn" | "join") {
             return self.compile_thread_builtin(name, args);
         }
-        if name == "tidy" {
+        if matches!(name, "tidy" | "gc") {
             return self.compile_tidy_builtin(args);
         }
         // Native array builtins are lowered directly, no foreign call.
@@ -53,13 +53,18 @@ impl<'ctx> Codegen<'ctx> {
         for a in args {
             let repr = self.compile_expr(a)?;
             let boxed = self.as_boxed(repr);
-            // §20.3 rules 1/3: fresh (+1) arguments are borrowed by
-            // the callee and released by us after the call. Numeric
-            // callees take f64s — never counted, never released.
-            if self.arc_enabled && !numeric && Self::expr_produces_owned(a) {
-                fresh_args.push(boxed);
-            }
-            if numeric {
+            // No aliasing: pass a deep copy of every boxed argument. The
+            // callee borrows the copy; release it after the call (and release
+            // the original temporary when it was fresh).
+            if self.arc_enabled && !numeric {
+                let owned = Self::expr_produces_owned(a);
+                let pass = self.emit_copy_boxed(boxed);
+                fresh_args.push(pass);
+                if owned {
+                    fresh_args.push(boxed);
+                }
+                arg_vals.push(pass.into());
+            } else if numeric {
                 arg_vals.push(self.as_num(repr).into());
             } else {
                 arg_vals.push(boxed.into());

@@ -85,7 +85,7 @@ fn repl() {
             }
             continue;
         }
-        if inpt.starts_with("update ") || inpt.starts_with("update(") {
+        if inpt.starts_with("update") {
             match press::parse_update(inpt, 0) {
                 Ok((ex, end)) => {
                     let rest = &inpt[end..].trim();

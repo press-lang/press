@@ -131,7 +131,7 @@ fn codegen_object_literal() {
 
 #[test]
 fn codegen_negation_of_variable() {
-    assert_eq!(run_compiled("update x = 5\n-x\n"), "");
+    assert_eq!(run_compiled("update(x = 5)\n-x\n"), "");
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn codegen_double_negation() {
 
 #[test]
 fn codegen_update_binds_variable() {
-    assert_eq!(run_compiled("update x = 7\nx\n"), "");
+    assert_eq!(run_compiled("update(x = 7)\nx\n"), "");
 }
 
 #[test]
@@ -231,7 +231,7 @@ fn arc_many_temporaries_do_not_crash() {
 fn arc_update_rebind_releases_old() {
     // Rebinding a variable drops the previous value's reference.
     assert_eq!(
-        run_compiled("update x = 1\nupdate x = 2\nx\n"),
+        run_compiled("update(x = 1)\nupdate(x = 2)\nx\n"),
         ""
     );
 }
@@ -240,7 +240,7 @@ fn arc_update_rebind_releases_old() {
 fn update_is_carried_across_loop_iterations() {
     // The loop condition must read the value the body wrote last iteration.
     assert_eq!(
-        run_compiled("update i = 0\nloop (i < 5) ( update i = i + 1 )\ni\n"),
+        run_compiled("update(i = 0)\nloop (i < 5) ( update(i = i + 1))\ni\n"),
         ""
     );
 }
@@ -248,12 +248,12 @@ fn update_is_carried_across_loop_iterations() {
 #[test]
 fn update_survives_branches() {
     assert_eq!(
-        run_compiled("update x = 0\nif (1) ( update x = 5 )else( update x = 9 )\nx\n"),
+        run_compiled("update(x = 0)\nif (1) ( update(x = 5))else( update(x = 9))\nx\n"),
         ""
     );
     // A write in one arm must be visible to the loop header after the merge.
     assert_eq!(
-        run_compiled("update i = 0\nloop (i < 5) ( if (1) ( update i = i + 1 )else( i ) )\ni\n"),
+        run_compiled("update(i = 0)\nloop (i < 5) ( if (1) ( update(i = i + 1))else( i ) )\ni\n"),
         ""
     );
 }
@@ -261,8 +261,8 @@ fn update_survives_branches() {
 #[test]
 fn spawn_and_join_share_state_through_an_array() {
     let src = "def (work(a)) ( set(a, 0, 42) )\n\
-               update a = arr(1)\n\
-               update t = spawn(work, a)\n\
+               update(a = arr(1))\n\
+               update(t = spawn(work, a))\n\
                join(t)\n\
                get(a, 0)\n";
     assert_eq!(run_compiled(src), "");
@@ -275,7 +275,7 @@ fn spawn_rejects_thread_targets_that_reach_foreign_calls() {
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
     let err = cg
-        .compile_entry("steal( lib @ ruby )\ndef (f(a)) ( inc(a)@ruby )\nupdate t = spawn(f, 1)\njoin(t)\n")
+        .compile_entry("steal( lib @ ruby )\ndef (f(a)) ( inc(a)@ruby )\nupdate(t = spawn(f, 1))\njoin(t)\n")
         .expect_err("foreign target must be rejected");
     assert!(err.contains("thread-safe"), "unexpected: {}", err);
     // The rejection names the blocking shim so the fix is obvious (§3.4).
@@ -292,7 +292,7 @@ fn spawn_allows_serialized_shim_targets_under_d2() {
     // stops rejecting. Compile-only here.
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
-    cg.compile_entry("steal( lib @ python )\ndef (f(a)) ( inc(a)@python )\nupdate t = spawn(f, 1)\njoin(t)\n")
+    cg.compile_entry("steal( lib @ python )\ndef (f(a)) ( inc(a)@python )\nupdate(t = spawn(f, 1))\njoin(t)\n")
         .expect("serialized (@python) spawn target must compile under D2");
 }
 
@@ -328,7 +328,7 @@ fn hash_is_stable_and_content_sensitive() {
 #[test]
 fn update_in_loop_starts_from_its_binding() {
     assert_eq!(
-        run_compiled("let(n = 3; update i = n)\nloop (i < 6) ( update i = i + 1 )\ni\n"),
+        run_compiled("let(n = 3; update(i = n))\nloop (i < 6) ( update(i = i + 1))\ni\n"),
         ""
     );
 }
@@ -400,14 +400,14 @@ fn numeric_functions_use_unboxed_f64_abi() {
 
 #[test]
 fn native_array_alloc_len_get_set() {
-    assert_eq!(run_compiled("update a = arr(5)\nlen(a)\n"), "");
+    assert_eq!(run_compiled("update(a = arr(5))\nlen(a)\n"), "");
     assert_eq!(
-        run_compiled("update a = arr(5)\nset(a, 0, 10)\nget(a, 0)\n"),
+        run_compiled("update(a = arr(5))\nset(a, 0, 10)\nget(a, 0)\n"),
         ""
     );
     assert_eq!(
         run_compiled(
-            "update a = arr(5)\nset(a, 0, 10)\nset(a, 1, 20)\nget(a, 0) + get(a, 1) + len(a)\n"
+            "update(a = arr(5))\nset(a, 0, 10)\nset(a, 1, 20)\nget(a, 0) + get(a, 1) + len(a)\n"
         ),
         ""
     );
@@ -415,19 +415,19 @@ fn native_array_alloc_len_get_set() {
 
 #[test]
 fn native_array_oob_get_returns_null() {
-    assert_eq!(run_compiled("update a = arr(2)\nget(a, 99)\n"), "");
+    assert_eq!(run_compiled("update(a = arr(2))\nget(a, 99)\n"), "");
 }
 
 #[test]
 fn native_array_final_value_produces_no_output() {
-    assert_eq!(run_compiled("update a = arr(4)\na\n"), "");
+    assert_eq!(run_compiled("update(a = arr(4))\na\n"), "");
 }
 
 #[test]
 fn native_array_zero_init() {
     // calloc zeroes the payload, and +0.0 is the specified fill value.
     assert_eq!(
-        run_compiled("update a = arr(3)\nget(a, 2)\n"),
+        run_compiled("update(a = arr(3))\nget(a, 2)\n"),
         ""
     );
 }

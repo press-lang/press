@@ -365,7 +365,7 @@ fn test_parse_negation_of_binary_expr() {
 
 #[test]
 fn test_parse_update() {
-    let (expr, _) = press::parse_expr("update x = 5", 0).expect("parse_expr failed");
+    let (expr, _) = press::parse_expr("update(x = 5)", 0).expect("parse_expr failed");
     match expr {
         Expr::Update { name, value } => {
             assert_eq!(name, "x");

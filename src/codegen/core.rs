@@ -44,6 +44,8 @@ impl<'ctx> Codegen<'ctx> {
         // blocks before generated code may refcount them.
         let arc_copy_ty = i8_ptr.fn_type(&[i8_ptr.into(), i32.into()], false);
         let press_arc_copy_cstr = module.add_function("press_arc_copy_cstr", arc_copy_ty, None);
+        let value_copy_ty = i64.fn_type(&[i64.into()], false);
+        let press_value_copy = module.add_function("press_value_copy", value_copy_ty, None);
         let truthy_ty = i1.fn_type(&[i64.into()], false);
         let press_truthy = module.add_function("press_truthy", truthy_ty, None);
         let steal_ty = i64.fn_type(
@@ -195,6 +197,7 @@ impl<'ctx> Codegen<'ctx> {
             press_release_local,
             press_release_atomic,
             press_arc_copy_cstr,
+            press_value_copy,
             press_truthy,
             press_steal,
             press_foreign,

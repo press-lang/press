@@ -36,22 +36,28 @@ impl<'ctx> Codegen<'ctx> {
                 let v = self.compile_expr(value)?;
                 let boxed = self.as_boxed(v);
                 let slot = self.slot_for(name)?;
-                // §20.3 rule 2: retain the new value (or take transfer of a
-                // fresh one), then release the slot's old value.
                 if self.arc_enabled {
-                    if !Self::expr_produces_owned(value) {
-                        self.emit_retain(boxed);
+                    // No aliasing: the variable gets an independent copy.
+                    let owned = Self::expr_produces_owned(value);
+                    let copy = self.emit_copy_boxed(boxed);
+                    if owned {
+                        self.emit_release(boxed);
                     }
                     if let Ok(BasicValueEnum::IntValue(old)) =
                         self.builder.build_load(self.i64, slot, "upd_old")
                     {
                         self.emit_release(old);
                     }
+                    self.builder
+                        .build_store(slot, copy)
+                        .map_err(|e| format!("update {}: {}", name, e))?;
+                    Ok(Repr::Boxed(copy))
+                } else {
+                    self.builder
+                        .build_store(slot, boxed)
+                        .map_err(|e| format!("update {}: {}", name, e))?;
+                    Ok(Repr::Boxed(boxed))
                 }
-                self.builder
-                    .build_store(slot, boxed)
-                    .map_err(|e| format!("update {}: {}", name, e))?;
-                Ok(Repr::Boxed(boxed))
             }
             Expr::FunctionCall(name, args) => self.compile_function_call(name, args),
             Expr::Block(exprs) => {
@@ -289,15 +295,19 @@ impl<'ctx> Codegen<'ctx> {
             let key_b = self.val_string(key);
             let val_v = self.compile_expr(value)?;
             let val_b = self.as_boxed(val_v);
-            if self.arc_enabled {
-                // The object owns one reference per entry. A borrowed value
-                // is retained; a freshly produced value transfers its own
-                // reference into the slot (no extra retain, no leak).
-                self.emit_retain(key_b);
-                if !Self::expr_produces_owned(value) {
-                    self.emit_retain(val_b);
+            let stored_val = if self.arc_enabled {
+                // No aliasing: every object entry owns a deep copy of its
+                // value. The key is an immutable literal and is shared.
+                let owned = Self::expr_produces_owned(value);
+                let copied = self.emit_copy_boxed(val_b);
+                if owned {
+                    self.emit_release(val_b);
                 }
-            }
+                self.emit_retain(key_b);
+                copied
+            } else {
+                val_b
+            };
             let key_slot = unsafe {
                 self.builder.build_in_bounds_gep(
                     self.i64,
@@ -315,7 +325,7 @@ impl<'ctx> Codegen<'ctx> {
                 )
             }.unwrap();
             self.builder.build_store(key_slot, key_b).unwrap();
-            self.builder.build_store(val_slot, val_b).unwrap();
+            self.builder.build_store(val_slot, stored_val).unwrap();
         }
         let bits = self.builder.build_ptr_to_int(payload, self.i64, "obj_bits").unwrap();
         Ok(Repr::Boxed(self.val_tagged(value::TAG_OBJECT, bits)))

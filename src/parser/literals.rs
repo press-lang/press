@@ -143,34 +143,135 @@ pub fn parse_value(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     ))
 }
 
+/// Parse `update(name = expr)` or `update(a = 1, b = 2)`.
+/// The old unbracketed `update name = expr` form is rejected.
 pub fn parse_update(i: &str, pos: usize) -> Result<(Expr, usize), String> {
-    // Parse `update name = expr`.
-    let after_keyword = if i[pos..].starts_with("update ") {
-        pos + 7
-    } else {
-        pos + 6
+    let after_keyword = pos + 6;
+    let open = skip_ws(i, after_keyword);
+    if !i[open..].starts_with('(') {
+        return Err(
+            "update needs parentheses, e.g. `update(x = 1)`".to_string(),
+        );
+    }
+    let after_open = &i[open + 1..];
+    let mut depth = 1usize;
+    let mut close = None;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, c) in after_open.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return Err("missing closing `)` in `update()`".to_string());
     };
-    let name_start = skip_ws(i, after_keyword);
-    let name_end = name_start
-        + i[name_start..]
-            .find(|c: char| !c.is_alphanumeric() && c != '_')
-            .unwrap_or(i.len() - name_start);
-    if name_end == name_start {
-        return Err("expected a variable name after `update`, e.g. `update x = 1`".to_string());
+    let inner = &after_open[..close];
+    let mut segments: Vec<&str> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut depth = 0u32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, c) in inner.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' | ';' if depth == 0 => {
+                segments.push(&inner[seg_start..idx]);
+                seg_start = idx + 1;
+            }
+            _ => {}
+        }
     }
-    let name = i[name_start..name_end].to_string();
-    let after_name = skip_ws(i, name_end);
-    if !i[after_name..].starts_with('=') {
-        return Err("expected `=` after the variable name in `update`, e.g. `update x = 1`".to_string());
-    }
-    let after_eq = skip_ws(i, after_name + 1);
-    let (value, value_end) = parse_expr(i, after_eq)?;
-    Ok((
-        Expr::Update {
+    segments.push(&inner[seg_start..]);
+    let mut updates = Vec::new();
+    for seg in segments {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let mut depth = 0u32;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut eq_pos = None;
+        for (i, c) in seg.char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match c {
+                '"' => in_string = true,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                '=' if depth == 0 => {
+                    eq_pos = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(eq_pos) = eq_pos else {
+            return Err("expected `name = value` inside `update()`, e.g. `update(x = 1)`".to_string());
+        };
+        let name = seg[..eq_pos].trim().to_string();
+        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return Err(format!("invalid variable name `{name}` in `update()`"));
+        }
+        let value_str = seg[eq_pos + 1..].trim();
+        if value_str.is_empty() {
+            return Err(format!("missing value for `{name}` in `update()`"));
+        }
+        let (value, _) = parse_expr(value_str, 0)?;
+        updates.push(Expr::Update {
             name,
             value: Box::new(value),
-        },
-        value_end,
-    ))
+        });
+    }
+    if updates.is_empty() {
+        return Err("expected `name = value` inside `update()`, e.g. `update(x = 1)`".to_string());
+    }
+    let expr = if updates.len() == 1 {
+        updates.pop().unwrap()
+    } else {
+        Expr::Block(updates)
+    };
+    let end = open + 1 + close + 1;
+    Ok((expr, end))
 }
 

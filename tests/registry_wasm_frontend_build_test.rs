@@ -88,7 +88,7 @@ fn python_native_shim_supports_spawn() {
     let src = dir.join("pressSRC");
     std::fs::write(
         src.join("main.pressl"),
-        "steal( lib @ python \"true\" )\ndef (work(n))( print(n)@python )\nupdate t = spawn(work, 7)\njoin(t)\n",
+        "steal( lib @ python \"true\" )\ndef (work(n))( print(n)@python )\nupdate(t = spawn(work, 7))\njoin(t)\n",
     )
     .unwrap();
     let build = run_rho_build(&dir);

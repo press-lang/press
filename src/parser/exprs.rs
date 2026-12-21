@@ -29,6 +29,37 @@ pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         return Err("missing closing `)` in `let()`".to_string());
     }
     let inner = &after_open[..close];
+    let prefix_len = if i[pos..].starts_with("let ") { 4 } else { 3 };
+    let mut end = pos + prefix_len + bs + 1 + close + 1;
+    // Double-bracket form: `let(bindings)(body)`. The second bracket holds
+    // the body, so every segment in the first bracket is a binding.
+    let second = skip_ws(i, end);
+    let mut second_body: Option<Expr> = None;
+    if second < i.len() && i.as_bytes()[second] == b'(' {
+        let body_open = &i[second + 1..];
+        let mut d = 1usize;
+        let mut body_close = None;
+        for (idx, c) in body_open.char_indices() {
+            match c {
+                '(' => d += 1,
+                ')' => {
+                    d -= 1;
+                    if d == 0 {
+                        body_close = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(body_close) = body_close else {
+            return Err("missing closing `)` in `let(...)(...)`".to_string());
+        };
+        let body_str = body_open[..body_close].trim();
+        let (body_expr, _) = parse_expr(body_str, 0)?;
+        second_body = Some(body_expr);
+        end = second + 1 + body_close + 1;
+    }
     // Split `inner` into top-level segments on `;` and `,`, but only when not
     // inside `()`, `[]`, `{}` or a string, so object/map literals like
     // `{ "a": 1, "b": 2 }` keep their commas.
@@ -67,7 +98,9 @@ pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
     // `let( bindings )` with no body is a statement form: at top level it
     // binds the names for the following statements. Inside other expressions
     // it yields null.
-    let (body_expr, binding_segments) = if segments.len() < 2 {
+    let (body_expr, binding_segments) = if let Some(body) = second_body {
+        (body, &segments[..])
+    } else if segments.len() < 2 {
         (Expr::Null, &segments[..])
     } else {
         let body_str = segments.last().unwrap().trim();
@@ -129,7 +162,7 @@ pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
             bindings,
             body: Box::new(body_expr),
         },
-        pos + (if i[pos..].starts_with("let ") { 4 } else { 3 }) + bs + 1 + close + 1,
+        end,
     ))
 }
 
@@ -178,7 +211,9 @@ pub fn parse_expr(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         return parse_try(i, pos);
     }
     if i[pos..].starts_with("update")
-        && (i.len() == pos + 6 || i.as_bytes().get(pos + 6) == Some(&b' '))
+        && (i.len() == pos + 6
+            || i.as_bytes().get(pos + 6) == Some(&b' ')
+            || i.as_bytes().get(pos + 6) == Some(&b'('))
     {
         return parse_update(i, pos);
     }

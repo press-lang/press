@@ -471,6 +471,93 @@ pub extern "C" fn press_arc_copy_cstr(src: *const u8, kind: u16) -> *mut u8 {
     out
 }
 
+/// Deep copy one press value: `press_value_copy(v) -> v`.
+///
+/// No aliasing is allowed in Press: array and object values (and strings) are
+/// copied into fresh ARC blocks, recursively. Numbers, booleans, null and
+/// foreign/cell handles are returned unchanged. The result owns one strong
+/// reference to its fresh block (or is an immediate).
+#[no_mangle]
+pub extern "C" fn press_value_copy(v: u64) -> u64 {
+    unsafe { copy_press_value(v) }
+}
+
+unsafe fn copy_press_value(v: u64) -> u64 {
+    const NAN: u64 = 0x7FF8_0000_0000_0000;
+    if v & NAN != NAN {
+        return v;
+    }
+    let tag = tag_of(v);
+    let payload = (v & 0x0000_FFFF_FFFF_FFFF) as *mut u8;
+    if payload.is_null() {
+        return v;
+    }
+    match tag {
+        t if t == TAG_ARRAY_RT => {
+            let src = payload as *const u64;
+            let len = unsafe { *(src as *const i64) };
+            let len = len.max(0) as usize;
+            let bytes = (1 + len) * 8;
+            let out = arc_alloc(bytes, TAG_ARRAY_RT as u16);
+            if out.is_null() {
+                return 0;
+            }
+            let dst = out as *mut u64;
+            unsafe { *dst = len as u64 };
+            for i in 0..len {
+                let child = unsafe { *src.add(1 + i) };
+                let copied = unsafe { copy_press_value(child) };
+                unsafe { *dst.add(1 + i) = copied };
+            }
+            let bits = out as u64 & 0x0000_FFFF_FFFF_FFFF;
+            0x7FF8_0000_0000_0000 | (((t + 8) & 0xF) << 48) | bits
+        }
+        t if t == TAG_OBJECT_RT => {
+            let src = payload as *const u64;
+            let count = unsafe { *(src as *const i64) };
+            let count = count.max(0) as usize;
+            let bytes = (1 + 2 * count) * 8;
+            let out = arc_alloc(bytes, TAG_OBJECT_RT as u16);
+            if out.is_null() {
+                return 0;
+            }
+            let dst = out as *mut u64;
+            unsafe { *dst = count as u64 };
+            for i in 0..count {
+                let key = unsafe { *src.add(1 + 2 * i) };
+                let val = unsafe { *src.add(2 + 2 * i) };
+                let ck = unsafe { copy_press_value(key) };
+                let cv = unsafe { copy_press_value(val) };
+                unsafe {
+                    *dst.add(1 + 2 * i) = ck;
+                    *dst.add(2 + 2 * i) = cv;
+                }
+            }
+            let bits = out as u64 & 0x0000_FFFF_FFFF_FFFF;
+            0x7FF8_0000_0000_0000 | (((t + 8) & 0xF) << 48) | bits
+        }
+        t if t == TAG_STR_RT || t == TAG_ERROR_RT => {
+            let src = payload as *const u8;
+            let mut len = 0usize;
+            unsafe {
+                while *src.add(len) != 0 {
+                    len += 1;
+                }
+            }
+            let out = arc_alloc(len + 1, t as u16);
+            if out.is_null() {
+                return 0;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(src, out, len + 1);
+            }
+            let bits = out as u64 & 0x0000_FFFF_FFFF_FFFF;
+            0x7FF8_0000_0000_0000 | (((t + 8) & 0xF) << 48) | bits
+        }
+        _ => v,
+    }
+}
+
 /// `press_arc_free_block(payload*)`: release one strong reference, choosing
 /// the mode is the caller's job — this entry point is the LOCAL slow path
 /// used by `press_arr_free` (ARC is forced; LOCAL mode when no threads)…

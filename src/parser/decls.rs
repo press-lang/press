@@ -193,7 +193,19 @@ pub fn parse_def(i: &str, pos: usize, env: &mut Environment) -> Result<(Expr, us
             env.tags.insert(tag.clone());
             return Ok((Expr::TagDef(tag), sig_close + 1));
         }
-        let (name, params, tag) = parse_signature(sig_inner)?;
+        // `def(name, param1, param2)(body)` is the function-call form;
+        // `def (name(param1, param2))(body)` is accepted as well.
+        let (name, params, tag) = if sig_inner.contains('(') {
+            parse_signature(sig_inner)?
+        } else {
+            let mut parts = sig_inner.split(',').map(|s| s.trim().to_string());
+            let name = parts.next().unwrap_or_default();
+            if name.is_empty() {
+                return Err("expected a function name in `def(name, params)(body)`".to_string());
+            }
+            let params: Vec<String> = parts.filter(|s| !s.is_empty()).collect();
+            (name, params, None)
+        };
         p = sig_close + 1;
         return finish_def(i, p, name, params, tag, env);
     }

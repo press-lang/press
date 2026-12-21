@@ -410,7 +410,7 @@ fn test_eval_update_rebinds_variable() {
 #[test]
 fn test_eval_free_empties_the_array() {
     let mut interp = new_interp();
-    let (upd, _) = press::parse_expr("update a = arr(3)", 0).expect("parse_expr failed");
+    let (upd, _) = press::parse_expr("update(a = arr(3))", 0).expect("parse_expr failed");
     interp.eval(&upd).unwrap();
     let (free, _) = press::parse_expr("free(a)", 0).expect("parse_expr failed");
     assert_eq!(interp.eval(&free).unwrap(), Value::Null);
@@ -497,37 +497,23 @@ fn test_eval_object_get_missing_is_null() {
 #[test]
 fn test_eval_object_set_updates_and_adds() {
     let mut interp = new_interp();
-    let (upd, _) = press::parse_expr(
-                "let(m = { \"a\": 1 }; update m = set(m, \"a\", 9); m)", 0
+        let (upd, _) = press::parse_expr(
+        "let(m = { \"a\": 1 })( (set(m, \"a\", 9), get(m, \"a\")) )", 0
     )
     .expect("parse_expr failed");
-    match interp.eval(&upd).unwrap() {
-        Value::Object(o) => {
-            let fields = o.borrow();
-            assert_eq!(fields.len(), 1);
-            assert_eq!(fields[0].1, Value::Number(9.0));
-        }
-        _ => panic!("expected an object"),
-    }
+    assert_eq!(interp.eval(&upd).unwrap(), Value::Number(9.0));
     let (upd, _) = press::parse_expr(
-                "let(m = { \"a\": 1 }; update m = set(m, \"b\", 2); m)", 0
+        "let(m = { \"a\": 1 })( (set(m, \"b\", 2), len(m)) )", 0
     )
     .expect("parse_expr failed");
-    match interp.eval(&upd).unwrap() {
-        Value::Object(o) => {
-            let fields = o.borrow();
-            assert_eq!(fields.len(), 2);
-            assert_eq!(fields[1].1, Value::Number(2.0));
-        }
-        _ => panic!("expected an object"),
-    }
+    assert_eq!(interp.eval(&upd).unwrap(), Value::Number(2.0));
 }
 
 #[test]
 fn test_eval_object_free_clears() {
     let mut interp = new_interp();
     let (upd, _) =
-        press::parse_expr("update m = { \"a\": 1 }", 0).expect("parse_expr failed");
+        press::parse_expr("update(m = { \"a\": 1 })", 0).expect("parse_expr failed");
     interp.eval(&upd).unwrap();
     let (free, _) = press::parse_expr("free(m)", 0).expect("parse_expr failed");
     assert_eq!(interp.eval(&free).unwrap(), Value::Null);
@@ -559,11 +545,53 @@ fn test_eval_object_nested() {
 }
 
 #[test]
-fn test_eval_no_gc_builtin() {
-    // Garbage collection is automatic; `gc()` is not part of the language.
+fn test_eval_let_copies_values() {
+    let mut interp = new_interp();
+    let (expr, _) = press::parse_expr(
+        "let(a = arr(2), b = a)( (set(b, 0, 7), get(a, 0)) )",
+        0,
+    )
+    .expect("parse_expr failed");
+    assert_eq!(interp.eval(&expr).unwrap(), Value::Number(0.0));
+    let (expr, _) = press::parse_expr(
+        "let(a = arr(2), b = a)( (set(b, 0, 7), get(b, 0)) )",
+        0,
+    )
+    .expect("parse_expr failed");
+    assert_eq!(interp.eval(&expr).unwrap(), Value::Number(7.0));
+}
+
+#[test]
+fn test_eval_update_requires_parentheses() {
+    assert!(press::parse_expr("update x = 1", 0).is_err());
+    let mut interp = new_interp();
+    let (expr, _) = press::parse_expr("update(x = 1)", 0).expect("parse_expr failed");
+    assert_eq!(interp.eval(&expr).unwrap(), Value::Number(1.0));
+}
+
+#[test]
+fn test_eval_def_function_call_syntax() {
+    let mut interp = new_interp();
+    let mut env = Environment {
+        variables: std::collections::HashMap::new(),
+        functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
+    };
+    press::parse_def("def(add, a, b)(a + b)", 0, &mut env).expect("parse_def failed");
+    let f = env.functions.get("add").expect("add must exist").clone();
+    env.functions.insert("add".to_string(), f);
+    interp.env.functions = env.functions;
+    let (call, _) = press::parse_expr("add(2, 3)", 0).expect("parse_expr failed");
+    assert_eq!(interp.eval(&call).unwrap(), Value::Number(5.0));
+}
+
+#[test]
+fn test_eval_gc_builtin() {
+    // `gc()` is a builtin alias for `tidy()`: one mark-and-sweep pass.
     let mut interp = new_interp();
     let (gc, _) = press::parse_expr("gc()", 0).expect("parse_expr failed");
-    assert!(interp.eval(&gc).is_err(), "gc() must be unknown");
+    assert_eq!(interp.eval(&gc).unwrap(), Value::Null);
 }
 
 #[test]
@@ -573,7 +601,7 @@ fn test_eval_cycles_reclaimed_automatically() {
     // from the environment and allocate enough more cycles to cross the
     // automatic reclaim interval. Without any user call, the cycle must be
     // freed.
-    let (mk, _) = press::parse_expr("update a = {}", 0).expect("parse_expr failed");
+    let (mk, _) = press::parse_expr("update(a = {})", 0).expect("parse_expr failed");
     interp.eval(&mk).unwrap();
     let (set, _) =
         press::parse_expr("set(a, \"self\", a)", 0).expect("parse_expr failed");
@@ -582,7 +610,7 @@ fn test_eval_cycles_reclaimed_automatically() {
         Some(Value::Object(rc)) => std::rc::Rc::downgrade(rc),
         _ => panic!("expected an object"),
     };
-    let (mk2, _) = press::parse_expr("update a = {}", 0).expect("parse_expr failed");
+    let (mk2, _) = press::parse_expr("update(a = {})", 0).expect("parse_expr failed");
     let (set2, _) =
         press::parse_expr("set(a, \"self\", a)", 0).expect("parse_expr failed");
     for _ in 0..1300 {
@@ -608,7 +636,7 @@ fn env_with_sweep() -> Environment {
 }
 
 fn make_cycle(interp: &mut Interp) {
-    let (mk, _) = press::parse_expr("update a = {}", 0).expect("parse_expr failed");
+    let (mk, _) = press::parse_expr("update(a = {})", 0).expect("parse_expr failed");
     interp.eval(&mk).unwrap();
     let (set, _) = press::parse_expr("set(a, \"self\", a)", 0).expect("parse_expr failed");
     interp.eval(&set).unwrap();
@@ -628,7 +656,7 @@ fn test_eval_tidy_collects_unreachable_cycle() {
     let weak = object_weak(&interp);
     // Overwrite `a`: the old cycle is unreachable but still internally
     // referenced, so only a collection pass can reclaim it.
-    let (replace, _) = press::parse_expr("update a = {}", 0).expect("parse_expr failed");
+    let (replace, _) = press::parse_expr("update(a = {})", 0).expect("parse_expr failed");
     interp.eval(&replace).unwrap();
     let (tidy, _) = press::parse_expr("tidy()", 0).expect("parse_expr failed");
     assert_eq!(interp.eval(&tidy).unwrap(), Value::Null);
@@ -665,7 +693,7 @@ fn test_eval_tidy_in_callee_keeps_caller_roots() {
         tagged_functions: Default::default(),
     };
     press::parse_def(
-        "def (sweep())(update a = {}; set(a, \"self\", a); update a = {}; tidy())",
+        "def (sweep())(update(a = {}); set(a, \"self\", a); update(a = {}); tidy())",
         0,
         &mut env,
     )

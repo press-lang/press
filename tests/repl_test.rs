@@ -177,18 +177,18 @@ fn test_def_body_is_evaluated_in_fresh_scope() {
 #[test]
 fn test_update_binds_and_references_variable() {
     assert_output_contains(
-        "update x = 5\nx\n",
+        "update(x = 5)\nx\n",
         "Number(5",
-        "update x = 5; x should return Number(5)",
+        "update(x = 5); x should return Number(5)",
     );
 }
 
 #[test]
 fn test_update_rebinds_existing_variable() {
     assert_output_contains(
-        "update x = 1\nx\nupdate x = 2\nx\n",
+        "update(x = 1)\nx\nupdate(x = 2)\nx\n",
         "Number(2",
-        "update x = 1; x; update x = 2; x should return Number(2)",
+        "update(x = 1); x; update(x = 2); x should return Number(2)",
     );
 }
 
@@ -206,9 +206,9 @@ fn test_unknown_call_does_not_produce_a_number() {
 #[test]
 fn test_negation_of_variable() {
     assert_output_contains(
-        "update x = 5\n-x\n",
+        "update(x = 5)\n-x\n",
         "Number(-5",
-        "update x = 5; -x should return Number(-5)",
+        "update(x = 5); -x should return Number(-5)",
     );
 }
 

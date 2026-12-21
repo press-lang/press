@@ -123,7 +123,8 @@ pub(super) fn expr_first_foreign(
             args.iter()
                 .find_map(|a| expr_first_foreign(a, bodies, seen))
         }
-        Expr::Update { value, .. } | Expr::Neg(value) | Expr::Return(value) => {
+                    Expr::Update { value, .. } | Expr::Neg(value) | Expr::Return(value) => {
+
             expr_first_foreign(value, bodies, seen)
         }
         Expr::Let { bindings, body } => bindings

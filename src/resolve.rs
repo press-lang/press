@@ -62,8 +62,8 @@ pub struct Scope {
 /// bind e.g. `spawn(...)` to the library, which cannot even compile (its
 /// first argument is a function name, not a value). Keep this list in sync
 /// with codegen's builtin dispatch.
-const BUILTINS: [&str; 15] = [
-    "arr", "len", "get", "set", "free", "tidy", "band", "bor", "bxor", "bnot", "shl", "shr",
+const BUILTINS: [&str; 16] = [
+    "arr", "len", "get", "set", "free", "tidy", "gc", "band", "bor", "bxor", "bnot", "shl", "shr",
     "hash", "spawn", "join",
 ];
 

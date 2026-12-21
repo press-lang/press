@@ -105,6 +105,22 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.build_return(None).unwrap();
     }
 
+    /// Deep-copy one boxed value (`press_value_copy`). The runtime returns a
+    /// fresh owned value; immediates and handles pass through unchanged.
+    pub(super) fn emit_copy_boxed(&self, v: IntValue<'ctx>) -> IntValue<'ctx> {
+        if !self.arc_enabled {
+            return v;
+        }
+        let call = self
+            .builder
+            .build_call(self.press_value_copy, &[v.into()], "value_copy")
+            .unwrap();
+        match call.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::IntValue(copy)) => copy,
+            _ => unreachable!("press_value_copy did not return a press_val"),
+        }
+    }
+
     /// Emit a retain of a boxed value (ARC is always enabled). The runtime
     /// body tag-checks, so immediates are safe to pass.
     pub(super) fn emit_retain(&self, v: IntValue<'ctx>) {

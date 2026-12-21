@@ -20,17 +20,32 @@ impl<'ctx> Codegen<'ctx> {
                 Some(d) => self.compile_expr(d)?,
                 None => null,
             };
-            // §20.3 rule 2: storing into a variable retains a borrowed
-            // value; a fresh (+1) default transfers its ownership.
-            if self.arc_enabled {
-                let borrowed = match &b.default {
-                    Some(d) => !Self::expr_produces_owned(d),
+            // No aliasing: a let binding owns an independent copy of its
+            // value. The runtime copy is fresh (+1); a fresh temporary
+            // original is released, a borrowed original is left alone.
+            let v = if self.arc_enabled {
+                let owned = match &b.default {
+                    Some(d) => Self::expr_produces_owned(d),
                     None => false,
                 };
-                if borrowed {
-                    self.emit_retain(self.as_boxed(v));
+                match v {
+                    Repr::Boxed(iv) => {
+                        let copy = self.emit_copy_boxed(iv);
+                        if owned {
+                            self.emit_release(iv);
+                        }
+                        Repr::Boxed(copy)
+                    }
+                    other => {
+                        if !owned {
+                            self.emit_retain(self.as_boxed(other));
+                        }
+                        other
+                    }
                 }
-            }
+            } else {
+                v
+            };
             self.named_values.insert(b.name.clone(), v);
         }
         // Let-body defaults are evaluated in the enclosing context;

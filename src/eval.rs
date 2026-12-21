@@ -84,6 +84,53 @@ impl Interp {
         self.heap_allocs += 1;
     }
 
+    /// Deep copy a value. Press has no aliasing: every binding, assignment,
+    /// argument, return and stored element owns an independent copy.
+    fn deep_copy(&mut self, v: &Value) -> Value {
+        let mut memo: HashMap<*const (), Value> = HashMap::new();
+        self.deep_copy_rec(v, &mut memo)
+    }
+
+    fn deep_copy_rec(
+        &mut self,
+        v: &Value,
+        memo: &mut HashMap<*const (), Value>,
+    ) -> Value {
+        match v {
+            Value::Array(rc) => {
+                let key = std::rc::Rc::as_ptr(rc) as *const ();
+                if let Some(done) = memo.get(&key) {
+                    return done.clone();
+                }
+                let copy = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                self.track_array(&copy);
+                memo.insert(key, Value::Array(copy.clone()));
+                let items: Vec<Value> = rc.borrow().iter().cloned().collect();
+                let copied: Vec<Value> =
+                    items.iter().map(|x| self.deep_copy_rec(x, memo)).collect();
+                *copy.borrow_mut() = copied;
+                Value::Array(copy)
+            }
+            Value::Object(rc) => {
+                let key = std::rc::Rc::as_ptr(rc) as *const ();
+                if let Some(done) = memo.get(&key) {
+                    return done.clone();
+                }
+                let copy = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                self.track_object(&copy);
+                memo.insert(key, Value::Object(copy.clone()));
+                let items: Vec<(String, Value)> = rc.borrow().iter().cloned().collect();
+                let copied: Vec<(String, Value)> = items
+                    .iter()
+                    .map(|(k, x)| (k.clone(), self.deep_copy_rec(x, memo)))
+                    .collect();
+                *copy.borrow_mut() = copied;
+                Value::Object(copy)
+            }
+            Value::Number(_) | Value::String(_) | Value::Boolean(_) | Value::Null => v.clone(),
+        }
+    }
+
     /// Mark every heap cell reachable from `v`, pushing nested values onto
     /// `stack`. `marked` holds the identity of every visited cell.
     fn mark_value(
@@ -222,19 +269,21 @@ impl Interp {
         fi.env.tagged_functions = self.env.tagged_functions.clone();
         for (p, a) in f.params.iter().zip(args.iter()) {
             let v = self.eval(a)?;
+            let v = self.deep_copy(&v);
             fi.env.variables.insert(p.clone(), v);
         }
         let result = fi.eval_box(&f.body)?;
+        let raw = if let Some(ret_val) = fi.return_value.take() {
+            ret_val
+        } else {
+            result
+        };
         // Heap cells allocated inside the callee stay tracked by the caller,
         // so cycles formed in a function body are reclaimed automatically.
         self.heap_arrays.append(&mut fi.heap_arrays);
         self.heap_objects.append(&mut fi.heap_objects);
         self.heap_allocs += fi.heap_allocs;
-        if let Some(ret_val) = fi.return_value.take() {
-            Ok(ret_val)
-        } else {
-            Ok(result)
-        }
+        Ok(self.deep_copy(&raw))
     }
 
     /// Resolve a bare call name through the shared scope. `None` means press
@@ -276,7 +325,8 @@ impl Interp {
             Expr::Object(pairs) => {
                 let mut fields = Vec::with_capacity(pairs.len());
                 for (k, v) in pairs {
-                    fields.push((k.clone(), self.eval(v)?));
+                    let value = self.eval(v)?;
+                    fields.push((k.clone(), self.deep_copy(&value)));
                 }
                 let obj = std::rc::Rc::new(std::cell::RefCell::new(fields));
                 self.track_object(&obj);
@@ -295,7 +345,7 @@ impl Interp {
                 if matches!(n.as_str(), "arr" | "len" | "get" | "set" | "free") {
                     return self.eval_array_builtin(n, args);
                 }
-                if n == "tidy" {
+                if matches!(n.as_str(), "tidy" | "gc") {
                     return self.eval_gc_builtin(args);
                 }
                 if matches!(
@@ -400,6 +450,7 @@ impl Interp {
                     } else {
                         Value::Null
                     };
+                    let v = self.deep_copy(&v);
                     self.env.variables.insert(b.name.clone(), v);
                 }
                 let result = self.eval(body);
@@ -422,6 +473,7 @@ impl Interp {
             }
             Expr::Update { name, value } => {
                 let v = self.eval(value)?;
+                let v = self.deep_copy(&v);
                 self.env.variables.insert(name.clone(), v.clone());
                 Ok(v)
             }
@@ -536,7 +588,7 @@ impl Interp {
     /// exactly one such pass and returns Null.
     fn eval_gc_builtin(&mut self, args: &[Expr]) -> Result<Value, String> {
         if !args.is_empty() {
-            return Err("tidy() takes no arguments".to_string());
+            return Err("tidy()/gc() takes no arguments".to_string());
         }
         let mut roots: Vec<Value> = self.env.variables.values().cloned().collect();
         roots.extend(self.roots.iter().cloned());
@@ -619,6 +671,7 @@ impl Interp {
                 }
                 let target = self.eval(&args[0])?;
                 let val = self.eval(&args[2])?;
+                let val = self.deep_copy(&val);
                 match target {
                     Value::Array(a) => {
                         let idx = to_f64(&self.eval(&args[1])?) as i64;
@@ -674,7 +727,8 @@ impl Interp {
                 if f.params.len() != 1 {
                     return Err("spawn(): target must take exactly one argument".into());
                 }
-let v = self.eval(&args[1])?;
+                let v = self.eval(&args[1])?;
+                let v = self.deep_copy(&v);
                 let mut fi = Interp::new();
                 fi.roots = self
                     .env

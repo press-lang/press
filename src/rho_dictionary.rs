@@ -27,13 +27,14 @@ pub struct AgentOption {
 
 /// Descriptions of the native builtins, keyed by name. Must cover every name
 /// in `press::resolve::builtin_names()`; the unit test checks that.
-const BUILTIN_DOCS: [(&str, &str); 15] = [
+const BUILTIN_DOCS: [(&str, &str); 16] = [
     ("arr", "`arr(n)` — allocate an array of `n` zero-filled slots."),
     ("len", "`len(a)` — number of slots in an array or entries in an object."),
     ("get", "`get(a, i)` — slot `i` of an array, or the string key `i` of an object (null if missing)."),
     ("set", "`set(a, i, v)` — store `v` at slot `i` of an array or key `i` of an object; returns it."),
     ("free", "`free(a)` — release an array or object early."),
     ("tidy", "`tidy()` — run one manual non-recursive mark-and-sweep pass and return null."),
+    ("gc", "`gc()` — run one manual non-recursive mark-and-sweep pass and return null (same as `tidy()`)."),
     ("band", "`band(a, b)` — integer bitwise AND (numbers truncate to i64)."),
     ("bor", "`bor(a, b)` — integer bitwise OR."),
     ("bxor", "`bxor(a, b)` — integer bitwise XOR."),
@@ -75,46 +76,56 @@ freed automatically.
 ## Bindings
 
 ```
+let( x = 3 )( x )
+let( a, b = 5 )( a )
 let( x = 3; x )
-let( a, b = 5; a )
 ```
 
-The form is `let( bindings; body )`: bindings are separated by `;` and the
-last expression is the body. A binding is `name = value` or just `name`. At
-top level, `let( bindings )` without a body binds the names for the
+The double-bracket form is `let( bindings )( body )`: the first bracket holds
+bindings, the second bracket holds the body. The single-bracket form
+`let( bindings; body )` is also accepted. A binding is `name = value` or just
+`name`. At top level, `let( bindings )` without a body binds the names for the
 following statements.
 
-Mutable state uses `update name = value`; a later `update` of the same name
-replaces the value.
+No aliasing is allowed: a binding copies the value. In
+`let( a = arr(2), b = a )( set(b, 0, 7); get(a, 0) )`, `b` is an independent
+copy of `a`, so the result is `0`.
+
+Mutable state uses `update(name = value)`; a later `update` of the same name
+replaces the value with a fresh copy.
 
 ```
-update x = 1
-update x = x + 1
+update(x = 1)
+update(x = x + 1)
 x                 # 2
 ```
 
 ## Conditionals, loops, functions
 
+All language forms are functions with one bracket `f(args)` or two brackets
+`f(args)(body)`.
+
 ```
-if (1) ( 42 )
-if (0) ( 1 )else( 2 )
-loop (0) ( 42 )   # zero iterations, returns null
-loop (1) ( 42 )   # infinite loop; condition is checked each iteration
-def (add(a, b)) ( a + b )
+if(1)(42)
+if(0)(1)else(2)
+loop(0)(42)   # zero iterations, returns null
+loop(1)(42)   # infinite loop; condition is checked each iteration
+def(add, a, b)( a + b )
 add(1, 2)
 ```
 
-- Blocks and conditions are always in parentheses: `if (cond) (then)else(else)`. A space before `else` is allowed.
+- Blocks and conditions are always in parentheses: `if(cond)(then)else(else)`. A space before `else` is allowed.
 - Binary operators: `+ - * / == != < <= > >=`. `*` and `/` bind tighter than `+` and `-`; comparisons bind loosest. Unary `-` negates a number.
-- `def (name(params)) (body)` defines a function. Calls are `name(arg1, arg2)`.
+- `def(name, params)(body)` defines a function, and the older `def (name(params)) (body)` form is also accepted. Calls are `name(arg1, arg2)`.
 - `return(expr)` returns from a function early.
 - `try(body)(handler)` evaluates `handler` when `body` produces an error value;
   `handler` receives the error message as `err`.
+- `tidy()` and `gc()` run one manual mark-and-sweep pass and return null.
 
 ## Arrays
 
 ```
-update a = arr(10)   # 10-element array, zero-filled
+update(a = arr(10))  # 10-element array, zero-filled
 get(a, 3)            # read slot 3
 set(a, 3, 42)        # write slot 3
 len(a)               # 10
