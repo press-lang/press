@@ -1,5 +1,154 @@
 use super::*;
 
+/// Prepare a plugin-mode build (`rho.list` has `"plugins": true`).
+///
+/// A project may ship its own `plugin.json` (tag, version, functions,
+/// executable). Without one, `rho build` derives a manifest from the binary
+/// name (or project directory) and every top-level Press function except
+/// `main`, writes `plugin.json`, and builds to `bin/<binary>` so the project
+/// directory can be installed from the plugin manager.
+/// Make a tag-shaped name from a file or directory name: ASCII letters,
+/// digits and `_`, starting with a letter, at most 64 characters. If the
+/// result is still reserved or collides with a language, the caller tries
+/// other candidates.
+fn sanitize_plugin_tag(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_start_matches(|c: char| !c.is_ascii_alphabetic());
+    if trimmed.is_empty() {
+        format!("plugin_{}", out.trim_matches('_'))
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn with_plugin_extension(path: &str) -> String {
+    if path.ends_with(press::plugins::PLUGIN_EXTENSION) {
+        path.to_string()
+    } else {
+        format!("{path}{}", press::plugins::PLUGIN_EXTENSION)
+    }
+}
+
+fn prepare_plugin_build(
+    progress: &rho_ui::Progress,
+    root: &Path,
+    binary: &str,
+    analysis: &press::codegen::Analysis,
+) -> Result<(press::plugins::PluginManifest, press::codegen::PluginServer), String> {
+    let manifest_path = root.join(press::plugins::MANIFEST_FILE);
+    let source_names: Vec<&str> = analysis
+        .fn_defs
+        .iter()
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    let manifest = if manifest_path.is_file() {
+        let text = std::fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("failed to read {}: {}", manifest_path.display(), e))?;
+        let mut manifest = press::plugins::PluginManifest::parse(&text, &manifest_path)?;
+        for function in manifest.function_names() {
+            if !source_names.contains(&function) {
+                return Err(format!(
+                    "plugin {}: function `{function}` is declared in {} but not defined in the press source",
+                    manifest.tag,
+                    manifest_path.display()
+                ));
+            }
+        }
+        let executable = with_plugin_extension(&manifest.executable);
+        if executable != manifest.executable {
+            manifest.executable = executable;
+            manifest.validate()?;
+            let updated = manifest.to_json();
+            std::fs::write(&manifest_path, format!("{updated}\n")).map_err(|e| {
+                format!("failed to write {}: {}", manifest_path.display(), e)
+            })?;
+        }
+        manifest
+    } else {
+        let raw_names = [Some(binary), root.file_name().and_then(|n| n.to_str())];
+        let mut tag = None;
+        for raw in raw_names.into_iter().flatten() {
+            for candidate in [raw.to_string(), sanitize_plugin_tag(raw)] {
+                if press::plugins::validate_tag(&candidate).is_ok() {
+                    tag = Some(candidate);
+                    break;
+                }
+            }
+            if tag.is_some() {
+                break;
+            }
+        }
+        let tag = tag.ok_or_else(|| {
+            "plugin build needs a valid plugin tag: set `binary` in rho.list or add plugin.json"
+                .to_string()
+        })?;
+        let mut functions: Vec<press::plugins::PluginFunction> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for name in source_names {
+            if name == "main" || seen.iter().any(|n| n == name) {
+                continue;
+            }
+            press::plugins::validate_function_name(name)
+                .map_err(|e| format!("plugin {tag}: {e}"))?;
+            seen.push(name.to_string());
+            functions.push(press::plugins::PluginFunction {
+                name: name.to_string(),
+                timeout: press::plugins::TIMEOUT_DEFAULT.to_string(),
+            });
+        }
+        if functions.is_empty() {
+            return Err(format!(
+                "plugin {tag} has no exported functions: define at least one top-level `def` other than main"
+            ));
+        }
+        let manifest = press::plugins::PluginManifest {
+            manifest_version: press::plugins::MANIFEST_VERSION,
+            protocol: press::plugins::PROTOCOL_VERSION as u64,
+            tag,
+            version: "0.1.0".to_string(),
+            executable: with_plugin_extension(&format!("bin/{binary}")),
+            functions,
+            build_command: Some("rho build".to_string()),
+        };
+        manifest.validate()?;
+        let text = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| format!("failed to serialize {}: {}", manifest_path.display(), e))?;
+        std::fs::write(&manifest_path, format!("{text}\n"))
+            .map_err(|e| format!("failed to write {}: {}", manifest_path.display(), e))?;
+        progress.log(format!(
+            "generated {} for plugin {} {}",
+            manifest_path.display(),
+            manifest.tag,
+            manifest.version
+        ));
+        manifest
+    };
+    let server = press::codegen::PluginServer {
+        tag: manifest.tag.clone(),
+        version: manifest.version.clone(),
+        functions: manifest
+            .function_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    };
+    progress.log(format!(
+        "building plugin {} {} -> {}",
+        server.tag, server.version, manifest.executable
+    ));
+    Ok((manifest, server))
+}
+
 /// Pull the line number out of a `parse error at line N: ...` message so a
 /// build diagnostic can place the error on that line. Returns the line and
 /// the message to show (the location is carried by the diagnostic itself).
@@ -62,6 +211,7 @@ pub(crate) fn build_with_llvm(
     codegen_units: usize,
     arc: bool,
     debug: bool,
+    plugin_binary: bool,
 ) -> Result<PathBuf, String> {
     // Use the entry point the caller named, or find a single one:
     // pressSRC/main.pressl, otherwise main.pressl.
@@ -83,7 +233,7 @@ pub(crate) fn build_with_llvm(
 
     let ll = root.join("press.ll");
     let o = root.join("press.o");
-    let out = root.join(binary);
+    let mut out = root.join(binary);
 
     // §20.4/§20.5: a --debug ARC build compiles press_rt with poisoning and
     // the exit-time leak report. The feature set joins the cache key, so the
@@ -111,6 +261,17 @@ pub(crate) fn build_with_llvm(
         });
         format!("codegen error: {}", e)
     })?;
+    let plugin_server = if plugin_binary {
+        let (manifest, server) = prepare_plugin_build(progress, root, binary, &analysis)?;
+        out = root.join(&manifest.executable);
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+        }
+        Some((manifest, server))
+    } else {
+        None
+    };
     let mut names: Vec<String> = analysis.fn_defs.iter().map(|(n, _, _)| n.clone()).collect();
     names.sort();
     names.dedup();
@@ -144,6 +305,9 @@ pub(crate) fn build_with_llvm(
                         let mut cg = press::codegen::Codegen::with_runtime(&ctx, owns);
                         if !plugin_targets.is_empty() {
                             cg.set_plugins(plugin_targets.clone());
+                        }
+                        if let Some((_, server)) = &plugin_server {
+                            cg.set_plugin_server(server.clone());
                         }
                         cg.set_arc(arc);
                         cg.apply_analysis(analysis.clone());
@@ -254,21 +418,21 @@ pub(crate) fn build_with_llvm(
     let has_bridge = shims
         .iter()
         .any(|s| s.def.shim_lang.as_deref() == Some("wasm-frontend"));
-    if (arc || has_bridge || analysis.uses_tidy) && plugins.is_empty() {
-        let objects_new = progress.step("Build press_rt (ARC runtime)", || {
-            build_plugin_host(progress, root, plugins, &rt_features)
-        })?;
-        objects.extend(objects_new);
-    }
-
     // Plugin host runtime: one object for the runtime and one generated from
     // the pinned installs, so the produced binary carries the exact plugin
-    // versions the project agreed to.
+    // versions the project agreed to. A plugin-mode build also needs
+    // press_rt for `press_plugin_serve`.
     if !plugins.is_empty() {
         let objects_new = progress.step(
             format!("Build plugin host ({} plugin(s))", plugins.len()),
             || build_plugin_host(progress, root, plugins, &rt_features),
         )?;
+        objects.extend(objects_new);
+    } else if arc || has_bridge || analysis.uses_tidy || plugin_server.is_some() {
+        let _ = plugin_server.as_ref();
+        let objects_new = progress.step("Build press_rt (ARC runtime)", || {
+            build_plugin_host(progress, root, plugins, &rt_features)
+        })?;
         objects.extend(objects_new);
     }
 
@@ -299,6 +463,16 @@ pub(crate) fn build_with_llvm(
             });
             format!("assembly -> executable failed ({e})")
         })?;
+
+    if let Some((manifest, _)) = &plugin_server {
+        press::plugins::embed_manifest(&out, manifest)?;
+        progress.log(format!(
+            "embedded manifest in {} ({} {})",
+            out.display(),
+            manifest.tag,
+            manifest.version
+        ));
+    }
 
     Ok(out)
 }

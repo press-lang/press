@@ -310,31 +310,46 @@ pub(crate) fn resolve_plugins(
     if tags.is_empty() {
         return Ok(Vec::new());
     }
-    let (installed, _broken) = press::plugins::list(&store);
-    let installed_tags: std::collections::BTreeMap<String, String> = installed
-        .iter()
-        .map(|plugin| {
-            (
-                plugin.tag().to_ascii_lowercase(),
-                plugin.version().to_string(),
-            )
-        })
-        .collect();
+    let mut bindings = press::plugins::bindings_for(&store, &lock, &tags)?;
+    // Installed plugins join the build even without a pin in
+    // `press-plugins.json`: their tags and functions become part of the
+    // compiler's plugin set together with builtins and other plugins. A pin,
+    // when present, still fixes the version and digest.
+    let idle = press::plugins::idle_timeout_ms();
     for tag in &tags {
-        let lowered = tag.to_ascii_lowercase();
-        if installed_tags.contains_key(&lowered) && lock.pinned(&lowered).is_none() {
+        if lock.pinned(tag).is_some() {
+            continue;
+        }
+        let plugin = match press::plugins::find(&store, tag, None) {
+            Ok(plugin) => plugin,
+            Err(_) => continue,
+        };
+        if let Some(def) = press::plugins::language_conflict(&plugin.manifest.tag) {
             return Err(format!(
-                "plugin `{tag}` (version {}) is installed but not pinned in {}; \
-                 pin {} {} in {}",
-                installed_tags[&lowered],
-                press::plugins::LOCK_FILE,
-                tag,
-                installed_tags[&lowered],
-                press::plugins::LOCK_FILE
+                "plugin tag `{}` collides with the `{}` language ecosystem",
+                plugin.manifest.tag, def.key
             ));
         }
+        let functions = plugin
+            .manifest
+            .functions
+            .iter()
+            .map(|f| {
+                let ms = match f.timeout.as_str() {
+                    press::plugins::TIMEOUT_NONE => 0,
+                    _ => idle,
+                };
+                (f.name.clone(), ms)
+            })
+            .collect();
+        bindings.push(press::plugins::PluginBinding {
+            tag: plugin.manifest.tag.clone(),
+            version: plugin.manifest.version.clone(),
+            exe: plugin.exe,
+            sha256: plugin.sha256,
+            functions,
+        });
     }
-    let bindings = press::plugins::bindings_for(&store, &lock, &tags)?;
     for binding in &bindings {
         progress.log(format!(
             "using plugin {} {} ({} functions)",

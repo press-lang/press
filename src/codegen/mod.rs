@@ -56,6 +56,9 @@ pub struct Codegen<'ctx> {
     /// Installed plugin tags for the project being compiled, keyed by
     /// lowercased tag because dispatch folds case.
     plugins: HashMap<String, PluginTarget>,
+    /// Set when this program is built as a plugin binary (`rho.list`
+    /// `plugins: true`). `main` serves protocol v1 instead of just returning.
+    plugin_server: Option<PluginServer>,
     /// Set once a call lowers to the plugin runtime, so the link step knows the
     /// plugin host object is required.
     uses_plugins: bool,
@@ -157,6 +160,14 @@ pub struct Codegen<'ctx> {
     last_tail_self_call: Option<inkwell::values::InstructionValue<'ctx>>,
 }
 
+/// Identity and exports a plugin-mode build bakes into its `main`.
+#[derive(Debug, Clone)]
+pub struct PluginServer {
+    pub tag: String,
+    pub version: String,
+    pub functions: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReprKind {
     Num,
@@ -211,6 +222,7 @@ mod core;
 mod expr_control;
 mod expr_calls;
 mod exprs;
+mod plugin_server;
 mod program;
 mod runtime;
 mod shim_runtime;

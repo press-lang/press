@@ -37,12 +37,16 @@ mod bridge;
 mod bridge_scripts;
 #[cfg(unix)]
 mod plugin;
+#[cfg(unix)]
+mod plugin_server;
 mod sys;
 mod value;
 #[cfg(unix)]
 mod wire;
 
 pub use value::{press_u32, press_val};
+#[cfg(unix)]
+pub use plugin_server::{press_plugin_serve, PressPluginExport};
 
 #[cfg(unix)]
 use plugin::{lookup_or_open, start, wait_for, NEXT_CALL_ID};

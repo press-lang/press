@@ -35,6 +35,9 @@ pub const MANIFEST_VERSION: u64 = 1;
 pub const PROTOCOL_VERSION: u16 = 1;
 /// Name of the manifest file inside a plugin directory.
 pub const MANIFEST_FILE: &str = "plugin.json";
+/// Extension of a built plugin binary. The file can be installed by itself
+/// because its manifest is embedded at the end of the file.
+pub const PLUGIN_EXTENSION: &str = ".Rhoplugin";
 /// Tracked project file recording which plugin version a build must use.
 pub const LOCK_FILE: &str = "press-plugins.json";
 

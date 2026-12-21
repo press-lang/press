@@ -204,6 +204,7 @@ impl<'ctx> Codegen<'ctx> {
             uses_plugins: false,
             declared_functions: Vec::new(),
             plugins: HashMap::new(),
+            plugin_server: None,
             shim_table,
             shim_resolve,
             foreign_calls: calls_global,

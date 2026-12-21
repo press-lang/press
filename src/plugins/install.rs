@@ -29,24 +29,53 @@ pub struct InstallPlan {
     pub replaces: bool,
 }
 
-/// Resolve a path that may be a plugin directory or a `plugin.json` file.
+/// True when the path is a built plugin binary (`.Rhoplugin`).
+pub fn is_plugin_binary(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("Rhoplugin")
+}
+
+fn find_plugin_binary(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_plugin_binary(p))
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+/// Resolve a path that may be a plugin directory, a `plugin.json` file, or a
+/// built `.Rhoplugin` binary.
 pub fn locate_manifest(path: &Path) -> Result<InstallSource, String> {
     if path.is_dir() {
         let manifest_path = path.join(MANIFEST_FILE);
-        if !manifest_path.is_file() {
-            return Err(format!("no {} found in {}", MANIFEST_FILE, display(path)));
+        if manifest_path.is_file() {
+            return Ok(InstallSource {
+                directory: path.to_path_buf(),
+                manifest_path,
+            });
         }
-        return Ok(InstallSource {
-            directory: path.to_path_buf(),
-            manifest_path,
-        });
+        if let Some(binary) = find_plugin_binary(path) {
+            return Ok(InstallSource {
+                directory: path.to_path_buf(),
+                manifest_path: binary,
+            });
+        }
+        return Err(format!(
+            "no {} or *{PLUGIN_EXTENSION} found in {}",
+            MANIFEST_FILE,
+            display(path)
+        ));
     }
     if !path.is_file() {
         return Err(format!("no plugin found at {}", display(path)));
     }
-    if path.file_name().and_then(|n| n.to_str()) != Some(MANIFEST_FILE) {
+    let is_manifest = path.file_name().and_then(|n| n.to_str()) == Some(MANIFEST_FILE);
+    let is_binary = is_plugin_binary(path);
+    if !is_manifest && !is_binary {
         return Err(format!(
-            "{} is not a {MANIFEST_FILE} file; pass the directory holding it",
+            "{} is not a {MANIFEST_FILE} or *{PLUGIN_EXTENSION} file",
             display(path)
         ));
     }
@@ -65,12 +94,21 @@ pub fn locate_manifest(path: &Path) -> Result<InstallSource, String> {
 /// is run; this is also what the plugin manager reports.
 pub fn plan_install(store: &EnvironmentStore, path: &Path) -> Result<InstallPlan, String> {
     let source = locate_manifest(path)?;
-    let text = fs::read_to_string(&source.manifest_path)
-        .map_err(|e| format!("failed to read {}: {}", display(&source.manifest_path), e))?;
-    let manifest = PluginManifest::parse(&text, &source.manifest_path)?;
+    let embedded = is_plugin_binary(&source.manifest_path);
+    let manifest = if embedded {
+        read_embedded_manifest(&source.manifest_path)?
+    } else {
+        let text = fs::read_to_string(&source.manifest_path)
+            .map_err(|e| format!("failed to read {}: {}", display(&source.manifest_path), e))?;
+        PluginManifest::parse(&text, &source.manifest_path)?
+    };
 
-    let exe = source.directory.join(&manifest.executable);
-    let needs_build = !exe.is_file();
+    let exe = if embedded {
+        source.manifest_path.clone()
+    } else {
+        source.directory.join(&manifest.executable)
+    };
+    let needs_build = !embedded && !exe.is_file();
     if needs_build && manifest.build_command.is_none() {
         return Err(format!(
             "plugin {}: executable {} is missing from {} and the manifest declares no \

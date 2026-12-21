@@ -19,6 +19,69 @@ pub(super) fn default_timeout() -> String {
     TIMEOUT_DEFAULT.to_string()
 }
 
+/// Magic footer of a `.Rhoplugin` binary. The file ends with the manifest
+/// JSON, its length as a little-endian `u64`, and this magic.
+const EMBEDDED_MANIFEST_MAGIC: &[u8; 10] = b"RHOPLUGIN1";
+
+/// Append `manifest` to a built plugin binary so the file can be installed
+/// without a separate `plugin.json`.
+pub fn embed_manifest(path: &Path, manifest: &PluginManifest) -> Result<(), String> {
+    use std::io::Write;
+    let json = manifest.to_json();
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("cannot open {} to embed the manifest: {e}", display(path)))?;
+    file.write_all(json.as_bytes())
+        .and_then(|_| file.write_all(&(json.len() as u64).to_le_bytes()))
+        .and_then(|_| file.write_all(EMBEDDED_MANIFEST_MAGIC))
+        .map_err(|e| format!("cannot embed the manifest in {}: {e}", display(path)))?;
+    Ok(())
+}
+
+/// Read the manifest embedded in a `.Rhoplugin` binary.
+pub fn read_embedded_manifest(path: &Path) -> Result<PluginManifest, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("failed to read {}: {e}", display(path)))?;
+    let total = file
+        .metadata()
+        .map_err(|e| format!("failed to read {}: {e}", display(path)))?
+        .len();
+    let footer_len = 8 + EMBEDDED_MANIFEST_MAGIC.len() as u64;
+    if total < footer_len {
+        return Err(format!(
+            "{} is not a valid {} file (too small for an embedded manifest)",
+            display(path),
+            PLUGIN_EXTENSION.trim_start_matches('.')
+        ));
+    }
+    file.seek(SeekFrom::End(-(footer_len as i64)))
+        .map_err(|e| format!("failed to read {}: {e}", display(path)))?;
+    let mut footer = [0u8; 18];
+    file.read_exact(&mut footer)
+        .map_err(|e| format!("failed to read {}: {e}", display(path)))?;
+    if &footer[8..] != EMBEDDED_MANIFEST_MAGIC {
+        return Err(format!(
+            "{} has no embedded plugin manifest; rebuild it with `rho build`",
+            display(path)
+        ));
+    }
+    let json_len = u64::from_le_bytes(footer[..8].try_into().expect("8 bytes"));
+    if json_len == 0 || json_len > total - footer_len {
+        return Err(format!("{} has a corrupt embedded manifest", display(path)));
+    }
+    let json_start = total - footer_len - json_len;
+    file.seek(SeekFrom::Start(json_start))
+        .map_err(|e| format!("failed to read {}: {e}", display(path)))?;
+    let mut json = vec![0u8; json_len as usize];
+    file.read_exact(&mut json)
+        .map_err(|e| format!("failed to read {}: {e}", display(path)))?;
+    let text = String::from_utf8(json)
+        .map_err(|e| format!("{} has a non-UTF-8 embedded manifest: {e}", display(path)))?;
+    PluginManifest::parse(&text, path)
+}
+
 /// The declarative half of a plugin: `plugin.json`.
 ///
 /// Unknown fields are rejected rather than ignored, so a manifest written for a

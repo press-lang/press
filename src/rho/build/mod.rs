@@ -340,6 +340,7 @@ pub(super) fn run_build(
         codegen_units,
         arc,
         debug,
+        list.plugins,
     )
 }
 

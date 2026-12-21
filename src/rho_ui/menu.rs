@@ -254,7 +254,9 @@ pub(super) fn find_build_projects() -> Vec<PathBuf> {
 }
 
 pub(super) fn is_plugin_marker(name: &OsStr) -> bool {
-    name.to_str() == Some("plugin.json")
+    name.to_str().is_some_and(|n| {
+        n == "plugin.json" || n.ends_with(press::plugins::PLUGIN_EXTENSION)
+    })
 }
 
 pub(super) fn skip_search_dir(name: &OsStr) -> bool {
@@ -309,7 +311,7 @@ pub(super) const PROJECTS: SearchLabels = SearchLabels {
 pub(super) const PLUGINS: SearchLabels = SearchLabels {
     noun: "plugin",
     heading: " plugins ",
-    marker: "plugin.json",
+    marker: "plugin.json or .Rhoplugin",
 };
 
 pub(super) struct ProjectSearch {

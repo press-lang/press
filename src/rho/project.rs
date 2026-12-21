@@ -202,6 +202,7 @@ pub(super) fn write_rho_list(root: &Path, entries: &[RhoEntry]) -> Result<RhoLis
         list.binary = existing.binary;
         list.runtimes = existing.runtimes;
         list.bridge = existing.bridge;
+        list.plugins = existing.plugins;
     }
     for e in entries {
         list.add(e.language.clone(), e.library.clone(), e.command.clone());

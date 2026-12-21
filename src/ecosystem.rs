@@ -478,6 +478,7 @@ pub struct RhoList {
     /// the executable is named `press`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary: Option<String>,
+    #[serde(default)]
     pub languages: std::collections::BTreeMap<String, Vec<RhoEntry>>,
     /// Runtime pins keyed by language. `rho build` reads this on every build
     /// and keeps user edits when it rewrites `rho.list`.
@@ -486,6 +487,12 @@ pub struct RhoList {
     /// `language:library` entries that force the native-package host bridge.
     #[serde(default)]
     pub bridge: Vec<String>,
+    /// When true, `rho build` builds the program as an installable plugin
+    /// binary that speaks the plugin protocol, and writes `plugin.json` when
+    /// the project does not have one. `rho build` keeps this field when it
+    /// rewrites the file.
+    #[serde(default)]
+    pub plugins: bool,
 }
 
 impl RhoList {
@@ -495,6 +502,7 @@ impl RhoList {
             languages: std::collections::BTreeMap::new(),
             runtimes: std::collections::BTreeMap::new(),
             bridge: Vec::new(),
+            plugins: false,
         }
     }
 

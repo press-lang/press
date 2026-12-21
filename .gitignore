@@ -31,7 +31,10 @@ press.o
 press.s
 press_bin
 press_plugins_gen.c
+press_plugins_gen.rs
 press_rt.c
+# Built plugin binaries (`rho.list` `"plugins": true`)
+*.Rhoplugin
 # press_rt object staged by `rho build` into the project directory (ARC is
 # forced, so every build now links press_rt and leaves press_rt.*.o behind);
 # and the temporary cargo target dir for staged press_rt builds.

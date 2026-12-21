@@ -52,6 +52,11 @@ impl Buf {
         }
         true
     }
+    pub(crate) fn put_u16(&mut self, v: u16) {
+        if self.reserve(2) {
+            self.data.extend_from_slice(&v.to_be_bytes());
+        }
+    }
     pub(crate) fn put_u8(&mut self, v: u8) {
         if self.reserve(1) {
             self.data.push(v);

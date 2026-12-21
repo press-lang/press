@@ -107,11 +107,16 @@ impl<'ctx> Codegen<'ctx> {
                 self.compile_expr(expr)?;
             }
         }
+        let exit_code = if let Some(server) = self.plugin_server.clone() {
+            self.compile_plugin_server_entry(&server)?
+        } else {
+            self.i32.const_int(0, false)
+        };
         let mainexit = self.ctx.append_basic_block(main.clone(), "mainexit");
         self.builder.build_unconditional_branch(mainexit).unwrap();
         self.builder.position_at_end(mainexit);
         self.builder
-            .build_return(Some(&self.i32.const_int(0, false).as_basic_value_enum()))
+            .build_return(Some(&exit_code.as_basic_value_enum()))
             .ok();
         self.entry_block = None;
         Ok(())
