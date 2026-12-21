@@ -1,5 +1,7 @@
 key = "cpp"
 name = "C++"
+builtin_check = "case {lib} in std|pthread) exit 0;; *) exit 1;; esac"
+install = "cd {sandbox} && p={lib}; for c in "$p" "lib${p}-dev" "lib${p}1g-dev" "lib${p}0-dev"; do if apt-cache show "$c" >/dev/null 2>&1; then p="$c"; break; fi; done; apt-cache show "$p" >/dev/null 2>&1 || exit 1; apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances "$p" | awk '/^[^ ]/{print $1}' | grep -v '^<' | sort -u > .press_pkgs; while read x; do apt-get download "$x" >/dev/null 2>&1 || true; done < .press_pkgs; for f in *.deb; do [ -e "$f" ] || continue; dpkg-deb -x "$f" .; rm -f "$f"; done; rm -f .press_pkgs; test -n "$(find . -name 'lib*.so*' -print -quit)""
 tool = "which g++ || which clang++"
 pkg_apt = "g++"
 pkg_dnf = "gcc-c++"

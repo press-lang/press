@@ -1,6 +1,8 @@
 key = "php"
 name = "PHP"
 manager = "composer"
+builtin_check = "case {lib} in strings|math|json|filesystem|datetime) exit 0;; *) exit 1;; esac"
+install = "cd {sandbox} && { test -f composer.json || composer init --no-interaction --name press/env; } && composer require --no-interaction --working-dir={sandbox} {lib}"
 tool = "which composer"
 pkg_apt = "composer"
 pkg_dnf = "composer"

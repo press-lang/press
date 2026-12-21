@@ -2,6 +2,7 @@ key = "ruby"
 name = "Ruby"
 aliases = ["rb", "ruby3", "mri"]
 manager = "gem"
+builtin_check = "ruby -e 'require "{lib}"' 2>/dev/null"
 install = "gem install --install-dir {sandbox} --no-document {lib}"
 tool = "ruby --version"
 pkg_apt = "ruby ruby-dev"

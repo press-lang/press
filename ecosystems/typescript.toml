@@ -1,6 +1,7 @@
 key = "typescript"
 name = "TypeScript"
 manager = "npm"
+builtin_check = "node -e 'process.exit(require("module").builtinModules.includes("{lib}")?0:1)' 2>/dev/null"
 install = "npm install --prefix {sandbox} --save-dev {lib}"
 tool = "npm --version"
 pkg_apt = "nodejs npm"

@@ -184,19 +184,26 @@ public class PressBridge {
         return i >= 0 ? n.substring(i + 1) : n;
     }
 
-    static List<String> classCandidates(String library, ClassLoader loader, Path root) {
+    static List<String> classCandidates(String library, String explicitClass, ClassLoader loader, Path root) {
         LinkedHashSet<String> out = new LinkedHashSet<>();
+        LinkedHashSet<String> wanted = new LinkedHashSet<>();
+        if (explicitClass != null && !explicitClass.isEmpty()) {
+            wanted.add(simpleName(explicitClass).toLowerCase(Locale.ROOT));
+        }
         if (library != null && !library.isEmpty()) {
+            String[] parts = library.split("/");
+            String artifact = parts.length >= 2 ? parts[parts.length - 2] : parts[0];
+            wanted.add(simpleName(artifact.replace('-', '_')).toLowerCase(Locale.ROOT));
+            wanted.add(simpleName(library.replace('-', '_')).toLowerCase(Locale.ROOT));
             out.add(library);
             out.add(library.replace('-', '_'));
             String camel = "";
-            for (String part : library.split("[-_.]")) {
+            for (String part : artifact.split("[-_.]")) {
                 if (!part.isEmpty()) camel += Character.toUpperCase(part.charAt(0)) + part.substring(1);
             }
             out.add(camel);
-            out.add(library.substring(0, 1).toUpperCase() + library.substring(1));
+            out.add(artifact.substring(0, 1).toUpperCase() + artifact.substring(1));
         }
-        String wanted = library == null ? "" : simpleName(library.replace('-', '_')).toLowerCase(Locale.ROOT);
         try {
             Files.walk(root, 8).forEach(p -> {
                 String name = p.getFileName() == null ? "" : p.getFileName().toString();
@@ -204,7 +211,7 @@ public class PressBridge {
                 if (Files.isRegularFile(p) && name.endsWith(".class")) {
                     String rel = root.relativize(p).toString().replace(File.separatorChar, '.');
                     rel = rel.substring(0, rel.length() - 6);
-                    if (simpleName(rel).toLowerCase(Locale.ROOT).equals(wanted)) out.add(rel);
+                    if (wanted.contains(simpleName(rel).toLowerCase(Locale.ROOT))) out.add(rel);
                 } else if (Files.isRegularFile(p) && name.endsWith(".jar")) {
                     try (java.util.jar.JarFile jar = new java.util.jar.JarFile(p.toFile())) {
                         Enumeration<java.util.jar.JarEntry> en = jar.entries();
@@ -212,7 +219,8 @@ public class PressBridge {
                             String e = en.nextElement().getName();
                             if (!e.endsWith(".class")) continue;
                             String rel = e.substring(0, e.length() - 6).replace('/', '.');
-                            if (simpleName(rel).toLowerCase(Locale.ROOT).equals(wanted)) out.add(rel);
+                            if (rel.contains("$")) continue;
+                            if (wanted.contains(simpleName(rel).toLowerCase(Locale.ROOT))) out.add(rel);
                         }
                     } catch (Exception ignored) {}
                 }
@@ -256,20 +264,27 @@ public class PressBridge {
         throw new RuntimeException("cannot convert argument to " + target.getName());
     }
 
-    static Object invoke(Class<?> cls, String method, List<Object> args, ClassLoader loader) throws Exception {
-        Method best = null;
-        for (Method m : cls.getMethods()) {
-            if (!m.getName().equals(method)) continue;
-            if (m.getParameterCount() != args.size()) continue;
-            if (!Modifier.isStatic(m.getModifiers())) continue;
-            best = m;
-            break;
+    static Exception unwrap(Exception e) {
+        if (e instanceof InvocationTargetException && e.getCause() instanceof Exception) {
+            return (Exception) e.getCause();
         }
-        if (best != null) {
-            Object[] converted = new Object[args.size()];
-            Class<?>[] types = best.getParameterTypes();
-            for (int i = 0; i < args.size(); i++) converted[i] = convert(args.get(i), types[i]);
-            return best.invoke(null, converted);
+        return e;
+    }
+
+    static Object invoke(Class<?> cls, String method, List<Object> args, ClassLoader loader) throws Exception {
+        Exception last = null;
+        // Public static methods, trying every overload with the right arity.
+        for (Method m : cls.getMethods()) {
+            if (!m.getName().equals(method) || m.getParameterCount() != args.size()) continue;
+            if (!Modifier.isStatic(m.getModifiers())) continue;
+            try {
+                Object[] converted = new Object[args.size()];
+                Class<?>[] types = m.getParameterTypes();
+                for (int i = 0; i < args.size(); i++) converted[i] = convert(args.get(i), types[i]);
+                return m.invoke(null, converted);
+            } catch (Exception e) {
+                last = unwrap(e);
+            }
         }
         // Kotlin object: ClassName.INSTANCE.method(...)
         try {
@@ -277,12 +292,19 @@ public class PressBridge {
             Object obj = inst.get(null);
             for (Method m : cls.getMethods()) {
                 if (!m.getName().equals(method) || m.getParameterCount() != args.size()) continue;
-                Object[] converted = new Object[args.size()];
-                Class<?>[] types = m.getParameterTypes();
-                for (int i = 0; i < args.size(); i++) converted[i] = convert(args.get(i), types[i]);
-                return m.invoke(obj, converted);
+                if (Modifier.isStatic(m.getModifiers())) continue;
+                try {
+                    Object[] converted = new Object[args.size()];
+                    Class<?>[] types = m.getParameterTypes();
+                    for (int i = 0; i < args.size(); i++) converted[i] = convert(args.get(i), types[i]);
+                    return m.invoke(obj, converted);
+                } catch (Exception e) {
+                    last = unwrap(e);
+                }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            if (last == null) last = unwrap(e);
+        }
         // Instance method with a no-argument constructor.
         try {
             Constructor<?> ctor = cls.getDeclaredConstructor();
@@ -290,12 +312,19 @@ public class PressBridge {
             Object obj = ctor.newInstance();
             for (Method m : cls.getMethods()) {
                 if (!m.getName().equals(method) || m.getParameterCount() != args.size()) continue;
-                Object[] converted = new Object[args.size()];
-                Class<?>[] types = m.getParameterTypes();
-                for (int i = 0; i < args.size(); i++) converted[i] = convert(args.get(i), types[i]);
-                return m.invoke(obj, converted);
+                try {
+                    Object[] converted = new Object[args.size()];
+                    Class<?>[] types = m.getParameterTypes();
+                    for (int i = 0; i < args.size(); i++) converted[i] = convert(args.get(i), types[i]);
+                    return m.invoke(obj, converted);
+                } catch (Exception e) {
+                    last = unwrap(e);
+                }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            if (last == null) last = unwrap(e);
+        }
+        if (last != null) throw last;
         throw new RuntimeException("cannot resolve " + method + " in " + cls.getName());
     }
 
@@ -330,7 +359,7 @@ public class PressBridge {
                         candidates.add(library + "." + explicitClass);
                     }
                 }
-                candidates.addAll(classCandidates(library, loader, root));
+                candidates.addAll(classCandidates(library, explicitClass, loader, root));
                 Object result = null;
                 Exception last = null;
                 for (String name : candidates) {

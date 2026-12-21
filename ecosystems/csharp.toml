@@ -1,6 +1,8 @@
 key = "csharp"
 name = "C#"
 manager = "dotnet"
+builtin_check = "case {lib} in System|System.*) exit 0;; *) exit 1;; esac"
+install = "cd {sandbox} && { test -f press.csproj || dotnet new console -n press -o . --force --no-restore; } && DOTNET_CLI_HOME={sandbox}/.dotnet NUGET_PACKAGES={sandbox}/nuget dotnet add press.csproj package {lib}"
 tool = "which dotnet"
 pkg_apt = "dotnet-sdk-10.0"
 pkg_dnf = "dotnet-sdk-8.0"

@@ -110,7 +110,29 @@ fn library_roots(root: &Path, library: &str, exts: &[&str]) -> Vec<PathBuf> {
                 continue;
             }
             if path.is_dir() {
-                if wanted.iter().any(|w| w == &name) {
+                let rel_norm = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let module_cache_hit = library.contains('/')
+                    && (rel_norm.starts_with(&format!("{}@", library))
+                        || rel_norm.contains(&format!("/{}@", library)));
+                let path_hit = library.contains('/')
+                    && (rel_norm == library
+                        || rel_norm.ends_with(&format!("/{}", library)));
+                let crate_version_hit = wanted.iter().any(|w| {
+                    name.strip_prefix(w)
+                        .and_then(|rest| rest.strip_prefix('-'))
+                        .is_some_and(|rest| {
+                            rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+                        })
+                });
+                if wanted.iter().any(|w| w == &name)
+                    || module_cache_hit
+                    || path_hit
+                    || crate_version_hit
+                {
                     hits.push(path);
                 } else {
                     pending.push((path, depth + 1));
@@ -201,6 +223,22 @@ fn library_source_files(language: &str, root: &Path, library: &str) -> Vec<PathB
                     }
                     pending.push(path);
                 } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    // The C# host loader is written to Program.cs in the
+                    // sandbox root; it is not part of any stolen library.
+                    if language == "csharp"
+                        && path.file_name().and_then(|n| n.to_str()) == Some("Program.cs")
+                        && path.parent() == Some(root)
+                    {
+                        continue;
+                    }
+                    if language == "go"
+                        && path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.ends_with("_test.go"))
+                    {
+                        continue;
+                    }
                     if exts.contains(&ext.to_ascii_lowercase().as_str()) {
                         files.push(path);
                     }
@@ -238,10 +276,27 @@ fn member_signature(language: &str, line: &str) -> Option<(String, String)> {
             .or_else(|| line.strip_prefix("async fn "))
             .or_else(|| line.strip_prefix("fn "))?,
         "go" => line.strip_prefix("func ")?,
-        "php" => line.strip_prefix("function ")?,
+        "php" => {
+            let mut rest = line;
+            loop {
+                let next = rest
+                    .strip_prefix("public ")
+                    .or_else(|| rest.strip_prefix("protected "))
+                    .or_else(|| rest.strip_prefix("private "))
+                    .or_else(|| rest.strip_prefix("static "))
+                    .or_else(|| rest.strip_prefix("final "))
+                    .or_else(|| rest.strip_prefix("abstract "));
+                match next {
+                    Some(stripped) => rest = stripped.trim_start(),
+                    None => break,
+                }
+            }
+            rest.strip_prefix("function ")?
+        }
         "java" | "kotlin" | "c" | "cpp" | "csharp" | "swift" => {
+            let allow_prototype = language == "c" || language == "cpp";
             if !line.contains('(')
-                || line.ends_with(';')
+                || (!allow_prototype && line.ends_with(';'))
                 || line.starts_with("//")
                 || line.starts_with('#')
                 || line.starts_with("if ")
@@ -257,11 +312,16 @@ fn member_signature(language: &str, line: &str) -> Option<(String, String)> {
                 .strip_prefix("function ")
                 .or_else(|| before.strip_prefix("func "))
                 .unwrap_or(before);
-            let name = before
+            let after_func = before
+                .find("func ")
+                .map(|idx| &before[idx + 5..])
+                .unwrap_or(before);
+            let name = after_func
                 .split_whitespace()
-                .last()
-                .unwrap_or("")
+                .next()
+                .unwrap_or(before)
                 .trim_start_matches("fn");
+            let name = name.split('<').next().unwrap_or(name);
             let open = line.find('(')?;
             let after = &line[open + 1..];
             let mut depth = 0i32;
@@ -285,15 +345,14 @@ fn member_signature(language: &str, line: &str) -> Option<(String, String)> {
     };
     let open = rest.find('(')?;
     let before = rest[..open].trim();
-    if language == "ruby" {
-        let name = before.split([' ', ';']).next().unwrap_or("");
-        return Some((name.to_string(), String::new()));
-    }
-    let name = if matches!(language, "go") {
-        before.split_whitespace().last().unwrap_or(before)
+    let raw_name = if language == "ruby" {
+        before.split([' ', ';']).next().unwrap_or("")
     } else {
         before.split_whitespace().last().unwrap_or(before)
     };
+    // Drop a module/table/receiver qualifier (`M.greet`, `T.method`) so the
+    // scanned member is the callable name the bridge loader looks up.
+    let name = raw_name.rsplit('.').next().unwrap_or(raw_name);
     let after = &rest[open + 1..];
     let mut depth = 0i32;
     let mut end = after.len();
@@ -358,7 +417,13 @@ impl HostBridge {
             .ok_or_else(|| format!("bridge: no host interpreter for {language}"))?;
         let mut command = Command::new(program);
         command.args(flags);
-        if let Some(ext) = bridge_loader_extension(language) {
+        if language == "csharp" {
+            // `dotnet run` builds the sandbox project; put the loader at its
+            // Program.cs entry point so package references apply.
+            let file = sandbox.join("Program.cs");
+            std::fs::write(&file, &script)
+                .map_err(|e| format!("bridge: cannot write loader script: {e}"))?;
+        } else if let Some(ext) = bridge_loader_extension(language) {
             let dir = std::env::temp_dir().join(format!("press-bridge-{}-{}", std::process::id(), language));
             std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("bridge: cannot create loader dir: {e}"))?;
@@ -482,7 +547,7 @@ pub fn support_symbol(language: &str, library: &str) -> String {
 
 fn params_arity(params: &str) -> usize {
     let p = params.trim();
-    if p.is_empty() {
+    if p.is_empty() || p == "void" {
         return 0;
     }
     let mut depth = 0i32;

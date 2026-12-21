@@ -64,6 +64,93 @@ pub fn collect_auto_members_from_text(
     Ok(out)
 }
 
+/// Return every call spelling and argument count found in `text`, including
+/// explicit `@lang` foreign calls. `rho build` uses this to register the call
+/// spellings in a library's bridge descriptor.
+pub fn collect_call_spellings_from_text(text: &str) -> Result<Vec<(String, usize)>, String> {
+    let exprs = parse_statements(text)?;
+    let mut out = Vec::new();
+    for expr in &exprs {
+        collect_call_spellings(expr, &mut out);
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+fn collect_call_spellings(expr: &Expr, out: &mut Vec<(String, usize)>) {
+    match expr {
+        Expr::FunctionCall(name, args) => {
+            out.push((name.clone(), args.len().min(2)));
+            for a in args {
+                collect_call_spellings(a, out);
+            }
+        }
+        Expr::ForeignCall { function, args, .. } => {
+            out.push((function.clone(), args.len().min(2)));
+            for a in args {
+                collect_call_spellings(a, out);
+            }
+        }
+        Expr::FunctionDef(_, _, body) | Expr::TaggedFunctionDef { body, .. } => {
+            collect_call_spellings(body, out)
+        }
+        Expr::Let { bindings, body } => {
+            for b in bindings {
+                if let Some(v) = &b.default {
+                    collect_call_spellings(v, out);
+                }
+            }
+            collect_call_spellings(body, out);
+        }
+        Expr::IfCond(c, t, e) => {
+            collect_call_spellings(c, out);
+            collect_call_spellings(t, out);
+            if let Some(e) = e {
+                collect_call_spellings(e, out);
+            }
+        }
+        Expr::Loop { condition, body } => {
+            collect_call_spellings(condition, out);
+            collect_call_spellings(body, out);
+        }
+        Expr::Try { body, handler } => {
+            collect_call_spellings(body, out);
+            collect_call_spellings(handler, out);
+        }
+        Expr::Block(items) => {
+            for item in items {
+                collect_call_spellings(item, out);
+            }
+        }
+        Expr::Object(pairs) => {
+            for (_, v) in pairs {
+                collect_call_spellings(v, out);
+            }
+        }
+        Expr::Neg(e) | Expr::Return(e) | Expr::Update { value: e, .. } => {
+            collect_call_spellings(e, out)
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            collect_call_spellings(left, out);
+            collect_call_spellings(right, out);
+        }
+        Expr::Import { functions, .. } => {
+            for f in functions.values() {
+                collect_call_spellings(&f.body, out);
+            }
+        }
+        Expr::Use { .. }
+        | Expr::Steal { .. }
+        | Expr::TagDef(_)
+        | Expr::Number(_)
+        | Expr::String(_)
+        | Expr::Boolean(_)
+        | Expr::Null
+        | Expr::Variable(_) => {}
+    }
+}
+
 /// Go-only compatibility wrapper for `collect_auto_members_from_text`.
 pub fn collect_auto_go_members_from_text(text: &str) -> Result<Vec<(String, String)>, String> {
     Ok(collect_auto_members_from_text(text)?
@@ -445,9 +532,11 @@ fn walk_bridge_need(
             }
         }
         Expr::FunctionCall(name, args) => {
-            if has_auto
-                && !GUEST_BUILTINS.contains(&name.as_str())
-                && crate::auto_steal::module_for_call_in_language(language, name).is_some()
+            if !GUEST_BUILTINS.contains(&name.as_str())
+                && (name.contains('.')
+                    || (has_auto
+                        && crate::auto_steal::module_for_call_in_language(language, name)
+                            .is_some()))
             {
                 *needs = true;
                 return;

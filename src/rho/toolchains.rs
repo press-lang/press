@@ -92,6 +92,7 @@ fn toolchain_dirs(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Opt
     }
     let mut libs = Vec::new();
     for rel in [
+        "usr/lib/swift/linux",
         "usr/lib/x86_64-linux-gnu",
         "lib/x86_64-linux-gnu",
         "usr/lib/aarch64-linux-gnu",
@@ -179,6 +180,9 @@ fn apply_toolchain_env(store: &EnvironmentStore, language: &str) {
         return;
     }
     ensure_tool_aliases(&root, language);
+    if let Some(scan_dir) = repair_toolchain_paths(&root, language) {
+        std::env::set_var("PHP_INI_SCAN_DIR", scan_dir);
+    }
     let (bins, libs, ruby_libs, java_home) = toolchain_dirs(&root);
     prepend_env_paths("PATH", &bins);
     prepend_env_paths("LD_LIBRARY_PATH", &libs);
@@ -320,6 +324,164 @@ fn install_toolchain_into_sandbox(
     ensure_tool_aliases(&root, &def.key);
     fs::write(&ready, packages).map_err(|e| format!("cannot write {}: {}", ready.display(), e))?;
     Ok(true)
+}
+
+/// Fix paths baked into extracted distro packages. Debian's Composer package
+/// hard-codes `/usr/share/php` and `#!/usr/bin/php`; inside the sandbox
+/// toolchain those paths must point at the toolchain root instead.
+fn repair_toolchain_paths(root: &Path, language: &str) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let prefix = canonical.display().to_string();
+    if language == "lua" {
+        // Debian's lua-any/luarocks wrappers call /usr/bin/lua* directly.
+        let bin = root.join("usr/bin");
+        if let Ok(entries) = fs::read_dir(&bin) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                if text.contains("/usr/bin/lua") {
+                    let bytes = text.as_bytes();
+                    let marker = "/usr/bin/lua";
+                    let mut out = String::with_capacity(text.len() + prefix.len());
+                    let mut i = 0usize;
+                    while let Some(rel) = text[i..].find(marker) {
+                        let abs = i + rel;
+                        let mut start = abs;
+                        while start > 0 {
+                            let c = bytes[start - 1];
+                            if c.is_ascii_whitespace()
+                                || matches!(c, b'\'' | b'"' | b'=' | b'(' | b';' | b'`')
+                            {
+                                break;
+                            }
+                            start -= 1;
+                        }
+                        out.push_str(&text[i..start]);
+                        out.push_str(&prefix);
+                        out.push_str(marker);
+                        i = abs + marker.len();
+                    }
+                    out.push_str(&text[i..]);
+                    let _ = fs::write(&path, out);
+                }
+            }
+        }
+        // Prefer the bundled Lua 5.4 interpreter for luarocks wrappers and
+        // point Lua's module search paths at the toolchain share/lib trees.
+        let lua_any = bin.join("lua-any");
+        let _ = fs::write(
+            &lua_any,
+            format!("#!/bin/bash\nexec {prefix}/usr/bin/lua5.4 \"$@\"\n"),
+        );
+        std::env::set_var(
+            "LUA_PATH",
+            format!(
+                "{p}/usr/share/lua/5.4/?.lua;{p}/usr/share/lua/5.4/?/init.lua;{p}/usr/local/share/lua/5.4/?.lua;{p}/usr/local/share/lua/5.4/?/init.lua;;",
+                p = prefix
+            ),
+        );
+        std::env::set_var(
+            "LUA_CPATH",
+            format!(
+                "{p}/usr/lib/x86_64-linux-gnu/lua/5.4/?.so;{p}/usr/lib/lua/5.4/?.so;{p}/usr/local/lib/lua/5.4/?.so;;",
+                p = prefix
+            ),
+        );
+        return None;
+    }
+    if language != "php" {
+        return None;
+    }
+    let composer = root.join("usr/bin/composer");
+    if let Ok(text) = fs::read_to_string(&composer) {
+        let fixed = text.replacen("#!/usr/bin/php", "#!/usr/bin/env php", 1);
+        if fixed != text {
+            let _ = fs::write(&composer, fixed);
+        }
+    }
+    let share = root.join("usr/share/php");
+    let mut pending = vec![share];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("php") {
+                let Ok(text) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                if !text.contains("/usr/share/php") {
+                    continue;
+                }
+                let bytes = text.as_bytes();
+                let mut out = String::with_capacity(text.len() + prefix.len());
+                let mut i = 0usize;
+                while let Some(rel) = text[i..].find("/usr/share/php") {
+                    let abs = i + rel;
+                    let mut start = abs;
+                    while start > 0 {
+                        let c = bytes[start - 1];
+                        if c == b'\'' || c == b'"' || c == b' ' || c == b'=' || c == b'(' {
+                            break;
+                        }
+                        start -= 1;
+                    }
+                    out.push_str(&text[i..start]);
+                    out.push_str(&prefix);
+                    out.push_str("/usr/share/php");
+                    i = abs + "/usr/share/php".len();
+                }
+                out.push_str(&text[i..]);
+                if out != text {
+                    let _ = fs::write(&path, out);
+                }
+            }
+        }
+    }
+    // Enable the bundled PHP extensions with paths inside the toolchain.
+    let mut ext_dir: Option<PathBuf> = None;
+    if let Ok(entries) = fs::read_dir(canonical.join("usr/lib/php")) {
+        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        ext_dir = dirs
+            .into_iter()
+            .find(|d| d.is_dir() && d.join("mbstring.so").is_file());
+    }
+    let mut scan_dir: Option<PathBuf> = None;
+    if let Some(ext_dir) = ext_dir {
+        let mut etc = canonical.join("etc/php");
+        if let Ok(entries) = fs::read_dir(&etc) {
+            let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            versions.sort();
+            if let Some(v) = versions
+                .iter()
+                .rev()
+                .find(|p| p.join("cli").is_dir())
+            {
+                etc = v.join("cli/conf.d");
+            }
+        } else {
+            etc = canonical.join("etc/php/cli/conf.d");
+        }
+        if fs::create_dir_all(&etc).is_ok() {
+            let ini = format!(
+                "extension_dir={}\nextension=iconv.so\nextension=mbstring.so\nextension=intl.so\nextension=phar.so\nextension=tokenizer.so\nextension=fileinfo.so\nextension=posix.so\nextension=ctype.so\n",
+                ext_dir.display()
+            );
+            let ini_path = etc.join("99-press.ini");
+            let _ = fs::write(&ini_path, ini);
+            scan_dir = Some(etc);
+        }
+    }
+    scan_dir
 }
 
 /// Create the command names the bridge expects when a package only installs

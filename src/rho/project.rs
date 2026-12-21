@@ -121,6 +121,10 @@ pub(super) fn write_press_index(root: &Path, entries: &[RhoEntry]) -> Result<(),
         fs::create_dir_all(&lang_dir)
             .map_err(|e| format!("failed to create {}: {e}", lang_dir.display()))?;
         let path = lang_dir.join(format!("{}.json", e.library));
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
         let auto_map = auto_members
             .get(&(e.language.clone(), e.library.clone()))
             .cloned()
@@ -180,6 +184,10 @@ pub(super) fn fill_press_index_members(
                 fs::create_dir_all(&lang_dir)
                     .map_err(|e| format!("failed to create {}: {e}", lang_dir.display()))?;
                 let path = lang_dir.join(format!("{}.json", entry.library));
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+                }
                 let existing = fs::read_to_string(&path)
                     .ok()
                     .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());

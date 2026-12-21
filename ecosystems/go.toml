@@ -1,6 +1,7 @@
 key = "go"
 name = "Go"
 manager = "go"
+builtin_check = "go list std 2>/dev/null | grep -qx {lib}"
 install = "cd {sandbox} && { test -f go.mod || go mod init press-env; } && GOMODCACHE={sandbox}/pkg/mod go get {lib}"
 tool = "go version"
 pkg_apt = "golang-go"

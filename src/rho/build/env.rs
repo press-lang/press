@@ -107,18 +107,18 @@ pub(crate) fn install_entry(
         return Ok(());
     }
 
-    // For WASM-frontend languages the backend install command is not
-    // required at build time: the frontend consumes the library bytes
-    // directly and the native shim crate stays as fallback. Skip the
-    // backend install command so a missing runtime toolchain does not
-    // block `rho build` for a wasm-frontend language.
-    if def.shim_lang.as_deref() == Some("wasm-frontend") {
+    // Built-in/standard-library modules are already available in the host
+    // runtime, so they never run a package-manager install template.
+    if automatic_install.is_some() && def.is_builtin_library(lib) {
         progress.log(format!(
-            "recorded {}@{} (wasm-frontend; no backend install needed)",
-            lib, lang
+            "using built-in {}@{}", lib, lang
         ));
         return Ok(());
     }
+
+    // WASM-frontend languages run stolen libraries through the host bridge in
+    // their own runtime, so third-party packages must be installed into the
+    // sandbox just like built-in language modules are available to the host.
     if let Some(install_cmd) = automatic_install {
         let status = progress
             .run(

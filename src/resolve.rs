@@ -239,8 +239,12 @@ pub fn resolve_call(
     // Calls can name their module directly: `fmt.Println`, `math.sqrt`, and
     // `fs.readFileSync` bind to the matching stolen module for that language.
     let matches = |s: &&StealBinding| {
-        crate::auto_steal::module_for_call_in_language(&s.language, name)
-            .is_some_and(|(module, _)| module == s.library)
+        crate::auto_steal::module_for_call_in_language(&s.language, name).is_some_and(
+            |(module, _)| {
+                module == s.library
+                    || s.library.rsplit('/').next() == Some(module.as_str())
+            },
+        )
     };
     let steal_hits: Vec<&StealBinding> = scope.steals.iter().filter(matches).collect();
     if steal_hits.len() == 1 {
@@ -269,7 +273,8 @@ pub fn resolve_call(
     let any_indexed = scope.steals.iter().chain(scope.uses.iter()).any(|s| {
         scope
             .members
-            .contains_key(&(s.language.clone(), s.library.clone()))
+            .get(&(s.language.clone(), s.library.clone()))
+            .is_some_and(|members| !members.is_empty())
     });
     let mut candidates: Vec<(&StealBinding, u8)> = Vec::new();
     for s in &scope.steals {
@@ -307,9 +312,12 @@ pub fn resolve_call(
 }
 
 fn member_hit(scope: &Scope, s: &StealBinding, name: &str, any_indexed: bool) -> bool {
+    let last = name.rsplit('.').next().unwrap_or(name);
     match scope.members.get(&(s.language.clone(), s.library.clone())) {
-        Some(members) => members.iter().any(|m| m == name),
-        None => !any_indexed,
+        Some(members) if !members.is_empty() => {
+            members.iter().any(|m| m == name || m == last)
+        }
+        _ => !any_indexed,
     }
 }
 

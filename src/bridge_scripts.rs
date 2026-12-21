@@ -95,6 +95,8 @@ const path = require("path");
 const fs = require("fs");
 const vm = require("vm");
 const rl = readline.createInterface({ input: process.stdin });
+// Third-party packages installed with `npm install --prefix <sandbox>`.
+module.paths.unshift(path.join(process.cwd(), "node_modules"));
 function loadScript(lib, name) {
   for (const stem of [lib, lib.replace(/-/g, "_")]) {
     for (const ext of [".js", ".cjs", ".mjs"]) {
@@ -149,6 +151,9 @@ rl.on("line", (line) => {
         .to_string(),
         "ruby" => r#"require "json"
 $LOAD_PATH.unshift(Dir.pwd)
+# Third-party gems installed with `gem install --install-dir <sandbox>`.
+Dir.glob(File.join(Dir.pwd, "gems", "*", "lib")).sort.reverse_each { |d| $LOAD_PATH.unshift(d) }
+Dir.glob(File.join(Dir.pwd, "extensions", "**", "lib")).sort.reverse_each { |d| $LOAD_PATH.unshift(d) }
 $stdout.sync = true
 def _call(req)
   if req["fn"] == "inc"
@@ -238,7 +243,16 @@ local function encode(v)
   end
   return encode(tostring(v))
 end
-package.path = "./?.lua;./?/init.lua;" .. package.path
+-- Third-party rocks installed with `luarocks --tree <sandbox> install`.
+local lua_ver = (_VERSION or "Lua 5.4"):match("([%d%.]+)") or "5.4"
+local rock_dirs = { "share/lua/" .. lua_ver, "lib/lua/" .. lua_ver }
+for _, d in ipairs({ "share/lua/5.4", "lib/lua/5.4", "share/lua/5.3", "lib/lua/5.3" }) do
+  if d ~= rock_dirs[1] and d ~= rock_dirs[2] then table.insert(rock_dirs, d) end
+end
+for _, d in ipairs(rock_dirs) do
+  package.path = "./" .. d .. "/?.lua;./" .. d .. "/?/init.lua;" .. package.path
+  package.cpath = "./" .. d .. "/?.so;" .. package.cpath
+end
 for line in io.lines() do
   if line ~= "" then
     local ok, err = pcall(function()
@@ -291,6 +305,37 @@ function _press_resolve_library($library) {
         if (file_exists($candidate)) { require_once $candidate; return; }
     }
 }
+function _press_find_class($name) {
+    if (!$name) return null;
+    $name = str_replace('/', '\\', $name);
+    if (class_exists($name)) return $name;
+    $short = ltrim(strrchr('\\' . $name, '\\'), '\\');
+    $map = @include 'vendor/composer/autoload_classmap.php';
+    if (is_array($map)) {
+        foreach ($map as $cls => $file) {
+            $cs = ltrim(strrchr('\\' . $cls, '\\'), '\\');
+            if (strcasecmp($cs, $short) === 0 && class_exists($cls)) return $cls;
+        }
+    }
+    $psr4 = @include 'vendor/composer/autoload_psr4.php';
+    if (is_array($psr4)) {
+        foreach ($psr4 as $prefix => $dirs) {
+            foreach ((array)$dirs as $dir) {
+                if (!is_dir($dir)) continue;
+                $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS));
+                foreach ($it as $f) {
+                    if (!$f->isFile() || $f->getExtension() !== 'php') continue;
+                    if (strcasecmp($f->getBasename('.php'), $short) !== 0) continue;
+                    $rel = str_replace(DIRECTORY_SEPARATOR, '\\', substr($f->getPathname(), strlen($dir)));
+                    $rel = preg_replace('/\.php$/', '', ltrim($rel, '\\'));
+                    $cls = trim($prefix, '\\') . '\\' . $rel;
+                    if (class_exists($cls)) return $cls;
+                }
+            }
+        }
+    }
+    return null;
+}
 while (($line = fgets(STDIN)) !== false) {
     $line = trim($line);
     if ($line === "") continue;
@@ -311,11 +356,17 @@ while (($line = fgets(STDIN)) !== false) {
             } else {
                 $class = null;
                 if (count($parts) > 0) {
-                    $class = implode("\\", $parts);
+                    $class = _press_find_class(implode("\\", $parts));
+                    if ($class === null) {
+                        $camel = str_replace(" ", "", ucwords(str_replace(["-", "_"], " ", $parts[0])));
+                        $class = _press_find_class($camel);
+                    }
                 } else if ($library) {
-                    $camel = str_replace(" ", "", ucwords(str_replace(["-", "_"], " ", $library)));
-                    foreach ([$camel, $library] as $candidate) {
-                        if (class_exists($candidate)) { $class = $candidate; break; }
+                    $base = basename(str_replace("\\", "/", $library));
+                    $camel = str_replace(" ", "", ucwords(str_replace(["-", "_"], " ", $base)));
+                    foreach ([$camel, $base, $library] as $candidate) {
+                        $class = _press_find_class($candidate);
+                        if ($class !== null) break;
                     }
                 }
                 if ($class !== null && (method_exists($class, $method) || method_exists($class, "__callStatic"))) {
@@ -339,8 +390,11 @@ trap 'rm -f "$tmp"' EXIT
 cat > "$tmp" <<'PYEOF'
 import ctypes, glob, json, os, sys
 
+def sanitize(s):
+    return "".join(c if (c.isalnum() or c == "_") else "_" for c in s)
+
 def find_lib(lib):
-    names = [lib, lib.replace("-", "_")]
+    names = sorted(set([lib, lib.replace("-", "_")]))
     dirs = [".", "target/release", "target/debug", "build", "lib", "lib64"]
     for d in dirs:
         for n in names:
@@ -349,11 +403,22 @@ def find_lib(lib):
                     cand = os.path.join(d, stem + ext)
                     if os.path.exists(cand):
                         return cand
-    for pat in ("**/lib%s.so" % names[0], "**/%s.so" % names[0], "**/%s*.so" % names[0]):
-        hits = sorted(glob.glob(pat, recursive=True))
-        if hits:
-            return hits[0]
-    return None
+    keys = [n.lower() for n in names]
+    best = None
+    for root, _, files in os.walk("."):
+        for f in files:
+            fl = f.lower()
+            if ".so" not in fl and ".dylib" not in fl and ".dll" not in fl:
+                continue
+            for k in keys:
+                if fl == "lib" + k + ".so" or fl.startswith("lib" + k) or fl == k + ".so":
+                    cand = os.path.join(root, f)
+                    if os.path.exists(cand) and (best is None or len(cand) < len(best)):
+                        best = cand
+                    break
+    if best and not best.startswith(".") and not best.startswith("/"):
+        best = "./" + best
+    return best
 
 def convert(arg):
     if isinstance(arg, bool):
@@ -383,18 +448,29 @@ def call(req):
         name = name[len(lib) + 1:]
     parts = name.split(".")
     fn_name = parts[-1]
-    try:
-        func = getattr(cdll, fn_name)
-    except AttributeError:
+    func = None
+    symbols = [fn_name, "press_fn_" + sanitize(fn_name), "press_fn_" + sanitize(name)]
+    for symbol in symbols:
+        try:
+            func = getattr(cdll, symbol)
+            break
+        except AttributeError:
+            pass
+    if func is None:
         raise RuntimeError("symbol not found: " + fn_name)
     converted = [convert(a) for a in args]
     values = [c[0] for c in converted]
     if values:
         func.argtypes = [c[1] for c in converted]
-    stringy = any(isinstance(a, str) for a in args)
-    func.restype = ctypes.c_char_p if stringy else ctypes.c_double
+    lower_name = fn_name.lower()
+    string_result = any(isinstance(a, str) for a in args) or any(
+        k in lower_name for k in ("version", "string", "name", "getenv", "message", "str")
+    )
+    if any(k in lower_name for k in ("len", "count", "size", "hash")):
+        string_result = False
+    func.restype = ctypes.c_char_p if string_result else ctypes.c_double
     result = func(*values)
-    if stringy:
+    if string_result:
         if result is None:
             return None
         return result.decode("utf-8", "replace")
@@ -668,6 +744,19 @@ func stdlibLookup(lib, fn string) (reflect.Value, bool) {
 	return reflect.Value{}, false
 }
 
+func sanitize(s string) string {
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+			b = append(b, c)
+		} else {
+			b = append(b, '_')
+		}
+	}
+	return string(b)
+}
+
 func call(req Request) (interface{}, error) {
 	switch req.Fn {
 	case "inc":
@@ -696,8 +785,10 @@ func call(req Request) (interface{}, error) {
 	if fv, ok := stdlibLookup(lib, req.Fn); ok {
 		return invoke(fv, req.Args)
 	}
+	plib := sanitize(lib)
 	candidates := []string{
 		"./" + lib + ".so", "./lib" + lib + ".so",
+		"./" + plib + ".so", "./lib" + plib + ".so",
 		"./build/" + lib + ".so", "./build/lib" + lib + ".so",
 		"./target/release/lib" + lib + ".so", "./target/debug/lib" + lib + ".so",
 	}
@@ -717,6 +808,28 @@ func call(req Request) (interface{}, error) {
 	name := req.Fn
 	if strings.HasPrefix(name, lib+".") {
 		name = strings.TrimPrefix(name, lib+".")
+	}
+	if sym, err := p.Lookup("PressMembers"); err == nil {
+		if mptr, ok := sym.(*map[string]interface{}); ok {
+			m := *mptr
+			keys := []string{req.Fn, name}
+			if i := strings.LastIndex(req.Fn, "."); i >= 0 {
+				keys = append(keys, req.Fn[i+1:])
+			}
+			if i := strings.LastIndex(name, "."); i >= 0 {
+				keys = append(keys, name[i+1:])
+			}
+			for _, k := range keys {
+				if member, ok := m[k]; ok {
+					rv := reflect.ValueOf(member)
+					if rv.Kind() == reflect.Func {
+						return invoke(rv, req.Args)
+					}
+					return member, nil
+				}
+			}
+			return nil, fmt.Errorf("member not found: %s", req.Fn)
+		}
 	}
 	sym, err := p.Lookup(name)
 	if err != nil {
@@ -763,6 +876,16 @@ func main() {
         "swift" => r#"import Foundation
 import Glibc
 
+func _pressSanitize(_ s: String) -> String {
+  var out = ""
+  for u in s.unicodeScalars {
+    let v = u.value
+    let ok = (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || v == 95
+    out.append(ok ? Character(UnicodeScalar(v)!) : "_")
+  }
+  return out
+}
+
 func call(_ req: [String: Any]) throws -> Any {
   let fn = req["fn"] as? String ?? ""
   let args = req["args"] as? [Any] ?? []
@@ -772,6 +895,28 @@ func call(_ req: [String: Any]) throws -> Any {
   let lib = req["library"] as? String ?? fn
   let parts = fn.split(separator: ".").map(String.init)
   let name = parts.last ?? fn
+  if !lib.isEmpty && !name.isEmpty {
+    let path = "./lib" + _pressSanitize(lib) + ".so"
+    if FileManager.default.fileExists(atPath: path), let handle = dlopen(path, RTLD_NOW) {
+      let symbol = "press_call_" + _pressSanitize(name)
+      if let sym = dlsym(handle, symbol) {
+        typealias PressCall = @convention(c) (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+        let fnPtr = unsafeBitCast(sym, to: PressCall.self)
+        let argData = try JSONSerialization.data(withJSONObject: args)
+        let argStr = String(data: argData, encoding: .utf8) ?? "[]"
+        let argC = strdup(argStr)
+        let resPtr = fnPtr(argC)
+        free(argC)
+        if let resPtr = resPtr {
+          let resStr = String(cString: resPtr)
+          free(resPtr)
+          let valData = Data(resStr.utf8)
+          let value = try JSONSerialization.jsonObject(with: valData, options: [.fragmentsAllowed])
+          return value
+        }
+      }
+    }
+  }
   func num(_ v: Any) -> Double {
     if let d = v as? Double { return d }
     if let n = v as? NSNumber { return n.doubleValue }
@@ -823,6 +968,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.Loader;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
@@ -831,6 +977,22 @@ class PressLoader {
     static readonly JsonSerializerOptions JsonOpts = new() { TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
     static object? ToType(JsonElement e, Type t) {
         if (e.ValueKind == JsonValueKind.Null) return null;
+        if (t == typeof(object)) {
+            switch (e.ValueKind) {
+                case JsonValueKind.String: return e.GetString();
+                case JsonValueKind.Number:
+                    if (e.TryGetInt64(out var l)) return l;
+                    return e.GetDouble();
+                case JsonValueKind.True: return true;
+                case JsonValueKind.False: return false;
+                case JsonValueKind.Array:
+                    return e.EnumerateArray().Select(x => ToType(x, typeof(object))).ToList();
+                case JsonValueKind.Object:
+                    var map = new Dictionary<string, object?>();
+                    foreach (var p in e.EnumerateObject()) map[p.Name] = ToType(p.Value, typeof(object));
+                    return map;
+            }
+        }
         if (t == typeof(string)) return e.GetString();
         if (t == typeof(double)) return e.GetDouble();
         if (t == typeof(float)) return (float)e.GetDouble();
@@ -838,6 +1000,34 @@ class PressLoader {
         if (t == typeof(long)) return e.GetInt64();
         if (t == typeof(bool)) return e.GetBoolean();
         return JsonSerializer.Deserialize(e.GetRawText(), t, JsonOpts);
+    }
+
+    static IEnumerable<string> WalkDlls(string dir, int depth) {
+        if (depth > 8) yield break;
+        List<string> files;
+        try { files = Directory.GetFiles(dir, "*.dll").ToList(); } catch { files = new List<string>(); }
+        foreach (var f in files) yield return f;
+        List<string> dirs;
+        try { dirs = Directory.GetDirectories(dir).ToList(); } catch { dirs = new List<string>(); }
+        foreach (var d in dirs) {
+            var n = Path.GetFileName(d);
+            if (n.StartsWith(".") || n == "toolchain" || n == "bin" || n == "obj") continue;
+            foreach (var f in WalkDlls(d, depth + 1)) yield return f;
+        }
+    }
+
+    static List<string> SandboxDlls() {
+        return WalkDlls(Directory.GetCurrentDirectory(), 0)
+            .Where(p => !p.Replace('\\', '/').Contains("/ref/"))
+            .OrderBy(p => {
+                var s = p.Replace('\\', '/');
+                if (s.Contains("/netstandard2.0/")) return 0;
+                if (s.Contains("/net8.0/")) return 1;
+                if (s.Contains("/net9.0/")) return 2;
+                if (s.Contains("/net10.0/")) return 3;
+                if (s.Contains("/net6.0/")) return 4;
+                return 5;
+            }).ThenBy(p => p.Length).ToList();
     }
 
     static Type? FindType(string name, string lib) {
@@ -859,7 +1049,7 @@ class PressLoader {
             if (t != null) return t;
         }
         var assemblies = new List<Assembly>(AppDomain.CurrentDomain.GetAssemblies());
-        foreach (var dll in Directory.GetFiles(Directory.GetCurrentDirectory(), "*.dll")) {
+        foreach (var dll in SandboxDlls()) {
             try { assemblies.Add(Assembly.LoadFrom(dll)); } catch { }
         }
         foreach (var asm in assemblies) {
@@ -926,6 +1116,16 @@ class PressLoader {
     }
 
     static void Main() {
+        var resolveMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var dll in SandboxDlls()) {
+            resolveMap[Path.GetFileNameWithoutExtension(dll)] = dll;
+        }
+        AssemblyLoadContext.Default.Resolving += (ctx, asmName) => {
+            if (asmName.Name != null && resolveMap.TryGetValue(asmName.Name, out var path)) {
+                try { return ctx.LoadFromAssemblyPath(path); } catch { return null; }
+            }
+            return null;
+        };
         string? line;
         while ((line = Console.ReadLine()) != null) {
             if (line.Trim().Length == 0) continue;

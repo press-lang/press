@@ -2,6 +2,8 @@ key = "java"
 name = "Java"
 aliases = ["jvm"]
 manager = "jvm"
+builtin_check = "case {lib} in java.lang|java.util|java.nio.file|pthread|std) exit 0;; *) exit 1;; esac"
+install = "mkdir -p {sandbox}/jars && set -- $(echo {lib} | tr '/' ' ') && test $# -eq 3 && g=$(echo $1 | tr '.' '/') && curl -fsSL -o {sandbox}/jars/$2-$3.jar https://repo1.maven.org/maven2/$g/$2/$3/$2-$3.jar"
 tool = "which javac"
 pkg_apt = "default-jdk"
 pkg_dnf = "java-21-openjdk-devel"

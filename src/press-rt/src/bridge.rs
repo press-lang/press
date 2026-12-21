@@ -85,6 +85,7 @@ fn configure_sandbox_toolchain(command: &mut Command, sandbox: &str) {
     }
     let mut libs: Vec<String> = Vec::new();
     for rel in [
+        "usr/lib/swift/linux",
         "usr/lib/x86_64-linux-gnu",
         "lib/x86_64-linux-gnu",
         "usr/lib/aarch64-linux-gnu",
@@ -93,6 +94,18 @@ fn configure_sandbox_toolchain(command: &mut Command, sandbox: &str) {
         "lib",
     ] {
         let dir = root.join(rel);
+        if dir.is_dir() {
+            libs.push(dir.display().to_string());
+        }
+    }
+    let sandbox_root = std::path::Path::new(sandbox);
+    for rel in [
+        "usr/lib/x86_64-linux-gnu",
+        "usr/lib/aarch64-linux-gnu",
+        "usr/lib",
+        "lib",
+    ] {
+        let dir = sandbox_root.join(rel);
         if dir.is_dir() {
             libs.push(dir.display().to_string());
         }
@@ -142,6 +155,17 @@ fn configure_sandbox_toolchain(command: &mut Command, sandbox: &str) {
     if let Some(rubylib) = with_path_prefix("RUBYLIB", &ruby) {
         command.env("RUBYLIB", rubylib);
     }
+    if root.join("usr/share/lua/5.4").is_dir() {
+        let p = root.display();
+        let lua_path = format!(
+            "{p}/usr/share/lua/5.4/?.lua;{p}/usr/share/lua/5.4/?/init.lua;{p}/usr/local/share/lua/5.4/?.lua;{p}/usr/local/share/lua/5.4/?/init.lua;;"
+        );
+        let lua_cpath = format!(
+            "{p}/usr/lib/x86_64-linux-gnu/lua/5.4/?.so;{p}/usr/lib/lua/5.4/?.so;{p}/usr/local/lib/lua/5.4/?.so;;"
+        );
+        command.env("LUA_PATH", lua_path);
+        command.env("LUA_CPATH", lua_cpath);
+    }
 }
 
 fn start_host(language: &str, sandbox: &str) -> Result<HostProcess, String> {
@@ -153,7 +177,13 @@ fn start_host(language: &str, sandbox: &str) -> Result<HostProcess, String> {
         .ok_or_else(|| format!("no host interpreter for {language}"))?;
     let mut command = Command::new(program);
     command.args(flags);
-    if let Some(ext) = bridge_scripts::bridge_loader_extension(language) {
+    if language == "csharp" {
+        // `dotnet run` builds the sandbox project; put the loader at its
+        // Program.cs entry point so package references apply.
+        let file = std::path::Path::new(sandbox).join("Program.cs");
+        std::fs::write(&file, &script)
+            .map_err(|e| format!("cannot write bridge loader script: {e}"))?;
+    } else if let Some(ext) = bridge_scripts::bridge_loader_extension(language) {
         let dir = std::env::temp_dir().join(format!("press-bridge-{}-{}", std::process::id(), language));
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create bridge loader dir: {e}"))?;
@@ -170,6 +200,8 @@ fn start_host(language: &str, sandbox: &str) -> Result<HostProcess, String> {
         command.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1");
         command.env("DOTNET_NOLOGO", "1");
         command.env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1");
+        command.env("DOTNET_CLI_HOME", std::path::Path::new(sandbox).join(".dotnet"));
+        command.env("NUGET_PACKAGES", std::path::Path::new(sandbox).join("nuget"));
     }
     command
         .current_dir(sandbox)

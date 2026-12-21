@@ -3,6 +3,7 @@ key = "python"
 name = "Python"
 aliases = ["py", "py3"]
 manager = "pip"
+builtin_check = "python3 -c 'import {lib}' 2>/dev/null"
 install = "pip3 install --target {sandbox} {lib}"
 tool = "python3 -m pip --version"
 pkg_apt = "python3-pip"

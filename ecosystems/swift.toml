@@ -1,6 +1,8 @@
 key = "swift"
 name = "Swift"
 manager = "swift"
+builtin_check = "case {lib} in Foundation|Glibc|Swift) exit 0;; *) exit 1;; esac"
+install = "mkdir -p {sandbox}/pkgs/$(dirname {lib}) && { test -d {sandbox}/pkgs/{lib} || git clone --depth 1 https://{lib} {sandbox}/pkgs/{lib}; }"
 tool = "which swift"
 pkg_apt = "swiftlang"
 pkg_dnf = "swift-lang"
