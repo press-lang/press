@@ -232,14 +232,40 @@ spin({}, 0)\n",
         );
         let dir = temp_project("rss", &program);
         build(&dir);
-        let out = Command::new(time_bin)
-            .args(["-f", "%M", dir.join("press").to_str().unwrap()])
-            .output()
-            .expect("run /usr/bin/time");
-        String::from_utf8_lossy(&out.stderr)
-            .trim()
-            .parse()
-            .expect("parse RSS from /usr/bin/time")
+        let bin = dir.join("press");
+        let bin = bin.to_str().unwrap();
+        // GNU time takes `-f %M`; matching BSD time on macOS takes `-l`.
+        let out = if cfg!(target_os = "macos") {
+            Command::new(time_bin)
+                .args(["-l", bin])
+                .output()
+                .expect("run /usr/bin/time")
+        } else {
+            Command::new(time_bin)
+                .args(["-f", "%M", bin])
+                .output()
+                .expect("run /usr/bin/time")
+        };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "/usr/bin/time failed: {}",
+            stderr
+        );
+        if cfg!(target_os = "macos") {
+            // BSD time -l reports "maximum resident set size" in bytes.
+            stderr
+                .lines()
+                .find_map(|line| {
+                    line.trim()
+                        .strip_suffix("maximum resident set size")
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                })
+                .map(|bytes| bytes / 1024)
+                .expect("parse RSS from /usr/bin/time -l")
+        } else {
+            stderr.trim().parse().expect("parse RSS from /usr/bin/time")
+        }
     };
     let small = rss_kb(50_000);
     let large = rss_kb(500_000);
