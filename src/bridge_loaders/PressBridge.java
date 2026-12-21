@@ -324,7 +324,12 @@ public class PressBridge {
                     method = fn.substring(dot + 1);
                 }
                 List<String> candidates = new ArrayList<>();
-                if (explicitClass != null) candidates.add(explicitClass);
+                if (explicitClass != null) {
+                    candidates.add(explicitClass);
+                    if (library != null && !library.isEmpty() && !explicitClass.contains(".")) {
+                        candidates.add(library + "." + explicitClass);
+                    }
+                }
                 candidates.addAll(classCandidates(library, loader, root));
                 Object result = null;
                 Exception last = null;

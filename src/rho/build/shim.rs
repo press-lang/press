@@ -359,8 +359,11 @@ fn build_wasm_frontend_shim(
         }
 
         // Member list: hand-curated pressINDEX entries first, then the source
-        // scan; arities come from the scanner (default 2).
+        // scan; arities come from pressINDEX (`member_arities`), the scanner,
+        // or default 2.
         let mut members: Vec<String> = Vec::new();
+        let mut index_arities: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
         let index = root
             .join("pressINDEX")
             .join(&def.key)
@@ -376,6 +379,16 @@ fn build_wasm_frontend_shim(
                         }
                     }
                 }
+                if let Some(map) = doc
+                    .get("member_arities")
+                    .and_then(|m| m.as_object())
+                {
+                    for (name, value) in map {
+                        if let Some(arity) = value.as_u64() {
+                            index_arities.insert(name.clone(), arity.min(2) as usize);
+                        }
+                    }
+                }
             }
         }
         let scanned = press::bridge::scan_library_arities(&def.key, &sandbox, library);
@@ -384,10 +397,15 @@ fn build_wasm_frontend_shim(
         }
         let mut member_sigs: Vec<(String, usize)> = Vec::new();
         for name in &members {
-            let arity = scanned
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, a)| *a)
+            let arity = index_arities
+                .get(name)
+                .copied()
+                .or_else(|| {
+                    scanned
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, a)| *a)
+                })
                 .unwrap_or(2);
             member_sigs.push((name.clone(), arity));
         }

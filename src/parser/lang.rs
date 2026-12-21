@@ -25,6 +25,38 @@ pub fn parse_steal(i: &str, pos: usize) -> Result<(Expr, usize), String> {
         );
     }
 
+    // `steal(*AUTO*)` infers Go modules; `steal(*AUTO* @ language)` does the
+    // same for any language. Alias and custom command are not meaningful here.
+    if inside.len() >= 6 && inside[..6].eq_ignore_ascii_case("*AUTO*") {
+        let rest = inside[6..].trim();
+        let language = if rest.is_empty() {
+            crate::auto_steal::AUTO_LANGUAGE.to_string()
+        } else if let Some(after_at) = rest.strip_prefix('@') {
+            let (language, tail) = parse_lang_token(after_at)?;
+            if !tail.trim().is_empty() {
+                return Err(
+                    "`steal(*AUTO* @ language)` accepts only one language; remove the alias or command"
+                        .to_string(),
+                );
+            }
+            language
+        } else {
+            return Err(
+                "expected `steal(*AUTO*)` or `steal(*AUTO* @ language)`".to_string(),
+            );
+        };
+        let total_end = pos + 5 + 1 + paren_end + 1;
+        return Ok((
+            Expr::Steal {
+                library: crate::auto_steal::AUTO_LIBRARY.to_string(),
+                language,
+                command: None,
+                alias: None,
+            },
+            total_end,
+        ));
+    }
+
     let at = inside.find('@');
     let (library, after_at) = match at {
         Some(idx) => (inside[..idx].trim().to_string(), Some(&inside[idx + 1..])),

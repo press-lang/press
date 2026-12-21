@@ -542,3 +542,14 @@ fn codegen_ir_is_deterministic_across_runs() {
         assert_eq!(emit_ir(source), first, "IR differed on run {run}");
     }
 }
+
+#[test]
+fn auto_steal_compiles_go_call_through_foreign_call() {
+    let ctx = Context::create();
+    let mut cg = Codegen::new(&ctx);
+    cg.compile_entry("steal(*AUTO*)\nfmt.Println(\"hi\")\n")
+        .expect("compile auto steal");
+    let ir = cg.module().print_to_string().to_string();
+    assert!(ir.contains("call i64 @press_foreign"), "{ir}");
+    assert!(ir.contains("c\"fmt.Println\\00\""), "{ir}");
+}

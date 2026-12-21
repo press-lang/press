@@ -122,6 +122,9 @@ impl<'ctx> Codegen<'ctx> {
         language: &str,
         command: Option<&str>,
     ) -> Result<Repr<'ctx>, String> {
+        if crate::auto_steal::is_auto_library(library) {
+            return Ok(Repr::Boxed(self.tag_const(value::TAG_NULL, 0)));
+        }
         let lib_ptr = self.string_ptr(library);
         let lang_ptr = self.string_ptr(language);
         let (cmd_ptr, cmd_len) = match command {

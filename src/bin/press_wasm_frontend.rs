@@ -388,13 +388,17 @@ fn scan_sandbox(sandbox: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut pending: Vec<PathBuf> = vec![sandbox.to_path_buf()];
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     while let Some(dir) = pending.pop() {
-        let entries = fs::read_dir(&dir)
-            .map_err(|e| format!("cannot read sandbox {}: {}", dir.display(), e))?;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // Ignore directories that the current user cannot inspect; they
+            // are not part of the library surface.
+            Err(_) => continue,
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with('.') {
+                    if name.starts_with('.') || name == "toolchain" {
                         continue;
                     }
                 }
@@ -411,8 +415,9 @@ fn scan_sandbox(sandbox: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
                 }) {
                     continue;
                 }
-                let data = fs::read(&path)
-                    .map_err(|e| format!("cannot read library file {}: {}", path.display(), e))?;
+                let Ok(data) = fs::read(&path) else {
+                    continue;
+                };
                 files.push((rel, data));
             }
         }

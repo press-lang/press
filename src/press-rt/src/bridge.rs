@@ -39,6 +39,111 @@ extern "C" fn cleanup() {
     }
 }
 
+fn with_path_prefix(var: &str, dirs: &[String]) -> Option<String> {
+    if dirs.is_empty() {
+        return None;
+    }
+    let old = std::env::var(var).unwrap_or_default();
+    let mut parts = dirs.to_vec();
+    for p in old.split(':') {
+        if !p.is_empty() && !parts.iter().any(|x| x == p) {
+            parts.push(p.to_string());
+        }
+    }
+    Some(parts.join(":"))
+}
+
+/// Add a sandbox-installed toolchain (`<sandbox>/toolchain`) to the host
+/// process environment without changing the caller's shell.
+fn configure_sandbox_toolchain(command: &mut Command, sandbox: &str) {
+    let root = std::path::Path::new(sandbox).join("toolchain");
+    if !root.is_dir() {
+        return;
+    }
+    let mut bins: Vec<String> = Vec::new();
+    for rel in ["usr/bin", "usr/sbin", "bin", "sbin", "usr/libexec/swift/bin"] {
+        let dir = root.join(rel);
+        if dir.is_dir() {
+            bins.push(dir.display().to_string());
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(root.join("usr/lib/jvm")) {
+        let mut jvms: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        jvms.sort();
+        for jvm in &jvms {
+            let bin = jvm.join("bin");
+            if bin.is_dir() {
+                bins.push(bin.display().to_string());
+            }
+        }
+        if let Some(jvm) = jvms.iter().rev().find(|j| j.join("bin/java").is_file()) {
+            command.env("JAVA_HOME", jvm);
+        }
+    }
+    if let Some(path) = with_path_prefix("PATH", &bins) {
+        command.env("PATH", path);
+    }
+    let mut libs: Vec<String> = Vec::new();
+    for rel in [
+        "usr/lib/x86_64-linux-gnu",
+        "lib/x86_64-linux-gnu",
+        "usr/lib/aarch64-linux-gnu",
+        "lib/aarch64-linux-gnu",
+        "usr/lib",
+        "lib",
+    ] {
+        let dir = root.join(rel);
+        if dir.is_dir() {
+            libs.push(dir.display().to_string());
+        }
+    }
+    if let Some(ld) = with_path_prefix("LD_LIBRARY_PATH", &libs) {
+        command.env("LD_LIBRARY_PATH", ld);
+    }
+    let mut ruby: Vec<String> = Vec::new();
+    for rel in [
+        "usr/lib/ruby",
+        "usr/lib/x86_64-linux-gnu/ruby",
+        "usr/lib/aarch64-linux-gnu/ruby",
+    ] {
+        let dir = root.join(rel);
+        if !dir.is_dir() {
+            continue;
+        }
+        ruby.push(dir.display().to_string());
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        children.sort();
+        for child in children {
+            let is_gems = child
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "gems" || n == "vendor_ruby");
+            ruby.push(child.display().to_string());
+            if is_gems {
+                if let Ok(grand) = std::fs::read_dir(&child) {
+                    let mut g: Vec<_> = grand
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .collect();
+                    g.sort();
+                    ruby.extend(g.into_iter().map(|p| p.display().to_string()));
+                }
+            }
+        }
+    }
+    if let Some(rubylib) = with_path_prefix("RUBYLIB", &ruby) {
+        command.env("RUBYLIB", rubylib);
+    }
+}
+
 fn start_host(language: &str, sandbox: &str) -> Result<HostProcess, String> {
     let script = bridge_scripts::loader_script(language);
     if script.is_empty() {
@@ -59,6 +164,12 @@ fn start_host(language: &str, sandbox: &str) -> Result<HostProcess, String> {
         command.arg(&file);
     } else {
         command.arg(&script);
+    }
+    configure_sandbox_toolchain(&mut command, sandbox);
+    if language == "csharp" {
+        command.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1");
+        command.env("DOTNET_NOLOGO", "1");
+        command.env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1");
     }
     command
         .current_dir(sandbox)

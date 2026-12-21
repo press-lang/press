@@ -138,10 +138,16 @@ steal( requests @ python )
 steal( lib @ c "git clone https://example.com/lib.git" )
 steal( numpy @ python as np )
 use( requests @ python )
+steal(*AUTO*)
 ```
 
 - The accepted form is `steal( library @ language ["install command"] )`.
   The optional quoted command replaces the language's install template.
+- `steal(*AUTO*)` infers needed Go modules from calls in the module
+  (`fmt.Println`, `json.Marshal`, `ReadFile`, `Split`, ...).
+  `steal(*AUTO* @ language)` does the same for any language
+  (`steal(*AUTO* @ python)` with `math.sqrt`, `steal(*AUTO* @ js)` with
+  `path.join`, ...). It writes normal entries and `pressINDEX` members.
 - Placeholders in a command: `{lib}` (library name) and `{sandbox}` (the
   language environment directory). Commands run with `sh -c`.
 - An alias (`as np`) binds the library under another name.

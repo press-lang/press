@@ -92,6 +92,26 @@ pub(super) fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String>
 pub(super) fn write_press_index(root: &Path, entries: &[RhoEntry]) -> Result<(), String> {
     let dir = root.join("pressINDEX");
     fs::create_dir_all(&dir).map_err(|e| format!("failed to create pressINDEX/: {e}"))?;
+    // `steal(*AUTO*)` also tells the build which call spellings belong to each
+    // module, so the bridge exports exactly those members.
+    let mut auto_members: std::collections::BTreeMap<
+        (String, String),
+        std::collections::BTreeMap<String, usize>,
+    > = std::collections::BTreeMap::new();
+    for path in find_pressl_files(root)? {
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+        for (language, module, member, arity) in
+            press::rho_scan::collect_auto_members_from_text(&text)
+                .map_err(|e| format!("{}: {}", path.display(), e))?
+        {
+            auto_members
+                .entry((language, module))
+                .or_default()
+                .entry(member)
+                .or_insert(arity);
+        }
+    }
     let mut seen = std::collections::BTreeSet::new();
     for e in entries {
         if !seen.insert((e.language.clone(), e.library.clone())) {
@@ -101,14 +121,31 @@ pub(super) fn write_press_index(root: &Path, entries: &[RhoEntry]) -> Result<(),
         fs::create_dir_all(&lang_dir)
             .map_err(|e| format!("failed to create {}: {e}", lang_dir.display()))?;
         let path = lang_dir.join(format!("{}.json", e.library));
-        // Never overwrite hand-curated member lists.
+        let auto_map = auto_members
+            .get(&(e.language.clone(), e.library.clone()))
+            .cloned()
+            .unwrap_or_default();
+        let auto_list: Vec<String> = auto_map.keys().cloned().collect();
+        // Never overwrite hand-curated member lists. A file with an empty
+        // member list is a placeholder from an earlier build; fill it when
+        // auto-steal found members.
         if path.exists() {
-            continue;
+            let existing = fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+            let already = existing
+                .as_ref()
+                .and_then(|doc| doc.get("members").and_then(|m| m.as_array()))
+                .is_some_and(|m| !m.is_empty());
+            if already || auto_list.is_empty() {
+                continue;
+            }
         }
         let doc = serde_json::json!({
             "library": e.library,
             "language": e.language,
-            "members": [],
+            "members": auto_list,
+            "member_arities": auto_map,
         });
         let text = serde_json::to_string_pretty(&doc)
             .map_err(|e| format!("failed to serialize index: {e}"))?;

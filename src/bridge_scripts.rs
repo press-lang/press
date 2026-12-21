@@ -8,7 +8,7 @@ pub fn bridge_interpreter(language: &str) -> Option<(&'static str, &'static [&'s
         "python" | "python-binary" | "python-wheel" => Some(("python3", &["-u", "-c"])),
         "javascript" | "typescript" => Some(("node", &["-e"])),
         "ruby" => Some(("ruby", &["-e"])),
-        "lua" | "lua5" | "lua54" => Some(("lua", &["-e"])),
+        "lua" | "lua5" | "lua54" => Some(("lua", &[])),
         "php" => Some(("php", &["-r"])),
         "go" => Some(("go", &["run"])),
         "swift" => Some(("swift", &[])),
@@ -25,6 +25,7 @@ pub fn bridge_interpreter(language: &str) -> Option<(&'static str, &'static [&'s
 pub fn bridge_loader_extension(language: &str) -> Option<&'static str> {
     match language {
         "java" | "kotlin" => Some("java"),
+        "lua" | "lua5" | "lua54" => Some("lua"),
         "go" => Some("go"),
         "swift" => Some("swift"),
         "csharp" => Some("cs"),
@@ -46,13 +47,33 @@ def _call(req):
     args = req.get("args", [])
     library = req.get("library")
     parts = name.split(".")
-    if library and not name.startswith(library + "."):
-        obj = _load(library)
-    else:
-        obj = _load(parts[0])
-        parts = parts[1:]
-    for p in parts:
+    obj = None
+    modpath = ""
+    remaining = []
+    if library:
+        try:
+            obj = _load(library)
+            modpath = library
+            if name.startswith(library + "."):
+                remaining = name[len(library) + 1:].split(".")
+            else:
+                remaining = parts
+        except Exception:
+            obj = None
+    if obj is None:
+        modpath = parts[0]
+        obj = _load(modpath)
+        remaining = parts[1:]
+    for p in remaining:
+        if not hasattr(obj, p):
+            try:
+                modpath = modpath + "." + p
+                obj = _load(modpath)
+                continue
+            except Exception:
+                pass
         obj = getattr(obj, p)
+        modpath = modpath + "." + p
     return obj(*args) if callable(obj) else obj
 for line in sys.stdin:
     line = line.strip()
@@ -138,15 +159,31 @@ def _call(req)
     return req["args"][0].to_s + req["args"][1].to_s
   end
   lib = req["library"] || req["fn"]
-  require lib
   name = req["fn"]
-  name = name.split(".", 2)[1] if req["library"] && name.start_with?(req["library"] + ".")
+  qual = nil
+  if name.include?(".")
+    parts = name.split(".", 2)
+    qual = parts[0]
+    name = parts[1]
+  end
   begin
-    const_name = lib.split(/[_-]/).map(&:capitalize).join
-    obj = Object.const_get(const_name)
-    fn = obj.method(name)
-    return fn.call(*req["args"])
-  rescue NameError
+    require lib
+  rescue LoadError
+  end
+  candidates = []
+  candidates << qual if qual
+  if lib
+    base = lib.split("/").last
+    candidates << base
+    candidates << base.upcase
+    candidates << base.split(/[_-]/).map(&:capitalize).join
+  end
+  candidates.compact.uniq.each do |const_name|
+    begin
+      obj = Object.const_get(const_name)
+      return obj.method(name).call(*req["args"]) if obj.respond_to?(name)
+    rescue NameError
+    end
   end
   TOPLEVEL_BINDING.receiver.send(name.to_sym, *req["args"])
 end
@@ -185,6 +222,22 @@ local function decode(line)
   end
   return fn, lib, args
 end
+local function encode(v)
+  local t = type(v)
+  if v == nil then return "null" end
+  if t == "boolean" then return v and "true" or "false" end
+  if t == "number" then return tostring(v) end
+  if t == "string" then
+    local s = v:gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', '\\r'):gsub('\t', '\\t')
+    return '"' .. s .. '"'
+  end
+  if t == "table" then
+    local parts = {}
+    for _, item in ipairs(v) do table.insert(parts, encode(item)) end
+    return "[" .. table.concat(parts, ",") .. "]"
+  end
+  return encode(tostring(v))
+end
 package.path = "./?.lua;./?/init.lua;" .. package.path
 for line in io.lines() do
   if line ~= "" then
@@ -193,17 +246,37 @@ for line in io.lines() do
       if fn == "inc" then return args[1] + 1 end
       if fn == "add" then return args[1] + args[2] end
       if fn == "concat" then return tostring(args[1]) .. tostring(args[2]) end
-      local mod = require(lib or fn)
-      local f = mod[fn]
+      local qual, member = nil, fn
+      local dot = fn:find(".", 1, true)
+      if dot then qual = fn:sub(1, dot - 1); member = fn:sub(dot + 1) end
+      local mod = nil
+      local keys = {}
+      if lib and lib ~= "" then table.insert(keys, lib) end
+      if qual and qual ~= "" then table.insert(keys, qual) end
+      for _, key in ipairs(keys) do
+        if package.loaded[key] ~= nil then mod = package.loaded[key] end
+        if not mod then
+          local ok, loaded = pcall(require, key)
+          if ok then mod = loaded end
+        end
+        if not mod and _G[key] ~= nil then mod = _G[key] end
+        if mod then break end
+      end
+      if not mod then error("cannot resolve module " .. tostring(lib or qual or fn)) end
+      local f = mod
+      for part in member:gmatch("[^%.]+") do
+        if f == nil then break end
+        f = f[part]
+      end
+      if type(f) ~= "function" then f = mod[fn] end
       if type(f) ~= "function" then error("missing member " .. tostring(fn)) end
       return f(table.unpack(args))
     end)
     if ok then
-      local v = err
-      if type(v) == "string" then v = "'" .. v .. "'" end
-      io.write('{"ok":true,"value":', tostring(v), '}\n')
+      io.write('{"ok":true,"value":', encode(err), '}\n')
     else
-      io.write('{"ok":false,"error":"bridge call failed"}\n')
+      local msg = tostring(err):gsub('"', "'"):gsub('[\r\n]', ' ')
+      io.write('{"ok":false,"error":"bridge call failed: ', msg, '"}\n')
     end
     io.flush()
   end
@@ -233,19 +306,23 @@ while (($line = fgets(STDIN)) !== false) {
         } else {
             $parts = explode(".", $fn);
             $method = array_pop($parts);
-            $class = null;
-            if (count($parts) > 0) {
-                $class = implode("\\", $parts);
-            } else if ($library) {
-                $camel = str_replace(" ", "", ucwords(str_replace(["-", "_"], " ", $library)));
-                foreach ([$camel, $library] as $candidate) {
-                    if (class_exists($candidate)) { $class = $candidate; break; }
-                }
-            }
-            if ($class !== null && (method_exists($class, $method) || method_exists($class, "__callStatic"))) {
-                $value = call_user_func_array([$class, $method], $args);
+            if (count($parts) > 0 && function_exists($method)) {
+                $value = call_user_func_array($method, $args);
             } else {
-                throw new Exception("cannot resolve $fn in " . ($library ?: "global scope"));
+                $class = null;
+                if (count($parts) > 0) {
+                    $class = implode("\\", $parts);
+                } else if ($library) {
+                    $camel = str_replace(" ", "", ucwords(str_replace(["-", "_"], " ", $library)));
+                    foreach ([$camel, $library] as $candidate) {
+                        if (class_exists($candidate)) { $class = $candidate; break; }
+                    }
+                }
+                if ($class !== null && (method_exists($class, $method) || method_exists($class, "__callStatic"))) {
+                    $value = call_user_func_array([$class, $method], $args);
+                } else {
+                    throw new Exception("cannot resolve $fn in " . ($library ?: "global scope"));
+                }
             }
         }
         echo json_encode(["ok" => true, "value" => $value], JSON_INVALID_UTF8_SUBSTITUTE) . "\n";
@@ -342,12 +419,27 @@ exec python3 -u "$tmp"
 
 import (
 	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log"
+	"math"
+	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"plugin"
 	"reflect"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 type Request struct {
@@ -356,7 +448,121 @@ type Request struct {
 	Args    []interface{} `json:"args"`
 }
 
+var stdlib = map[string]map[string]interface{}{
+	"fmt": {
+		"Println": fmt.Println, "Printf": fmt.Printf, "Print": fmt.Print,
+		"Sprintf": fmt.Sprintf, "Sprint": fmt.Sprint, "Sprintln": fmt.Sprintln,
+		"Errorf": fmt.Errorf, "Fprintf": fmt.Fprintf, "Fprintln": fmt.Fprintln,
+		"Fprint": fmt.Fprint, "Sscan": fmt.Sscan, "Scanf": fmt.Scanf,
+	},
+	"os": {
+		"ReadFile": os.ReadFile, "WriteFile": os.WriteFile, "Open": os.Open,
+		"OpenFile": os.OpenFile, "Create": os.Create, "Remove": os.Remove,
+		"RemoveAll": os.RemoveAll, "Mkdir": os.Mkdir, "MkdirAll": os.MkdirAll,
+		"Rename": os.Rename, "ReadDir": os.ReadDir, "Stat": os.Stat,
+		"Lstat": os.Lstat, "Getenv": os.Getenv, "LookupEnv": os.LookupEnv,
+		"Setenv": os.Setenv, "Unsetenv": os.Unsetenv, "Exit": os.Exit,
+		"Getwd": os.Getwd, "Chdir": os.Chdir, "Getpid": os.Getpid,
+		"Executable": os.Executable, "UserHomeDir": os.UserHomeDir,
+		"Hostname": os.Hostname, "TempDir": os.TempDir,
+		"CreateTemp": os.CreateTemp, "MkdirTemp": os.MkdirTemp,
+	},
+	"strings": {
+		"Split": strings.Split, "Join": strings.Join, "Contains": strings.Contains,
+		"ContainsAny": strings.ContainsAny, "ContainsRune": strings.ContainsRune,
+		"HasPrefix": strings.HasPrefix, "HasSuffix": strings.HasSuffix,
+		"ToUpper": strings.ToUpper, "ToLower": strings.ToLower,
+		"ToTitle": strings.ToTitle, "TrimSpace": strings.TrimSpace,
+		"Trim": strings.Trim, "TrimLeft": strings.TrimLeft,
+		"TrimRight": strings.TrimRight, "TrimPrefix": strings.TrimPrefix,
+		"TrimSuffix": strings.TrimSuffix, "Replace": strings.Replace,
+		"ReplaceAll": strings.ReplaceAll, "Repeat": strings.Repeat,
+		"Fields": strings.Fields, "Index": strings.Index,
+		"IndexAny": strings.IndexAny, "LastIndex": strings.LastIndex,
+		"Count": strings.Count, "EqualFold": strings.EqualFold,
+		"NewReader": strings.NewReader, "SplitN": strings.SplitN,
+		"Cut": strings.Cut, "Map": strings.Map,
+	},
+	"bytes": {
+		"Contains": bytes.Contains, "Equal": bytes.Equal,
+		"Split": bytes.Split, "Join": bytes.Join, "TrimSpace": bytes.TrimSpace,
+		"NewReader": bytes.NewReader, "ToUpper": bytes.ToUpper,
+		"ToLower": bytes.ToLower, "ReplaceAll": bytes.ReplaceAll,
+	},
+	"strconv": {
+		"Atoi": strconv.Atoi, "Itoa": strconv.Itoa, "ParseInt": strconv.ParseInt,
+		"ParseUint": strconv.ParseUint, "ParseFloat": strconv.ParseFloat,
+		"ParseBool": strconv.ParseBool, "FormatInt": strconv.FormatInt,
+		"FormatUint": strconv.FormatUint, "FormatFloat": strconv.FormatFloat,
+		"FormatBool": strconv.FormatBool, "Quote": strconv.Quote, "Unquote": strconv.Unquote,
+	},
+	"time": {
+		"Now": time.Now, "Sleep": time.Sleep, "Since": time.Since,
+		"Until": time.Until, "Unix": time.Unix, "UnixMilli": time.UnixMilli,
+		"Date": time.Date, "Parse": time.Parse, "ParseDuration": time.ParseDuration,
+		"After": time.After, "Tick": time.Tick, "NewTimer": time.NewTimer,
+		"NewTicker": time.NewTicker,
+	},
+	"math": {
+		"Abs": math.Abs, "Max": math.Max, "Min": math.Min, "Sqrt": math.Sqrt,
+		"Pow": math.Pow, "Floor": math.Floor, "Ceil": math.Ceil,
+		"Round": math.Round, "Sin": math.Sin, "Cos": math.Cos, "Tan": math.Tan,
+		"Log": math.Log, "Log10": math.Log10, "Exp": math.Exp, "Mod": math.Mod,
+		"Hypot": math.Hypot, "Inf": math.Inf, "NaN": math.NaN,
+	},
+	"sort": {
+		"Ints": sort.Ints, "Float64s": sort.Float64s, "Strings": sort.Strings,
+		"Slice": sort.Slice, "SliceStable": sort.SliceStable, "Search": sort.Search,
+		"SearchInts": sort.SearchInts, "SearchStrings": sort.SearchStrings,
+	},
+	"regexp": {
+		"MatchString": regexp.MatchString, "Match": regexp.Match,
+		"Compile": regexp.Compile, "MustCompile": regexp.MustCompile,
+		"QuoteMeta": regexp.QuoteMeta,
+	},
+	"errors": {"New": errors.New, "Is": errors.Is, "As": errors.As, "Unwrap": errors.Unwrap},
+	"io": {"ReadAll": io.ReadAll, "Copy": io.Copy, "WriteString": io.WriteString},
+	"bufio": {"NewReader": bufio.NewReader, "NewWriter": bufio.NewWriter, "NewScanner": bufio.NewScanner},
+	"context": {
+		"Background": context.Background, "TODO": context.TODO,
+		"WithCancel": context.WithCancel, "WithTimeout": context.WithTimeout,
+		"WithDeadline": context.WithDeadline, "WithValue": context.WithValue,
+	},
+	"log": {"Println": log.Println, "Printf": log.Printf, "Print": log.Print},
+	"encoding/json": {
+		"Marshal": json.Marshal, "Unmarshal": json.Unmarshal,
+		"MarshalIndent": json.MarshalIndent, "NewEncoder": json.NewEncoder,
+		"NewDecoder": json.NewDecoder, "Valid": json.Valid,
+	},
+	"path/filepath": {
+		"Join": filepath.Join, "Base": filepath.Base, "Dir": filepath.Dir,
+		"Ext": filepath.Ext, "Clean": filepath.Clean, "Abs": filepath.Abs,
+		"Rel": filepath.Rel, "Walk": filepath.Walk, "WalkDir": filepath.WalkDir,
+		"Glob": filepath.Glob, "Match": filepath.Match,
+		"FromSlash": filepath.FromSlash, "ToSlash": filepath.ToSlash,
+	},
+	"os/exec": {"Command": exec.Command, "LookPath": exec.LookPath},
+	"net/http": {
+		"Get": http.Get, "Post": http.Post, "Head": http.Head,
+		"NewRequest": http.NewRequest, "ListenAndServe": http.ListenAndServe,
+		"Serve": http.Serve, "Handle": http.Handle, "HandleFunc": http.HandleFunc,
+		"Error": http.Error, "NotFound": http.NotFound, "Redirect": http.Redirect,
+	},
+	"net/url": {
+		"Parse": url.Parse, "ParseQuery": url.ParseQuery,
+		"QueryEscape": url.QueryEscape, "PathEscape": url.PathEscape,
+		"JoinPath": url.JoinPath,
+	},
+	"crypto/sha256": {"Sum256": sha256.Sum256, "New": sha256.New},
+}
+
 func toArg(v interface{}, t reflect.Type) reflect.Value {
+	if t.Kind() == reflect.Interface {
+		if v == nil {
+			return reflect.Zero(t)
+		}
+		return reflect.ValueOf(v)
+	}
 	switch val := v.(type) {
 	case float64:
 		switch t.Kind() {
@@ -392,6 +598,76 @@ func toArg(v interface{}, t reflect.Type) reflect.Value {
 	return reflect.Zero(t)
 }
 
+var errorType = reflect.TypeOf((*error)(nil)).Elem()
+
+func invoke(fv reflect.Value, args []interface{}) (interface{}, error) {
+	t := fv.Type()
+	vals := make([]reflect.Value, 0, len(args))
+	if t.IsVariadic() {
+		fixed := t.NumIn() - 1
+		if len(args) < fixed {
+			return nil, fmt.Errorf("arity mismatch")
+		}
+		for i, a := range args {
+			if i < fixed {
+				vals = append(vals, toArg(a, t.In(i)))
+			} else {
+				vals = append(vals, toArg(a, t.In(fixed).Elem()))
+			}
+		}
+	} else {
+		if t.NumIn() != len(args) {
+			return nil, fmt.Errorf("arity mismatch")
+		}
+		for i, a := range args {
+			vals = append(vals, toArg(a, t.In(i)))
+		}
+	}
+	out := fv.Call(vals)
+	if len(out) == 0 {
+		return nil, nil
+	}
+	last := out[len(out)-1]
+	if last.Type().Implements(errorType) {
+		if !last.IsNil() {
+			return nil, last.Interface().(error)
+		}
+		if len(out) == 1 {
+			return nil, nil
+		}
+		return out[0].Interface(), nil
+	}
+	return out[0].Interface(), nil
+}
+
+func stdlibLookup(lib, fn string) (reflect.Value, bool) {
+	qual := ""
+	name := fn
+	if i := strings.Index(fn, "."); i >= 0 {
+		qual = fn[:i]
+		name = fn[i+1:]
+	}
+	keys := []string{lib, qual}
+	if lib != "" {
+		if i := strings.LastIndex(lib, "/"); i >= 0 {
+			keys = append(keys, lib[i+1:])
+		} else {
+			keys = append(keys, lib)
+		}
+	}
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		if pkg, ok := stdlib[key]; ok {
+			if f, ok := pkg[name]; ok {
+				return reflect.ValueOf(f), true
+			}
+		}
+	}
+	return reflect.Value{}, false
+}
+
 func call(req Request) (interface{}, error) {
 	switch req.Fn {
 	case "inc":
@@ -416,6 +692,9 @@ func call(req Request) (interface{}, error) {
 	lib := req.Library
 	if lib == "" {
 		lib = strings.SplitN(req.Fn, ".", 2)[0]
+	}
+	if fv, ok := stdlibLookup(lib, req.Fn); ok {
+		return invoke(fv, req.Args)
 	}
 	candidates := []string{
 		"./" + lib + ".so", "./lib" + lib + ".so",
@@ -447,23 +726,7 @@ func call(req Request) (interface{}, error) {
 	if fv.Kind() != reflect.Func {
 		return sym, nil
 	}
-	if fv.Type().IsVariadic() || fv.Type().NumIn() != len(req.Args) {
-		return nil, fmt.Errorf("arity mismatch for %s", name)
-	}
-	vals := make([]reflect.Value, len(req.Args))
-	for i, a := range req.Args {
-		vals[i] = toArg(a, fv.Type().In(i))
-	}
-	out := fv.Call(vals)
-	if len(out) == 0 {
-		return nil, nil
-	}
-	if len(out) >= 2 && !out[len(out)-1].IsNil() {
-		if err, ok := out[len(out)-1].Interface().(error); ok {
-			return nil, err
-		}
-	}
-	return out[0].Interface(), nil
+	return invoke(fv, req.Args)
 }
 
 func main() {
@@ -478,7 +741,12 @@ func main() {
 		var value interface{}
 		var err error
 		if err = json.Unmarshal([]byte(line), &req); err == nil {
+			// Keep library output (fmt.Println, plugin prints) off the JSON-lines
+			// reply channel. It still reaches the user on stderr.
+			origStdout := os.Stdout
+			os.Stdout = os.Stderr
 			value, err = call(req)
+			os.Stdout = origStdout
 		}
 		enc := map[string]interface{}{"ok": err == nil}
 		if err != nil {
@@ -493,6 +761,7 @@ func main() {
 "#
         .to_string(),
         "swift" => r#"import Foundation
+import Glibc
 
 func call(_ req: [String: Any]) throws -> Any {
   let fn = req["fn"] as? String ?? ""
@@ -501,6 +770,29 @@ func call(_ req: [String: Any]) throws -> Any {
   if fn == "add", args.count >= 2, let a = args[0] as? Double, let b = args[1] as? Double { return a + b }
   if fn == "concat", args.count >= 2 { return "\(args[0])\(args[1])" }
   let lib = req["library"] as? String ?? fn
+  let parts = fn.split(separator: ".").map(String.init)
+  let name = parts.last ?? fn
+  func num(_ v: Any) -> Double {
+    if let d = v as? Double { return d }
+    if let n = v as? NSNumber { return n.doubleValue }
+    return Double("\(v)") ?? 0
+  }
+  switch name {
+  case "sqrt": return Foundation.sqrt(num(args[0]))
+  case "pow": return Foundation.pow(num(args[0]), num(args[1]))
+  case "abs": return abs(num(args[0]))
+  case "floor": return Foundation.floor(num(args[0]))
+  case "ceil": return Foundation.ceil(num(args[0]))
+  case "sin": return Foundation.sin(num(args[0]))
+  case "cos": return Foundation.cos(num(args[0]))
+  case "uppercased", "upper":
+    if let s = args.first as? String { return s.uppercased() }
+  case "lowercased", "lower":
+    if let s = args.first as? String { return s.lowercased() }
+  case "count", "length":
+    if let s = args.first as? String { return s.count }
+  default: break
+  }
   let candidates = ["./\(lib).swift", "./Sources/\(lib)/\(lib).swift"]
   for path in candidates where FileManager.default.fileExists(atPath: path) {
     throw NSError(domain: "press", code: 1, userInfo: [NSLocalizedDescriptionKey: "Swift requires a generated wrapper for \(lib)"])
@@ -515,22 +807,28 @@ while let line = readLine(), !line.trimmingCharacters(in: .whitespaces).isEmpty 
       let value = try call(req)
       let out = try JSONSerialization.data(withJSONObject: ["ok": true, "value": value])
       print(String(data: out, encoding: .utf8)!)
+      fflush(stdout)
     }
   } catch {
     let out = try! JSONSerialization.data(withJSONObject: ["ok": false, "error": "\(error)"])
     print(String(data: out, encoding: .utf8)!)
+    fflush(stdout)
   }
 }
 "#
         .to_string(),
-        "csharp" => r#"using System;
+        "csharp" => r#"#pragma warning disable IL2026, IL3050, IL2096, IL2070, IL2075
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
 class PressLoader {
+    static readonly JsonSerializerOptions JsonOpts = new() { TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
     static object? ToType(JsonElement e, Type t) {
         if (e.ValueKind == JsonValueKind.Null) return null;
         if (t == typeof(string)) return e.GetString();
@@ -539,7 +837,63 @@ class PressLoader {
         if (t == typeof(int)) return e.GetInt32();
         if (t == typeof(long)) return e.GetInt64();
         if (t == typeof(bool)) return e.GetBoolean();
-        return JsonSerializer.Deserialize(e.GetRawText(), t);
+        return JsonSerializer.Deserialize(e.GetRawText(), t, JsonOpts);
+    }
+
+    static Type? FindType(string name, string lib) {
+        var candidates = new List<string>();
+        if (!string.IsNullOrEmpty(name)) {
+            candidates.Add(name);
+            candidates.Add("System." + name);
+        }
+        if (!string.IsNullOrEmpty(lib)) {
+            candidates.Add(lib);
+            candidates.Add("System." + lib);
+            if (!string.IsNullOrEmpty(name)) {
+                candidates.Add(lib + "." + name);
+                candidates.Add("System." + lib + "." + name);
+            }
+        }
+        foreach (var c in candidates) {
+            var t = Type.GetType(c, false, true);
+            if (t != null) return t;
+        }
+        var assemblies = new List<Assembly>(AppDomain.CurrentDomain.GetAssemblies());
+        foreach (var dll in Directory.GetFiles(Directory.GetCurrentDirectory(), "*.dll")) {
+            try { assemblies.Add(Assembly.LoadFrom(dll)); } catch { }
+        }
+        foreach (var asm in assemblies) {
+            Type[] types;
+            try { types = asm.GetTypes(); } catch { continue; }
+            foreach (var t in types) {
+                if (t.Name.Equals(name, StringComparison.OrdinalIgnoreCase) ||
+                    (t.FullName ?? "").Equals(name, StringComparison.OrdinalIgnoreCase) ||
+                    t.Name.Equals(lib, StringComparison.OrdinalIgnoreCase) ||
+                    (t.FullName ?? "").Equals(lib, StringComparison.OrdinalIgnoreCase)) return t;
+            }
+        }
+        return null;
+    }
+
+    static object? InvokeType(Type type, string member, List<JsonElement> args) {
+        MethodInfo? match = null;
+        foreach (var m in type.GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance)) {
+            if (m.Name.Equals(member, StringComparison.OrdinalIgnoreCase) && m.GetParameters().Length == args.Count) {
+                match = m;
+                break;
+            }
+        }
+        if (match == null) return null;
+        object? target = null;
+        if (!match.IsStatic) {
+            var ctor = type.GetConstructor(Type.EmptyTypes);
+            if (ctor == null) return null;
+            target = ctor.Invoke(null);
+        }
+        var ps = match.GetParameters();
+        var vals = new object?[ps.Length];
+        for (int i = 0; i < ps.Length; i++) vals[i] = ToType(args[i], ps[i].ParameterType);
+        return match.Invoke(target, vals);
     }
 
     static object? Call(JsonElement req) {
@@ -550,31 +904,23 @@ class PressLoader {
         if (fn == "add" && args.Count >= 2) return args[0].GetDouble() + args[1].GetDouble();
         if (fn == "concat" && args.Count >= 2) return args[0].ToString() + args[1].ToString();
         if (lib == "") lib = fn.Split('.')[0];
-        Assembly? asm = null;
-        foreach (var dll in Directory.GetFiles(Directory.GetCurrentDirectory(), "*.dll")) {
-            try {
-                var cand = Assembly.LoadFrom(dll);
-                if (cand.GetTypes().Any(t => t.Name.Equals(lib, StringComparison.OrdinalIgnoreCase) || (t.Namespace ?? "").StartsWith(lib, StringComparison.OrdinalIgnoreCase))) {
-                    asm = cand;
-                    break;
-                }
-            } catch { }
+        string typeName = fn;
+        string member = fn;
+        int dot = fn.LastIndexOf('.');
+        if (dot > 0) {
+            typeName = fn.Substring(0, dot);
+            member = fn.Substring(dot + 1);
         }
-        if (asm == null) throw new Exception("cannot load .NET assembly for " + lib);
-        string member = fn.StartsWith(lib + ".") ? fn.Substring(lib.Length + 1) : fn;
-        foreach (var type in asm.GetTypes()) {
-            var m = type.GetMethod(member, BindingFlags.Public | BindingFlags.Static | BindingFlags.Instance);
-            if (m == null || m.GetParameters().Length != args.Count) continue;
-            object? target = null;
-            if (!m.IsStatic) {
-                var ctor = type.GetConstructor(Type.EmptyTypes);
-                if (ctor == null) continue;
-                target = ctor.Invoke(null);
-            }
-            var ps = m.GetParameters();
-            var vals = new object?[ps.Length];
-            for (int i = 0; i < ps.Length; i++) vals[i] = ToType(args[i], ps[i].ParameterType);
-            return m.Invoke(target, vals);
+        var type = FindType(typeName, lib);
+        if (type != null) {
+            var r = InvokeType(type, member, args);
+            if (r != null) return r;
+        }
+        // Fallback: look for the simple type name in sandbox assemblies.
+        var fallback = FindType(typeName.Split('.').Last(), lib);
+        if (fallback != null) {
+            var r = InvokeType(fallback, member, args);
+            if (r != null) return r;
         }
         throw new Exception("cannot find member " + fn);
     }
@@ -586,9 +932,9 @@ class PressLoader {
             try {
                 using var doc = JsonDocument.Parse(line);
                 var value = Call(doc.RootElement);
-                Console.WriteLine(JsonSerializer.Serialize(new Dictionary<string, object?> { ["ok"] = true, ["value"] = value }));
+                Console.WriteLine(JsonSerializer.Serialize(new Dictionary<string, object?> { ["ok"] = true, ["value"] = value }, JsonOpts));
             } catch (Exception e) {
-                Console.WriteLine(JsonSerializer.Serialize(new Dictionary<string, object?> { ["ok"] = false, ["error"] = e.Message }));
+                Console.WriteLine(JsonSerializer.Serialize(new Dictionary<string, object?> { ["ok"] = false, ["error"] = e.Message }, JsonOpts));
             }
         }
     }

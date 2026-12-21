@@ -19,36 +19,30 @@ pub(super) fn ensure_toolchains(root: &Path) -> Result<(), String> {
         .collect();
     languages.sort();
     languages.dedup();
+    let store = EnvironmentStore::from_env();
     for lang in languages {
         let Ok(def) = press::ecosystem::resolve_language(&lang) else {
             continue;
         };
-        // For WASM-frontend languages, the backend tool check is not
-        // required to build the project; the frontend_tool is the build-time
-        // requirement. Keep the native shim crate as fallback for when a
-        // real runtime frontend exists, but do not block rho build on the
-        // backend toolchain for languages whose shim_lang is "wasm-frontend".
-        if def.shim_lang.as_deref() != Some("wasm-frontend") {
+        apply_toolchain_env(&store, &def.key);
+        // A WASM-frontend language only needs its backend interpreter when a
+        // call actually enters the host bridge. Guest-local builtins (`add`,
+        // `inc`, `print`, ...) do not need it.
+        let needs_bridge = project_needs_bridge(root, &def.key).unwrap_or(true);
+        let needs_backend = def.shim_lang.as_deref() != Some("wasm-frontend") || needs_bridge;
+        if needs_backend {
             if let Some(check) = def.tool_check.clone() {
-                // A shim whose flags resolve through a detected home (the JVM shim
-                // via ${JAVA_HOME}) does not need the tool binary on PATH - the
-                // headers and library it links are already there. Only demand the
-                // PATH check when no such home was found.
                 let skip_java_home = def
                     .shim_ldflags
                     .as_deref()
                     .is_some_and(|flags| flags.contains("${JAVA_HOME}"))
                     && detect_java_home().is_some();
                 if !skip_java_home && !tool_present(&check) {
-                    install_toolchain(&def, &check)?;
+                    ensure_toolchain(&def, &check, &store)?;
                 }
             }
         }
 
-        // WASM frontends (docs/wasm-the-plan.md / wasm-every-language-plan): the frontend
-        // runs at build time, so its tool must be present before the build
-        // starts. It uses the same confirm/install path as `tool`, and
-        // non-interactive builds error instead of installing.
         if def.shim_lang.as_deref() == Some("wasm-frontend") {
             if let Some(frontend_tool) = def.frontend_tool.clone() {
                 if !tool_present(&frontend_tool) {
@@ -58,6 +52,331 @@ pub(super) fn ensure_toolchains(root: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn project_needs_bridge(root: &Path, language: &str) -> Result<bool, String> {
+    for path in find_pressl_files(root)? {
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+        if press::rho_scan::source_needs_bridge_for_language(&text, language)
+            .map_err(|e| format!("{}: {}", path.display(), e))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn toolchain_root(store: &EnvironmentStore, language: &str) -> PathBuf {
+    store.language_dir(language).join("toolchain")
+}
+
+fn toolchain_dirs(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Option<PathBuf>) {
+    let mut bins = Vec::new();
+    for rel in ["usr/bin", "usr/sbin", "bin", "sbin", "usr/libexec/swift/bin"] {
+        let dir = root.join(rel);
+        if dir.is_dir() {
+            bins.push(dir);
+        }
+    }
+    // JDK layouts keep java/javac under usr/lib/jvm/<name>/bin.
+    if let Ok(entries) = fs::read_dir(root.join("usr/lib/jvm")) {
+        let mut jvms: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        jvms.sort();
+        for jvm in jvms {
+            let bin = jvm.join("bin");
+            if bin.is_dir() {
+                bins.push(bin);
+            }
+        }
+    }
+    let mut libs = Vec::new();
+    for rel in [
+        "usr/lib/x86_64-linux-gnu",
+        "lib/x86_64-linux-gnu",
+        "usr/lib/aarch64-linux-gnu",
+        "lib/aarch64-linux-gnu",
+        "usr/lib",
+        "lib",
+    ] {
+        let dir = root.join(rel);
+        if dir.is_dir() {
+            libs.push(dir);
+        }
+    }
+    let mut ruby_libs = Vec::new();
+    for rel in [
+        "usr/lib/ruby",
+        "usr/lib/x86_64-linux-gnu/ruby",
+        "usr/lib/aarch64-linux-gnu/ruby",
+    ] {
+        let dir = root.join(rel);
+        if dir.is_dir() {
+            ruby_libs.push(dir.clone());
+            if let Ok(entries) = fs::read_dir(&dir) {
+                let mut children: Vec<_> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                children.sort();
+                for child in children {
+                    let is_gems = child
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n == "gems" || n == "vendor_ruby");
+                    ruby_libs.push(child.clone());
+                    if is_gems {
+                        if let Ok(grand) = fs::read_dir(&child) {
+                            let mut g: Vec<_> = grand
+                                .flatten()
+                                .map(|e| e.path())
+                                .filter(|p| p.is_dir())
+                                .collect();
+                            g.sort();
+                            ruby_libs.extend(g);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut java_home = None;
+    if let Ok(entries) = fs::read_dir(root.join("usr/lib/jvm")) {
+        let mut jvms: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        jvms.sort();
+        for jvm in jvms {
+            if jvm.join("bin/java").is_file() {
+                java_home = Some(jvm);
+            }
+        }
+    }
+    (bins, libs, ruby_libs, java_home)
+}
+
+fn prepend_env_paths(var: &str, paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let old = std::env::var(var).unwrap_or_default();
+    let mut parts: Vec<String> = paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    if !old.is_empty() {
+        for p in old.split(':') {
+            if !parts.iter().any(|x| x == p) {
+                parts.push(p.to_string());
+            }
+        }
+    }
+    std::env::set_var(var, parts.join(":"));
+}
+
+fn apply_toolchain_env(store: &EnvironmentStore, language: &str) {
+    let root = toolchain_root(store, language);
+    if !root.is_dir() {
+        return;
+    }
+    ensure_tool_aliases(&root, language);
+    let (bins, libs, ruby_libs, java_home) = toolchain_dirs(&root);
+    prepend_env_paths("PATH", &bins);
+    prepend_env_paths("LD_LIBRARY_PATH", &libs);
+    if !ruby_libs.is_empty() {
+        prepend_env_paths("RUBYLIB", &ruby_libs);
+    }
+    if let Some(home) = java_home {
+        std::env::set_var("JAVA_HOME", home);
+    }
+}
+
+fn ensure_toolchain(
+    def: &LanguageDef,
+    check: &str,
+    store: &EnvironmentStore,
+) -> Result<(), String> {
+    if tool_present(check) {
+        return Ok(());
+    }
+    match install_toolchain_into_sandbox(def, store) {
+        Ok(true) => {
+            apply_toolchain_env(store, &def.key);
+            if tool_present(check) {
+                return Ok(());
+            }
+        }
+        Ok(false) => {}
+        Err(e) => {
+            // Fall through to the system package-manager path so the user sees
+            // the same actionable error/prompt as before.
+            let _ = e;
+        }
+    }
+    install_toolchain(def, check)
+}
+
+/// Install the distro packages for a toolchain into the global language
+/// sandbox (`$PRESS_RHO_HOME/<language>/toolchain`) without root. Returns
+/// `Ok(false)` when apt/dpkg is not available.
+fn install_toolchain_into_sandbox(
+    def: &LanguageDef,
+    store: &EnvironmentStore,
+) -> Result<bool, String> {
+    if !command_exists("apt-get") || !command_exists("apt-cache") || !command_exists("dpkg-deb")
+    {
+        return Ok(false);
+    }
+    let Some(packages) = def.toolchain_packages.get("apt") else {
+        return Ok(false);
+    };
+    if packages.trim().is_empty() {
+        return Ok(false);
+    }
+    let root = toolchain_root(store, &def.key);
+    let ready = root.join(".ready");
+    if ready.is_file() {
+        return Ok(true);
+    }
+    let sandbox = store.language_dir(&def.key);
+    fs::create_dir_all(&sandbox)
+        .map_err(|e| format!("cannot create {}: {}", sandbox.display(), e))?;
+    let staging = sandbox.join(format!(
+        ".toolchain-download-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(&staging)
+        .map_err(|e| format!("cannot create {}: {}", staging.display(), e))?;
+
+    let requested: Vec<String> = packages
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+    let output = Command::new("apt-cache")
+        .args([
+            "depends",
+            "--recurse",
+            "--no-recommends",
+            "--no-suggests",
+            "--no-conflicts",
+            "--no-breaks",
+            "--no-replaces",
+            "--no-enhances",
+        ])
+        .args(&requested)
+        .output()
+        .map_err(|e| format!("apt-cache failed: {}", e))?;
+    let mut names: std::collections::BTreeSet<String> = requested.iter().cloned().collect();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if line.starts_with(char::is_whitespace) || line.trim().is_empty() {
+            continue;
+        }
+        let name = line.split(':').next().unwrap_or("").trim();
+        if !name.is_empty() && !name.contains('<') && !name.contains('>') {
+            names.insert(name.to_string());
+        }
+    }
+    let names: Vec<String> = names.into_iter().collect();
+    let dl = Command::new("apt-get")
+        .arg("download")
+        .args(&names)
+        .current_dir(&staging)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("apt-get download failed: {}", e))?;
+    if !dl.status.success() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!(
+            "apt-get download failed: {}",
+            String::from_utf8_lossy(&dl.stderr).trim()
+        ));
+    }
+    fs::create_dir_all(&root)
+        .map_err(|e| format!("cannot create {}: {}", root.display(), e))?;
+    let mut debs: Vec<_> = fs::read_dir(&staging)
+        .map_err(|e| format!("cannot read {}: {}", staging.display(), e))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("deb"))
+        .collect();
+    debs.sort();
+    for deb in debs {
+        let status = Command::new("dpkg-deb")
+            .arg("-x")
+            .arg(&deb)
+            .arg(&root)
+            .status()
+            .map_err(|e| format!("dpkg-deb failed: {}", e))?;
+        if !status.success() {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!("dpkg-deb could not extract {}", deb.display()));
+        }
+    }
+    let _ = fs::remove_dir_all(&staging);
+    ensure_tool_aliases(&root, &def.key);
+    fs::write(&ready, packages).map_err(|e| format!("cannot write {}: {}", ready.display(), e))?;
+    Ok(true)
+}
+
+/// Create the command names the bridge expects when a package only installs
+/// a versioned binary (for example `lua5.4` -> `lua`).
+fn ensure_tool_aliases(root: &Path, language: &str) {
+    let bin = root.join("usr/bin");
+    if !bin.is_dir() {
+        return;
+    }
+    let mut aliases: Vec<(&str, Vec<String>)> = Vec::new();
+    match language {
+        "lua" => aliases.push(("lua", vec!["lua5.4".into(), "lua5.3".into()])),
+        "php" => aliases.push(("php", Vec::new())),
+        "node" | "javascript" | "typescript" => {
+            aliases.push(("node", vec!["nodejs".into()]));
+        }
+        _ => {}
+    }
+    for (alias, mut candidates) in aliases {
+        if bin.join(alias).exists() {
+            continue;
+        }
+        if candidates.is_empty() {
+            if let Ok(entries) = fs::read_dir(&bin) {
+                let mut names: Vec<String> = entries
+                    .flatten()
+                    .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
+                    .filter(|n| n.starts_with(alias) && n != alias)
+                    .filter(|n| {
+                        if alias == "php" {
+                            n.strip_prefix("php")
+                                .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                names.sort();
+                names.reverse();
+                candidates = names;
+            }
+        }
+        if let Some(target) = candidates
+            .iter()
+            .find(|c| bin.join(c).is_file())
+            .cloned()
+        {
+            #[cfg(unix)]
+            {
+                let _ = std::os::unix::fs::symlink(&target, bin.join(alias));
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = fs::copy(bin.join(&target), bin.join(alias));
+            }
+        }
+    }
 }
 
 pub(super) fn install_toolchain(def: &LanguageDef, check: &str) -> Result<(), String> {

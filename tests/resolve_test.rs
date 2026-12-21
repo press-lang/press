@@ -311,3 +311,39 @@ fn reserved_language_names_are_rejected() {
     }
     assert!(press::ecosystem::resolve_language_in(&registry, "qx").is_ok());
 }
+
+#[test]
+fn auto_steal_parses_and_resolves_go_calls() {
+    let auto = parse("steal(*AUTO*)");
+    match &auto {
+        Expr::Steal { library, language, .. } => {
+            assert_eq!(library, "*AUTO*");
+            assert_eq!(language, "go");
+        }
+        other => panic!("unexpected: {:?}", other),
+    }
+    let expr = parse("fmt.Println(\"hi\")");
+    let read = parse("ReadFile(\"x\")");
+    let scope = build_scope(&[auto, expr, read], None).expect("scope failed");
+    let target = resolve_call("fmt.Println", &scope, &BTreeSet::new())
+        .expect("resolve")
+        .expect("foreign");
+    assert_eq!(target.language, "go");
+    assert_eq!(target.library, "fmt");
+    let bare = resolve_call("ReadFile", &scope, &BTreeSet::new())
+        .expect("resolve")
+        .expect("foreign");
+    assert_eq!(bare.library, "os");
+}
+
+#[test]
+fn auto_steal_resolves_any_language_calls() {
+    let auto = parse("steal(*AUTO* @ python)");
+    let expr = parse("math.sqrt(9)@python");
+    let scope = build_scope(&[auto, expr], None).expect("scope failed");
+    let target = resolve_call("math.sqrt", &scope, &BTreeSet::new())
+        .expect("resolve")
+        .expect("foreign");
+    assert_eq!(target.language, "python");
+    assert_eq!(target.library, "math");
+}

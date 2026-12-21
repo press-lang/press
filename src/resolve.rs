@@ -81,6 +81,24 @@ pub fn build_scope(exprs: &[Expr], index_dir: Option<&std::path::Path>) -> Resul
     for e in exprs {
         collect_bindings(e, &mut scope);
     }
+    // `steal(*AUTO*)` / `steal(*AUTO* @ lang)` expands to the modules used by
+    // calls in this module.
+    let auto = crate::auto_steal::scan_auto(exprs);
+    if auto.present {
+        for (language, modules) in &auto.modules {
+            for module in modules.keys() {
+                if !scope.steals.iter().any(|s| {
+                    language_key(&s.language) == language_key(language) && s.library == *module
+                }) {
+                    scope.steals.push(StealBinding {
+                        library: module.clone(),
+                        language: language.clone(),
+                        alias: None,
+                    });
+                }
+            }
+        }
+    }
     // Duplicate aliases are a compile error: they can never resolve.
     let mut seen_aliases = BTreeSet::new();
     for s in scope.steals.iter().chain(scope.uses.iter()) {
@@ -118,11 +136,15 @@ fn collect_bindings(expr: &Expr, scope: &mut Scope) {
             language,
             alias,
             ..
-        } => scope.steals.push(StealBinding {
-            library: library.clone(),
-            language: language.clone(),
-            alias: alias.clone(),
-        }),
+        } => {
+            if !crate::auto_steal::is_auto_library(library) {
+                scope.steals.push(StealBinding {
+                    library: library.clone(),
+                    language: language.clone(),
+                    alias: alias.clone(),
+                });
+            }
+        }
         Expr::Use { library, language } => scope.uses.push(StealBinding {
             library: library.clone(),
             language: language.clone(),
@@ -213,6 +235,32 @@ pub fn resolve_call(
                 language: s.language.clone(),
             }));
         }
+    }
+    // Calls can name their module directly: `fmt.Println`, `math.sqrt`, and
+    // `fs.readFileSync` bind to the matching stolen module for that language.
+    let matches = |s: &&StealBinding| {
+        crate::auto_steal::module_for_call_in_language(&s.language, name)
+            .is_some_and(|(module, _)| module == s.library)
+    };
+    let steal_hits: Vec<&StealBinding> = scope.steals.iter().filter(matches).collect();
+    if steal_hits.len() == 1 {
+        return Ok(Some(Target {
+            library: steal_hits[0].library.clone(),
+            language: steal_hits[0].language.clone(),
+        }));
+    }
+    if steal_hits.len() > 1 {
+        return Err(ambiguity_error(name, &steal_hits));
+    }
+    let use_hits: Vec<&StealBinding> = scope.uses.iter().filter(matches).collect();
+    if use_hits.len() == 1 {
+        return Ok(Some(Target {
+            library: use_hits[0].library.clone(),
+            language: use_hits[0].language.clone(),
+        }));
+    }
+    if use_hits.len() > 1 {
+        return Err(ambiguity_error(name, &use_hits));
     }
     // 3+4. steal heads and use members. A library serves a bare name when the
     // name is a known member (index data) or, when no steal in the module has
