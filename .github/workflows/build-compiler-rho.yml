@@ -132,7 +132,16 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           ls -la target/release/presslang target/release/rho
-          ./target/release/rho help
+          if out=$(./target/release/rho help 2>&1); then
+            printf '%s\n' "$out"
+          else
+            code=$?
+            printf '%s\n' "$out"
+            otool -L target/release/rho || true
+            otool -l target/release/rho | grep -A2 LC_RPATH || true
+            echo "::error title=rho help failed::$(printf '%s' "$out" | tail -n 5 | tr '\n' ' ')"
+            exit "$code"
+          fi
           # Stamp the binaries with the commit they were built from, so a
           # downstream job can refuse anything but this run's fresh compiler.
           printf '%s\n' "$GITHUB_SHA" > target/release/press-binaries.commit
