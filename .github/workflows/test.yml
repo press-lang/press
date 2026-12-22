@@ -264,7 +264,8 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          dnf install -y git curl ca-certificates tar xz gcc gcc-c++ make \
+          dnf install -y --setopt=max_parallel_downloads=10 \
+            git curl ca-certificates tar xz gcc gcc-c++ make \
             python3 ruby-devel lua-devel lua nodejs npm java-25-openjdk-devel lld \
             zlib-devel libxml2-devel libffi-devel ncurses-devel libzstd-devel
 
