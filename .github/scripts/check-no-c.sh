@@ -21,7 +21,12 @@ c_files=$(git ls-files '*.c' '*.cpp' '*.cc' '*.h' 2>/dev/null || find . -name '*
 # `git ls-files` still lists files deleted in the worktree but not yet
 # committed; the gate checks source on disk, so drop nonexistent paths.
 filtered_c=""
-for f in $c_files; do [ -e "$f" ] && filtered_c="$filtered_c $f"; done
+for f in $c_files; do
+  # `find` prints paths with a leading `./`; strip it so the allow-list below
+  # matches the same way as `git ls-files` output.
+  f=${f#./}
+  [ -e "$f" ] && filtered_c="$filtered_c $f"
+done
 c_files=$filtered_c
 bad_c=""
 for f in $c_files; do
