@@ -30,26 +30,6 @@ name: Build compiler + rho
 
 on:
   workflow_call:
-  push:
-    branches: [main, master]
-    paths:
-      - '.github/workflows/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'src/**'
-      - 'tests/pressui_test.rs'
-      - 'vendor/**'
-      - 'build.rs'
-  pull_request:
-    branches: [main, master]
-    paths:
-      - '.github/workflows/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'src/**'
-      - 'tests/pressui_test.rs'
-      - 'vendor/**'
-      - 'build.rs'
   workflow_dispatch:
 
 permissions:
@@ -64,9 +44,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-latest is arm64 and often sits queued for a long time on
-        # GitHub-hosted capacity. The Intel image is a separate pool.
-        os: [macos-15-intel, windows-latest]
+        # macos-latest is arm64 (macOS 26). The Intel pool (macos-15-intel)
+        # queues for a long time, so use the arm64 image.
+        os: [macos-latest, windows-latest]
 
     defaults:
       run:
@@ -83,11 +63,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/llvm21
-          key: llvm21-macos-conda-21.1.8-v1
+          key: llvm21-macos-conda-21.1.8-${{ runner.arch }}-v1
 
-      # Homebrew has no Intel macOS bottles for llvm@21, so `brew install`
-      # builds LLVM from source and never finishes. The script uses the
-      # prebuilt conda-forge LLVM 21 instead.
+      # Use the prebuilt conda-forge LLVM 21: Homebrew has no Intel bottles,
+      # and the conda env is cached between runs.
       - name: Install LLVM 21 (macOS)
         if: runner.os == 'macOS'
         run: sh .github/scripts/install-llvm21-macos.sh

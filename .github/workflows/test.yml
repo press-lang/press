@@ -21,9 +21,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-latest is arm64 and often sits queued for a long time on
-        # GitHub-hosted capacity. The Intel image is a separate pool.
-        os: [macos-15-intel, windows-latest]
+        # macos-latest is arm64 (macOS 26). The Intel pool (macos-15-intel)
+        # queues for a long time, so use the arm64 image.
+        os: [macos-latest, windows-latest]
 
     defaults:
       run:
@@ -42,7 +42,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/llvm21
-          key: llvm21-macos-conda-21.1.8-v1
+          key: llvm21-macos-conda-21.1.8-${{ runner.arch }}-v1
 
       # Homebrew has no Intel macOS bottles for llvm@21, so `brew install`
       # builds LLVM from source and never finishes. The script uses the
@@ -265,3 +265,8 @@ jobs:
 
       - name: Run tests
         run: cargo test --no-fail-fast --features llvm-force-dynamic
+
+  # Run the compiler + rho build in the same workflow run as the tests, so one
+  # push runs everything at once.
+  build:
+    uses: ./.github/workflows/build-compiler-rho.yml
