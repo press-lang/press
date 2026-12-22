@@ -1,0 +1,71 @@
+# Build and publish the Docker images that the Linux CI jobs run in.
+#
+# Each image carries all system packages, LLVM 21 and the pinned Rust
+# toolchain. Jobs pull the image and skip every install step.
+#
+# Images are published to GHCR (ghcr.io/<repo>/ci-<name>:latest). They are
+# rebuilt on changes to docker/ci or rust-toolchain.toml, on a weekly
+# schedule (base distro updates), and on manual dispatch.
+
+name: CI images
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'docker/ci/**'
+      - '.github/workflows/ci-images.yml'
+      - 'rust-toolchain.toml'
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build:
+    name: Build ci-${{ matrix.name }} image
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu
+            dockerfile: docker/ci/ubuntu.Dockerfile
+          - name: ubuntu-32bit
+            dockerfile: docker/ci/ubuntu-32bit.Dockerfile
+          - name: fedora
+            dockerfile: docker/ci/fedora.Dockerfile
+          - name: arch
+            dockerfile: docker/ci/arch.Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read pinned Rust version
+        id: rust
+        run: |
+          version=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml | head -n 1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: true
+          build-args: RUST_VERSION=${{ steps.rust.outputs.version }}
+          tags: ${{ env.REGISTRY }}/${{ github.repository }}/ci-${{ matrix.name }}:latest
+          cache-from: type=gha,scope=ci-${{ matrix.name }}
+          cache-to: type=gha,mode=min,scope=ci-${{ matrix.name }}
