@@ -18,15 +18,24 @@ esac
 
 root="${RUNNER_TEMP:-/tmp}/llvm21"
 prefix="$root/env"
-mkdir -p "$root"
 
-curl -fsSL -o "$root/micromamba" \
-    "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-$arch"
-chmod +x "$root/micromamba"
+have_llvm() {
+    [ -x "$prefix/bin/llvm-config" ] && \
+        { [ -x "$prefix/bin/ld.lld" ] || [ -x "$prefix/bin/ld64.lld" ]; }
+}
 
-# lld is installed too: press links with ld.lld/ld64.lld, no C driver.
-MAMBA_ROOT_PREFIX="$root/mamba" "$root/micromamba" create -y -q -p "$prefix" \
-    -c conda-forge --override-channels llvmdev=21.1.8 lld=21.1.8
+if have_llvm; then
+    echo "Using cached LLVM 21 at $prefix"
+else
+    mkdir -p "$root"
+    curl -fsSL -o "$root/micromamba" \
+        "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-$arch"
+    chmod +x "$root/micromamba"
+
+    # lld is installed too: press links with ld.lld/ld64.lld, no C driver.
+    MAMBA_ROOT_PREFIX="$root/mamba" "$root/micromamba" create -y -q -p "$prefix" \
+        -c conda-forge --override-channels llvmdev=21.1.8 lld=21.1.8
+fi
 
 prefix_real="$prefix"
 # llvm-config may be a wrapper script; resolve the real prefix.

@@ -30,6 +30,26 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      # Cache the downloaded packages and the conda LLVM env, so a run only
+      # installs what the previous run did not already fetch.
+      - name: Make apt cache writable (Linux)
+        if: runner.os == 'Linux'
+        run: sudo chown -R "$(id -un):$(id -gn)" /var/cache/apt/archives
+
+      - name: Cache apt packages (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/apt/archives
+          key: apt-archives-${{ runner.os }}-v1
+
+      - name: Cache LLVM 21 (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm21
+          key: llvm21-macos-conda-21.1.8-v1
+
       # press pins LLVM 21 through inkwell/llvm-sys. llvm-sys' build script
       # reads LLVM_SYS_211_PREFIX, so LLVM must exist before any cargo command
       # that builds the crate - including `cargo check`.
@@ -162,6 +182,15 @@ jobs:
         with:
           targets: i686-unknown-linux-gnu
 
+      - name: Make apt cache writable
+        run: sudo chown -R "$(id -un):$(id -gn)" /var/cache/apt/archives
+
+      - name: Cache apt packages
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/apt/archives
+          key: apt-archives-${{ runner.os }}-32bit-v1
+
       - name: Install LLVM 21
         run: |
           wget -q https://apt.llvm.org/llvm.sh
@@ -217,6 +246,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Cache dnf packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/cache/dnf
+            /var/cache/libdnf5
+          key: dnf-cache-fedora-v1
+
+      - name: Cache rustup
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rustup
+            ~/.cargo/bin
+          key: rustup-fedora-${{ hashFiles('rust-toolchain.toml') }}
+
       - name: Install build dependencies
         run: |
           dnf install -y git curl ca-certificates tar xz gcc gcc-c++ make \
@@ -243,6 +288,20 @@ jobs:
     container: archlinux:latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Cache pacman packages
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-cache-arch-v1
+
+      - name: Cache rustup
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rustup
+            ~/.cargo/bin
+          key: rustup-arch-${{ hashFiles('rust-toolchain.toml') }}
 
       - name: Install build dependencies
         run: |
