@@ -51,6 +51,10 @@ fi
 
 if [ -n "${GITHUB_ENV:-}" ]; then
     echo "LLVM_SYS_211_PREFIX=$prefix_real" >> "$GITHUB_ENV"
+    # The conda LLVM archives link against conda's libc++ and helper
+    # libraries. Put the conda lib dir in the binary's runtime search path so
+    # the built binaries can load them.
+    echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,$prefix_real/lib" >> "$GITHUB_ENV"
 fi
 if [ -n "${GITHUB_PATH:-}" ]; then
     echo "$prefix_real/bin" >> "$GITHUB_PATH"
