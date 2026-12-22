@@ -43,20 +43,12 @@ jobs:
           echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
 
+      # Homebrew has no Intel macOS bottles for llvm@21, so `brew install`
+      # builds LLVM from source and never finishes. The script uses the
+      # prebuilt conda-forge LLVM 21 instead.
       - name: Install LLVM 21 (macOS)
         if: runner.os == 'macOS'
-        run: |
-          brew install llvm@21
-          brew install lld || true
-          prefix="$(brew --prefix llvm@21)"
-          version="$("$prefix/bin/llvm-config" --version)"
-          echo "LLVM $version at $prefix"
-          case "$version" in
-            21.*) ;;
-            *) echo "LLVM 21 required, got $version"; exit 1 ;;
-          esac
-          echo "LLVM_SYS_211_PREFIX=$prefix" >> "$GITHUB_ENV"
-          echo "$prefix/bin" >> "$GITHUB_PATH"
+        run: sh .github/scripts/install-llvm21-macos.sh
 
       # Official LLVM Windows installers ship no llvm-config or static libs.
       # This prebuilt package has the full LLVM 21.1.8 + LLD libraries built
