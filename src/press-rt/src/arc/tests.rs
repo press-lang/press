@@ -33,13 +33,14 @@ fn retain_release_balance() {
 #[test]
 fn immortal_is_noop() {
     let p = arc_alloc(0, 4);
-    #[allow(clippy::mut_from_ref)]
-    let hp = unsafe { &mut *(header_of(p) as *mut Header) };
-    hp.flags |= FLAG_IMMORTAL;
+    // Touch the header through the raw pointer for each access: holding a
+    // `&mut Header` across the retain/release calls would alias the `&mut`
+    // those helpers create (stacked-borrows UB under Miri).
+    unsafe { (*(header_of(p) as *mut Header)).flags |= FLAG_IMMORTAL };
     arc_retain_local(p);
     arc_release_local(p);
     assert_eq!(counts(p).0, 1);
-    hp.flags &= !FLAG_IMMORTAL;
+    unsafe { (*(header_of(p) as *mut Header)).flags &= !FLAG_IMMORTAL };
     arc_release_local(p);
 }
 

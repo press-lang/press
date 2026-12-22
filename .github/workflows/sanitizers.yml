@@ -28,6 +28,11 @@ jobs:
       # std::thread fan-out; both run under ASan/TSan below instead.
       - name: Miri test
         working-directory: src/press-rt
+        env:
+          # The repo's rust-toolchain.toml pins a stable toolchain; that
+          # directory override beats the installed nightly. Force nightly
+          # so cargo uses the toolchain that has miri and rust-src.
+          RUSTUP_TOOLCHAIN: nightly
         run: |
           cargo miri test --lib -- \
             --exact \
@@ -52,7 +57,15 @@ jobs:
       - name: ASan test
         working-directory: src/press-rt
         env:
+          # -Zbuild-std and the sanitizer flags need nightly, not the
+          # rust-toolchain.toml stable override.
+          RUSTUP_TOOLCHAIN: nightly
           RUSTFLAGS: "-Zsanitizer=address"
+          # Host error values (error_value in value.rs) are intentionally
+          # leaked process-lifetime strings; the tests exercise them, so
+          # LeakSanitizer would always report them at exit. ASan still checks
+          # all memory-error classes.
+          ASAN_OPTIONS: detect_leaks=0
         run: cargo test -Zbuild-std=std --target x86_64-unknown-linux-gnu --lib
 
   tsan:
@@ -67,5 +80,12 @@ jobs:
       - name: TSan test
         working-directory: src/press-rt
         env:
+          # -Zbuild-std and the sanitizer flags need nightly, not the
+          # rust-toolchain.toml stable override.
+          RUSTUP_TOOLCHAIN: nightly
           RUSTFLAGS: "-Zsanitizer=thread"
-        run: cargo test -Zbuild-std=std --target x86_64-unknown-linux-gnu --lib
+        # One test at a time: the tests share the process-global cycle table
+        # in arc.rs, so when the harness runs them in parallel TSan reports
+        # races between two unrelated tests' blocks. The threaded ARC test
+        # spawns its own threads and still runs under TSan.
+        run: cargo test -Zbuild-std=std --target x86_64-unknown-linux-gnu --lib -- --test-threads=1
