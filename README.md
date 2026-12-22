@@ -1,16 +1,18 @@
 # press
 
-press is a small ahead-of-time compiled language that links through LLVM 21 and connects to libraries from other language ecosystems with the `rho` package tool.
+press is a small ahead-of-time compiled language. It compiles through LLVM 21 and connects to libraries from other language ecosystems with the `rho` package tool.
 
-**Full documentation lives in the [press wiki](https://github.com/press-lang/press/wiki).** This README only covers the basics.
+**Full documentation lives in the [press wiki](https://github.com/press-lang/press/wiki).** This README covers the basics and links to the full pages.
 
 ## Binaries
 
 | Binary | Purpose |
 |--------|---------|
 | `presslang` | REPL interpreter for the expression subset |
-| `rho` | Package tool: `rho init`, `rho build`, `rho code`, `rho help`, plus the no-argument menu |
+| `rho` | Package tool, builder, chooser menu, and plugin/environment manager |
 | `press_bench` | Benchmark harness used by `bench/run.sh` |
+| `press_wasm_frontend` | Build-time WASM guest generator used by `rho build` |
+| `wasm_frontend_default` | Minimal fallback frontend for empty libraries |
 
 ## Quick start
 
@@ -21,15 +23,44 @@ LLVM_SYS_211_PREFIX=/usr/lib/llvm-21 cargo build --release
 ./press
 ```
 
-`rho build` scans `.pressl` files for `steal()`/`use()`, writes `rho.list` and `pressINDEX/`, prepares language environments under `$HOME/.rho` (or `PRESS_RHO_HOME`), compiles through LLVM, and links the executable.
+`rho build` scans `.pressl` files for `steal()`/`use()` (including `steal(*AUTO*)`), writes `rho.list` and `pressINDEX/`, prepares language environments under `$HOME/.rho` (or `PRESS_RHO_HOME`), installs missing packages, lowers foreign calls through the WASM frontend or host bridge, and links the executable with `ld.lld`. Missing host toolchains are installed into the language sandbox without root when possible; otherwise `rho` asks before using the system package manager.
+
+## Example
+
+```text
+steal(*AUTO* @ python)
+print(math.sqrt(9)@python)@python
+```
+
+Press also builds without foreign dependencies:
+
+```text
+def(add, a, b)( a + b )
+update(x = add(1, 2))
+```
+
+## What press provides
+
+- In-process LLVM 21 optimization and object emission, with direct `ld.lld` linking; no C compiler driver is required.
+- Native arrays and objects, mandatory automatic reference counting (ARC) with cycle collection, `tidy()`/`gc()`, `try`, and `spawn`/`join`.
+- `steal()` and `use()` for libraries from C, C++, C#, Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript and WebAssembly. `steal(*AUTO*)` infers modules from calls.
+- A host bridge for native packages that a script frontend cannot lower to WASM.
+- Plugins with the `@tag` call form, plus the pressUI UI plugin.
+- A REPL interpreter (`presslang`) and agent tooling (`rho code`, `rho --agent`).
 
 ## Wiki
 
 - [Getting Started](https://github.com/press-lang/press/wiki/Getting-Started)
-- [Language](https://github.com/press-lang/press/wiki/Syntax)
+- [Installation](https://github.com/press-lang/press/wiki/Installation)
+- [Syntax](https://github.com/press-lang/press/wiki/Syntax)
 - [Builtins](https://github.com/press-lang/press/wiki/Builtins) — one page per builtin
-- [rho and tools](https://github.com/press-lang/press/wiki/rho)
+- [Steal and Use](https://github.com/press-lang/press/wiki/Steal-and-Use)
+- [Foreign Calls](https://github.com/press-lang/press/wiki/Foreign-Calls)
 - [Ecosystems](https://github.com/press-lang/press/wiki/Ecosystems)
+- [Host Bridge](https://github.com/press-lang/press/wiki/Host-Bridge)
+- [Plugins](https://github.com/press-lang/press/wiki/Plugins)
+- [rho and tools](https://github.com/press-lang/press/wiki/rho)
+- [Environment Store](https://github.com/press-lang/press/wiki/Environment-Store)
 - [Building and testing](https://github.com/press-lang/press/wiki/Building)
 
 ## Ecosystem

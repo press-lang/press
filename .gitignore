@@ -28,6 +28,7 @@ target_test/tmp_test/
 press
 press.ll
 press.o
+press_unit_*.o
 press.s
 press_bin
 press_plugins_gen.c
