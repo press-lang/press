@@ -44,9 +44,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-latest is arm64 (macOS 26). The Intel pool (macos-15-intel)
-        # queues for a long time, so use the arm64 image.
-        os: [macos-latest, windows-latest]
+        # GitHub-hosted macOS arm64 (macos-latest) is starved: jobs wait
+        # about 15 minutes and then get cancelled. The Intel label does get
+        # a runner, after a shorter queue.
+        os: [macos-15-intel, windows-latest]
 
     defaults:
       run:
