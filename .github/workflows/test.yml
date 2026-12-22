@@ -7,7 +7,14 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: read
+  packages: read
+
 jobs:
+  # macOS and Windows run on the host; Linux runs in the prebuilt CI image
+  # (see .github/workflows/ci-images.yml) so no dependencies are installed
+  # per run.
   test:
     name: Test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -16,7 +23,7 @@ jobs:
       matrix:
         # macos-latest is arm64 and often sits queued for a long time on
         # GitHub-hosted capacity. The Intel image is a separate pool.
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        os: [macos-15-intel, windows-latest]
 
     defaults:
       run:
@@ -30,38 +37,12 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      # Cache the downloaded packages and the conda LLVM env, so a run only
-      # installs what the previous run did not already fetch.
-      - name: Make apt cache writable (Linux)
-        if: runner.os == 'Linux'
-        run: sudo chown -R "$(id -un):$(id -gn)" /var/cache/apt/archives
-
-      - name: Cache apt packages (Linux)
-        if: runner.os == 'Linux'
-        uses: actions/cache@v4
-        with:
-          path: /var/cache/apt/archives
-          key: apt-archives-${{ runner.os }}-v1
-
       - name: Cache LLVM 21 (macOS)
         if: runner.os == 'macOS'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/llvm21
           key: llvm21-macos-conda-21.1.8-v1
-
-      # press pins LLVM 21 through inkwell/llvm-sys. llvm-sys' build script
-      # reads LLVM_SYS_211_PREFIX, so LLVM must exist before any cargo command
-      # that builds the crate - including `cargo check`.
-      - name: Install LLVM 21 (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          wget -q https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh 21
-          sudo apt-get install -y llvm-21-dev libpolly-21-dev zlib1g-dev libffi-dev libxml2-dev
-          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
-          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
 
       # Homebrew has no Intel macOS bottles for llvm@21, so `brew install`
       # builds LLVM from source and never finishes. The script uses the
@@ -93,31 +74,6 @@ jobs:
           echo "LLVM_SYS_211_PREFIX=$prefix" >> "$GITHUB_ENV"
           echo "$prefix/bin" >> "$GITHUB_PATH"
 
-      # The shim tests build each Rust shim crate and run the resulting
-      # binary (no C++ anywhere, §18). Python needs only `python3` (the
-      # shim hosts it as a persistent child); Ruby, Lua and the JVM need
-      # their runtime libraries. Missing toolchains skip, not fail.
-      - name: Install shim toolchains (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get install -y python3 ruby-dev liblua5.4-dev lua5.4 default-jdk
-          # The lua-dev package ships the headers; the interpreter package ships
-          # `lua5.4`. `rho build` checks for `lua`, so give it the usual name.
-          sudo ln -sf /usr/bin/lua5.4 /usr/local/bin/lua
-
-      # The Wasm shim is written against the pinned wasmtime C API. Fetch that
-      # release and point the registry's `${WASMTIME_*}` flags at it, so the
-      # Wasm tests execute instead of skipping for missing dev files.
-      - name: Install wasmtime C API (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          wasmtime=wasmtime-v51.0.0-x86_64-linux-c-api
-          curl -sSL -o "/tmp/$wasmtime.tar.xz" \
-            "https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/$wasmtime.tar.xz"
-          tar -xJf "/tmp/$wasmtime.tar.xz" -C /tmp
-          echo "WASMTIME_CFLAGS=-I/tmp/$wasmtime/include" >> "$GITHUB_ENV"
-          echo "WASMTIME_LDFLAGS=-L/tmp/$wasmtime/lib -lwasmtime -Wl,-rpath,/tmp/$wasmtime/lib" >> "$GITHUB_ENV"
-
       - name: Cache cargo registry
         uses: actions/cache@v4
         with:
@@ -135,12 +91,51 @@ jobs:
       - name: Check
         run: cargo check --all-targets
 
+      - name: Run tests
+        run: cargo test --no-fail-fast
+
+      # §3.2 determinism gate (serial half): same source must lower to
+      # byte-identical IR across runs. Parallel codegen must match this output.
+      - name: Determinism gate
+        run: cargo test codegen_ir_is_deterministic -- --nocapture
+
+  test-linux:
+    name: Test on ubuntu-latest
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/${{ github.repository }}/ci-ubuntu:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+          key: cargo-registry-Linux-${{ hashFiles('Cargo.lock') }}
+
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: cargo-build-ubuntu-latest-${{ hashFiles('Cargo.lock') }}
+
+      - name: Check
+        run: cargo check --all-targets
+
       - name: Fmt check
-        if: runner.os == 'Linux'
         run: cargo fmt --check || true
 
       - name: Clippy
-        if: runner.os == 'Linux'
         run: cargo clippy --all-targets -- -D warnings || true
 
       - name: Run tests
@@ -155,7 +150,6 @@ jobs:
       # toolchain (new C files, cc/cmake/bindgen, gcc/llc/objcopy call
       # sites, unreviewed *-sys, unsafe Send/Sync in codegen).
       - name: No-C gate
-        if: runner.os == 'Linux'
         run: sh .github/scripts/check-no-c.sh .
 
       # §20.5.2: loom model-checks the ARC ATOMIC protocol in press-rt.
@@ -163,74 +157,43 @@ jobs:
       # in src/arc.rs); filtered to the loom test because std-thread tests
       # are not intercepted by the loom scheduler.
       - name: press-rt loom model check
-        if: runner.os == 'Linux'
         env:
           RUSTFLAGS: "--cfg loom"
         run: cargo test --manifest-path src/press-rt/Cargo.toml --lib loom_
 
   # 32-bit target gate: the 64-bit compiler emits and links an
-  # i686-unknown-linux-gnu executable with PRESS_TARGET. Needs the i686 Rust
-  # standard library and i386 CRT/libc (gcc-multilib + libc6-dev-i386).
+  # i686-unknown-linux-gnu executable with PRESS_TARGET.
   test-32bit:
     name: 32-bit target (i686 Linux)
     runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/${{ github.repository }}/ci-ubuntu-32bit:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: i686-unknown-linux-gnu
-
-      - name: Make apt cache writable
-        run: sudo chown -R "$(id -un):$(id -gn)" /var/cache/apt/archives
-
-      - name: Cache apt packages
-        uses: actions/cache@v4
-        with:
-          path: /var/cache/apt/archives
-          key: apt-archives-${{ runner.os }}-32bit-v1
-
-      - name: Install LLVM 21
-        run: |
-          wget -q https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh 21
-          sudo apt-get install -y llvm-21-dev libpolly-21-dev zlib1g-dev libffi-dev libxml2-dev
-          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
-          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
-
-      - name: Install 32-bit CRT and libc
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-multilib libc6-dev-i386
-
-      # rust-toolchain.toml pins 1.100.1, so every cargo/rustc call in this
-      # directory resolves to that toolchain via the rustup directory
-      # override — not the `stable` toolchain the step above installed. Add
-      # the i686 target (and the pinned toolchain itself) through rustup so
-      # the override resolves to a toolchain that has the target.
-      - name: Add i686 target to the pinned toolchain
-        run: rustup target add i686-unknown-linux-gnu
 
       - name: Cache cargo registry
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+          key: cargo-registry-Linux-32bit-${{ hashFiles('Cargo.lock') }}
 
       - name: Cache cargo build
         uses: actions/cache@v4
         with:
           path: target
-          key: cargo-build-${{ runner.os }}-32bit-${{ hashFiles('Cargo.lock') }}
+          key: cargo-build-ubuntu-latest-32bit-${{ hashFiles('Cargo.lock') }}
 
       - name: Verify 32-bit toolchain is present
         run: |
           test -f /usr/lib32/crt1.o
           test -f /usr/lib32/libc.so
+          test -x /usr/lib/llvm-21/bin/llvm-config
           test -d "$(rustc --print target-libdir --target i686-unknown-linux-gnu)"
 
       - name: Check
@@ -242,40 +205,28 @@ jobs:
   test-fedora:
     name: Test on Fedora
     runs-on: ubuntu-latest
-    container: fedora:latest
+    container:
+      image: ghcr.io/${{ github.repository }}/ci-fedora:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache dnf packages
+      - name: Cache cargo registry
         uses: actions/cache@v4
         with:
           path: |
-            /var/cache/dnf
-            /var/cache/libdnf5
-          key: dnf-cache-fedora-v1
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+          key: cargo-registry-fedora-${{ hashFiles('Cargo.lock') }}
 
-      - name: Cache rustup
+      - name: Cache cargo build
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.rustup
-            ~/.cargo/bin
-          key: rustup-fedora-${{ hashFiles('rust-toolchain.toml') }}
-
-      - name: Install build dependencies
-        run: |
-          dnf install -y --setopt=max_parallel_downloads=10 \
-            git curl ca-certificates tar xz gcc gcc-c++ make \
-            python3 ruby-devel lua-devel lua nodejs npm java-25-openjdk-devel lld \
-            zlib-devel libxml2-devel libffi-devel ncurses-devel libzstd-devel
-
-      - name: Install LLVM 21
-        run: sh .github/scripts/install-llvm21.sh
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+          path: target
+          key: cargo-build-fedora-${{ hashFiles('Cargo.lock') }}
 
       - name: Check
         run: cargo check --all-targets --features llvm-force-dynamic
@@ -286,36 +237,28 @@ jobs:
   test-arch:
     name: Test on Arch Linux
     runs-on: ubuntu-latest
-    container: archlinux:latest
+    container:
+      image: ghcr.io/${{ github.repository }}/ci-arch:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache pacman packages
-        uses: actions/cache@v4
-        with:
-          path: /var/cache/pacman/pkg
-          key: pacman-cache-arch-v1
-
-      - name: Cache rustup
+      - name: Cache cargo registry
         uses: actions/cache@v4
         with:
           path: |
-            ~/.rustup
-            ~/.cargo/bin
-          key: rustup-arch-${{ hashFiles('rust-toolchain.toml') }}
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+          key: cargo-registry-arch-${{ hashFiles('Cargo.lock') }}
 
-      - name: Install build dependencies
-        run: |
-          pacman -Syu --noconfirm base-devel git curl ca-certificates tar xz zstd \
-            libarchive libffi python ruby lua nodejs npm jdk-openjdk lld
-
-      - name: Install LLVM 21
-        run: sh .github/scripts/install-llvm21.sh
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo build
+        uses: actions/cache@v4
         with:
-          components: rustfmt, clippy
+          path: target
+          key: cargo-build-arch-${{ hashFiles('Cargo.lock') }}
 
       - name: Check
         run: cargo check --all-targets --features llvm-force-dynamic
