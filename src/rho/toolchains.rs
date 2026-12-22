@@ -597,9 +597,7 @@ pub(super) fn install_toolchain(def: &LanguageDef, check: &str) -> Result<(), St
         ));
     }
 
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(&command)
+    let status = press::shell_command(&command)
         .status()
         .map_err(|e| format!("failed to run `{}`: {}", command, e))?;
     if !status.success() {
@@ -619,9 +617,13 @@ pub(super) fn install_toolchain(def: &LanguageDef, check: &str) -> Result<(), St
 }
 
 pub(super) fn tool_present(check: &str) -> bool {
-    Command::new("sh")
-        .arg("-c")
-        .arg(check)
+    let trimmed = check.trim();
+    for prefix in ["command -v ", "which "] {
+        if let Some(bin) = trimmed.strip_prefix(prefix) {
+            return command_exists(bin.trim());
+        }
+    }
+    press::shell_command(trimmed)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -630,13 +632,38 @@ pub(super) fn tool_present(check: &str) -> bool {
 }
 
 pub(super) fn command_exists(bin: &str) -> bool {
-    tool_present(&format!("command -v {}", bin))
+    #[cfg(not(windows))]
+    {
+        tool_present(&format!("command -v {}", bin))
+    }
+    #[cfg(windows)]
+    {
+        let path = match std::env::var_os("PATH") {
+            Some(p) => p,
+            None => return false,
+        };
+        for dir in std::env::split_paths(&path) {
+            for ext in [".exe", ".cmd", ".bat", ""] {
+                if dir.join(format!("{bin}{ext}")).is_file() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 pub(super) fn is_root() -> bool {
-    Command::new("id")
-        .arg("-u")
-        .output()
-        .map(|o| o.stdout == b"0\n")
-        .unwrap_or(false)
+    #[cfg(windows)]
+    {
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("id")
+            .arg("-u")
+            .output()
+            .map(|o| o.stdout == b"0\n")
+            .unwrap_or(false)
+    }
 }

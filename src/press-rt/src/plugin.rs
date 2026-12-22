@@ -1,19 +1,24 @@
 //! Plugin processes: the callback table, process spawn/handshake, and the
 //! call loop that services callbacks while waiting for a result.
+//!
+//! The host side uses plain std pipes (`std::process`): one persistent child
+//! per plugin tag, frames written to its stdin, and a reader thread that
+//! forwards each frame from its stdout over a channel with a timeout. This is
+//! the same code on Unix and Windows.
 
-use std::ffi::{c_char, c_int, CStr, CString};
+use std::ffi::{c_char, CStr};
+use std::io::{Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::ptr;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::Duration;
 
-use crate::sys::{
-    c_str, close, errno, execl, fork, kill, now_ms, poll, pollfd, socketpair, usleep, waitpid,
-    _exit, dup2, AF_UNIX, EINTR, POLLIN, SIGKILL, SOCK_CLOEXEC, SOCK_STREAM, WNOHANG,
-};
-#[cfg(target_os = "macos")]
-use crate::sys::{fcntl, FD_CLOEXEC, F_SETFD};
+use crate::sys::{c_str, now_ms};
 use crate::value::{error_value, press_val, tagged_error};
 use crate::wire::{
-    read_frame, write_all, write_frame, Buf, Cursor, M_CALLBACK, M_CALLBACK_RESULT, M_HELLO,
-    M_HELLO_REPLY, M_RESULT, M_SHUTDOWN, PROTOCOL_VERSION,
+    Buf, Cursor, MAX_FRAME, M_CALLBACK, M_CALLBACK_RESULT, M_HELLO, M_HELLO_REPLY, M_RESULT,
+    M_SHUTDOWN, PROTOCOL_VERSION,
 };
 use crate::PressPluginDesc;
 
@@ -21,7 +26,7 @@ const MAX_PLUGINS: usize = 16;
 const MAX_CALLBACKS: usize = 256;
 const MAX_PENDING: usize = 16;
 const SHUTDOWN_MS: f64 = 2000.0;
-const HELLO_MS: c_int = 10_000;
+const HELLO_MS: u64 = 10_000;
 
 // ---------------------------------------------------------------------------
 // Host callbacks (zero-argument Press functions, by name)
@@ -73,13 +78,57 @@ pub(crate) fn run_callback(name: &str) -> press_val {
 }
 
 // ---------------------------------------------------------------------------
+// Frame IO over std pipes
+// ---------------------------------------------------------------------------
+
+fn frame_bytes(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn write_frame_to(stdin: &mut ChildStdin, payload: &[u8]) -> bool {
+    let data = frame_bytes(payload);
+    stdin.write_all(&data).is_ok() && stdin.flush().is_ok()
+}
+
+/// Reader thread: split the child's stdout into length-prefixed frames.
+/// Ends (dropping the sender) when the child closes its stdout or sends a
+/// malformed frame length.
+fn spawn_reader(mut stdout: std::process::ChildStdout) -> Receiver<Vec<u8>> {
+    let (tx, rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = channel();
+    thread::spawn(move || loop {
+        let mut header = [0u8; 4];
+        if stdout.read_exact(&mut header).is_err() {
+            break;
+        }
+        let n = u32::from_be_bytes(header) as usize;
+        if n == 0 || n > MAX_FRAME {
+            // Send an empty frame as a malformed marker.
+            let _ = tx.send(Vec::new());
+            break;
+        }
+        let mut payload = vec![0u8; n];
+        if stdout.read_exact(&mut payload).is_err() {
+            break;
+        }
+        if tx.send(payload).is_err() {
+            break;
+        }
+    });
+    rx
+}
+
+// ---------------------------------------------------------------------------
 // Plugin processes
 // ---------------------------------------------------------------------------
 
 pub(crate) struct Plugin {
     pub desc: *const PressPluginDesc,
-    pub fd: c_int,
-    pub pid: i32,
+    stdin: Option<ChildStdin>,
+    rx: Option<Receiver<Vec<u8>>>,
+    child: Option<Child>,
     pub live: bool,
     pending_ids: [u64; MAX_PENDING],
     pending_values: [press_val; MAX_PENDING],
@@ -90,8 +139,9 @@ impl Plugin {
     fn new(desc: *const PressPluginDesc) -> Self {
         Plugin {
             desc,
-            fd: -1,
-            pid: -1,
+            stdin: None,
+            rx: None,
+            child: None,
             live: false,
             pending_ids: [0; MAX_PENDING],
             pending_values: [0; MAX_PENDING],
@@ -101,35 +151,46 @@ impl Plugin {
     pub(crate) fn tag(&self) -> String {
         c_str(unsafe { (*self.desc).tag }).to_string_lossy().into_owned()
     }
-    /// Close the connection, ask for shutdown, leave no zombie. The slot
+    /// True while a plugin process is attached.
+    pub(crate) fn running(&self) -> bool {
+        self.child.is_some()
+    }
+    /// Send one frame to the plugin process.
+    pub(crate) fn send(&mut self, payload: &[u8]) -> bool {
+        match self.stdin.as_mut() {
+            Some(stdin) => write_frame_to(stdin, payload),
+            None => false,
+        }
+    }
+    /// Ask the plugin to shut down and wait briefly, then kill it. The slot
     /// stays usable: the next call starts a fresh process.
     pub(crate) fn stop(&mut self) {
-        if self.fd >= 0 {
-            let _ = write_frame(self.fd, &[M_SHUTDOWN]);
-            unsafe { close(self.fd) };
-            self.fd = -1;
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = write_frame_to(&mut stdin, &[M_SHUTDOWN]);
+            drop(stdin);
         }
-        if self.pid > 0 {
+        self.rx = None;
+        if let Some(mut child) = self.child.take() {
             let deadline = now_ms() + SHUTDOWN_MS;
-            let mut reaped = false;
+            let mut exited = false;
             loop {
-                let mut status = 0;
-                let r = unsafe { waitpid(self.pid, &mut status, WNOHANG) };
-                if r == self.pid || r < 0 {
-                    reaped = true;
-                    break;
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
                 }
                 if now_ms() >= deadline {
                     break;
                 }
-                unsafe { usleep(2000) };
+                thread::sleep(Duration::from_millis(2));
             }
-            if !reaped {
-                unsafe { kill(self.pid, SIGKILL) };
-                let mut status = 0;
-                unsafe { waitpid(self.pid, &mut status, 0) };
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
             }
-            self.pid = -1;
         }
         self.live = false;
         self.n_pending = 0;
@@ -144,7 +205,7 @@ pub(crate) static mut NEXT_CALL_ID: u64 = 1;
 pub(crate) unsafe extern "C" fn press_plugin_shutdown_all() {
     let plugins = unsafe { &mut *ptr::addr_of_mut!(PLUGINS) };
     for p in plugins.iter_mut() {
-        if p.fd >= 0 || p.pid > 0 {
+        if p.running() {
             p.stop();
         }
     }
@@ -186,85 +247,68 @@ pub(crate) fn start(pp: *mut Plugin) -> Result<(), press_val> {
     // touches it while we hold this call (§3.4).
     let pp = unsafe { &mut *pp };
     let tag = pp.tag();
-    let mut sv = [0 as c_int; 2];
-    if unsafe { socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv.as_mut_ptr()) } != 0 {
-        return Err(tagged_error(Some(&tag), "socketpair failed"));
-    }
-    // macOS has no SOCK_CLOEXEC; set close-on-exec on both ends by hand so a
-    // plugin's child does not inherit other plugins' sockets.
-    #[cfg(target_os = "macos")]
-    for fd in sv {
-        unsafe {
-            fcntl(fd, F_SETFD, FD_CLOEXEC);
-        }
-    }
-    // Flush the host's stdio so the child does not inherit buffered output.
+    let exe = c_str(unsafe { (*pp.desc).exe })
+        .to_string_lossy()
+        .into_owned();
     let _ = std::io::Write::flush(&mut std::io::stdout());
     let _ = std::io::Write::flush(&mut std::io::stderr());
-    let pid = unsafe { fork() };
-    if pid < 0 {
-        unsafe {
-            close(sv[0]);
-            close(sv[1]);
-        }
-        return Err(tagged_error(Some(&tag), "fork failed"));
-    }
-    if pid == 0 {
-        // Child: the socket becomes stdin and stdout (dup2 clears
-        // close-on-exec, so it survives exec). stderr stays inherited.
-        let fd = sv[1];
-        unsafe {
-            if dup2(fd, 0) < 0 {
-                _exit(127);
-            }
-            if dup2(fd, 1) < 0 {
-                _exit(127);
-            }
-            if fd > 1 {
-                close(fd);
-            }
-            close(sv[0]);
-            let exe = (*pp.desc).exe;
-            let argv0 = (*pp.desc).tag;
-            execl(exe, argv0, ptr::null::<c_char>());
-            // execl returned: report on inherited stderr and exit.
-            let msg = CString::new(format!(
-                "plugin {}: cannot start {}: {}\n",
-                c_str(argv0).to_string_lossy(),
-                c_str(exe).to_string_lossy(),
-                std::io::Error::last_os_error()
+    let mut command = Command::new(&exe);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(tagged_error(
+                Some(&tag),
+                &format!("cannot start {exe}: {e}"),
             ))
-            .unwrap_or_else(|_| CString::new("plugin: cannot start\n").unwrap());
-            let _ = write_all(2, msg.as_bytes_with_nul());
-            _exit(127);
         }
-    }
-    unsafe { close(sv[1]) };
-    pp.fd = sv[0];
-    pp.pid = pid;
+    };
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(tagged_error(Some(&tag), "cannot attach to plugin pipes"));
+    };
+    let rx = spawn_reader(stdout);
+    pp.stdin = Some(stdin);
+    pp.rx = Some(rx);
+    pp.child = Some(child);
     pp.live = false;
     pp.n_pending = 0;
 
     let hello = [M_HELLO, (PROTOCOL_VERSION >> 8) as u8, PROTOCOL_VERSION as u8];
-    if !write_frame(pp.fd, &hello) {
+    if !pp.send(&hello) {
         pp.stop();
         return Err(tagged_error(Some(&tag), "could not greet the plugin process"));
     }
-    let mut pfd = pollfd { fd: pp.fd, events: POLLIN, revents: 0 };
-    let ready = unsafe { poll(&mut pfd, 1, HELLO_MS) };
-    if ready == 0 {
-        pp.stop();
-        return Err(tagged_error(
-            Some(&tag),
-            &format!("did not answer HELLO within {} ms", HELLO_MS),
-        ));
-    }
-    let (frame, payload) = read_frame(pp.fd);
-    if frame == 0 {
-        pp.stop();
-        return Err(tagged_error(Some(&tag), "the plugin process closed the connection"));
-    }
-    if frame < 0 {
+    let payload = match pp.rx.as_ref() {
+        Some(rx) => match rx.recv_timeout(Duration::from_millis(HELLO_MS)) {
+            Ok(frame) => frame,
+            Err(RecvTimeoutError::Timeout) => {
+                pp.stop();
+                return Err(tagged_error(
+                    Some(&tag),
+                    &format!("did not answer HELLO within {} ms", HELLO_MS),
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                pp.stop();
+                return Err(tagged_error(
+                    Some(&tag),
+                    "the plugin process closed the connection",
+                ));
+            }
+        },
+        None => {
+            pp.stop();
+            return Err(tagged_error(Some(&tag), "plugin pipes are not open"));
+        }
+    };
+    if payload.is_empty() {
         pp.stop();
         return Err(tagged_error(Some(&tag), "sent a frame the protocol cannot parse"));
     }
@@ -340,9 +384,9 @@ pub(crate) fn wait_for(pp: *mut Plugin, want: u64, idle_ms_in: u64) -> press_val
                 }
             }
         }
-        let fd = unsafe { (*pp).fd };
-        let mut timeout: c_int = 1000;
-        if idle_ms != 0 {
+        let timeout_ms: u64 = if idle_ms == 0 {
+            1000
+        } else {
             let left = deadline - now_ms();
             if left <= 0.0 {
                 unsafe { (*pp).stop() };
@@ -351,36 +395,43 @@ pub(crate) fn wait_for(pp: *mut Plugin, want: u64, idle_ms_in: u64) -> press_val
                     &format!("did not answer within {idle_ms} ms; the process was stopped"),
                 );
             }
-            timeout = if left > 2000.0 { 2000 } else { left as c_int };
-        }
-        let mut pfd = pollfd { fd, events: POLLIN, revents: 0 };
-        let ready = unsafe { poll(&mut pfd, 1, timeout) };
-        if ready < 0 {
-            if errno() == EINTR {
-                continue;
+            if left > 2000.0 {
+                2000
+            } else {
+                left as u64
             }
-            unsafe { (*pp).stop() };
-            return tagged_error(Some(&tag), "the plugin connection failed");
-        }
-        if ready == 0 {
-            if idle_ms == 0 {
-                continue; // no deadline: keep waiting for the event loop
+        };
+        let received = {
+            let p = unsafe { &mut *pp };
+            match p.rx.as_ref() {
+                Some(rx) => rx.recv_timeout(Duration::from_millis(timeout_ms)),
+                None => {
+                    p.stop();
+                    return tagged_error(Some(&tag), "the plugin connection failed");
+                }
             }
-            unsafe { (*pp).stop() };
-            return tagged_error(
-                Some(&tag),
-                &format!("stopped responding within {idle_ms} ms; the process was stopped"),
-            );
-        }
-        let (frame, payload) = read_frame(fd);
-        if frame == 0 {
-            unsafe { (*pp).stop() };
-            return tagged_error(
-                Some(&tag),
-                "the plugin process exited; the next call starts a new one",
-            );
-        }
-        if frame < 0 {
+        };
+        let payload = match received {
+            Ok(frame) => frame,
+            Err(RecvTimeoutError::Timeout) => {
+                if idle_ms == 0 {
+                    continue; // no deadline: keep waiting for the event loop
+                }
+                unsafe { (*pp).stop() };
+                return tagged_error(
+                    Some(&tag),
+                    &format!("stopped responding within {idle_ms} ms; the process was stopped"),
+                );
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                unsafe { (*pp).stop() };
+                return tagged_error(
+                    Some(&tag),
+                    "the plugin process exited; the next call starts a new one",
+                );
+            }
+        };
+        if payload.is_empty() {
             unsafe { (*pp).stop() };
             return tagged_error(
                 Some(&tag),
@@ -429,7 +480,7 @@ pub(crate) fn wait_for(pp: *mut Plugin, want: u64, idle_ms_in: u64) -> press_val
                             failure = Some("callback result could not be encoded");
                         }
                     }
-                    if failure.is_none() && !write_frame(fd, &reply.data) {
+                    if failure.is_none() && !unsafe { (*pp).send(&reply.data) } {
                         failure = Some("could not answer the plugin callback");
                     }
                 }
@@ -457,5 +508,67 @@ pub(crate) fn wait_for(pp: *mut Plugin, want: u64, idle_ms_in: u64) -> press_val
             }
             // Overflow is dropped: the plugin's own deadline will surface it.
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::value::is_number;
+    use crate::wire::{Buf, M_CALL};
+    use crate::PressPluginFn;
+    use std::ffi::CString;
+    use std::process::Command as PCommand;
+
+    #[test]
+    fn fixture_roundtrip_over_pipes() {
+        // The fixture needs python3 and the executable bit.
+        let fixture = format!(
+            "{}/../../tests/fixtures/plugin_fixture.py",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        if PCommand::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let ok = PCommand::new("chmod")
+            .arg("+x")
+            .arg(&fixture)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+        let tag = CString::new("calc").unwrap();
+        let version = CString::new("0.0.0").unwrap();
+        let exe = CString::new(fixture).unwrap();
+        let fname = CString::new("plus").unwrap();
+        let fns = [PressPluginFn {
+            name: fname.as_ptr(),
+            idle_ms: 5000,
+        }];
+        let desc = PressPluginDesc {
+            tag: tag.as_ptr(),
+            version: version.as_ptr(),
+            exe: exe.as_ptr(),
+            fns: fns.as_ptr(),
+            n_fns: 1,
+            _pad: 0,
+        };
+        let pp = lookup_or_open(&desc).expect("plugin slot");
+        let started = start(pp);
+        assert!(started.is_ok(), "start failed: {:?}", started.err());
+        let mut frame = Buf::new();
+        frame.put_u8(M_CALL);
+        frame.put_u64(7);
+        frame.put_string(b"plus");
+        frame.put_u32(2);
+        frame.put_value(2.0f64.to_bits());
+        frame.put_value(3.0f64.to_bits());
+        assert!(unsafe { (*pp).send(&frame.data) }, "send failed");
+        let v = wait_for(pp, 7, 5000);
+        unsafe { (*pp).stop() };
+        assert!(is_number(v), "expected a number, got {v:#x}");
+        assert_eq!(f64::from_bits(v), 5.0);
     }
 }

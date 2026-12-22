@@ -366,11 +366,15 @@ impl Interp {
                         "`{}` is defined under `@{}`; call it as `{}(...)@{}`",
                         n, tag, n, tag
                     ))
-                } else if self.resolve_foreign(n).is_some() {
+                } else if let Some(target) = self.resolve_foreign(n) {
                     // Bare call resolved through the shared module scope to a
-                    // foreign target: same stub the explicit `f()@lang` path
-                    // takes (the interpreter does not integrate libraries).
-                    Ok(Value::Null)
+                    // foreign target: load the library through the host bridge.
+                    self.eval_foreign_call(
+                        &target.language,
+                        n,
+                        args,
+                        Some(target.library.as_str()),
+                    )
                 } else {
                     Err(format!("unknown function: {}", n))
                 }
@@ -404,8 +408,41 @@ impl Interp {
                     result
                 }
             },
-            Expr::Steal { .. } => Ok(Value::Null),
-            Expr::Use { .. } => Ok(Value::Null),
+            Expr::Steal {
+                library,
+                language,
+                alias,
+                ..
+            } => {
+                if !crate::auto_steal::is_auto_library(library)
+                    && !self.scope.steals.iter().any(|s| {
+                        s.library == *library
+                            && crate::resolve::language_key(&s.language)
+                                == crate::resolve::language_key(language)
+                    })
+                {
+                    self.scope.steals.push(crate::resolve::StealBinding {
+                        library: library.clone(),
+                        language: language.clone(),
+                        alias: alias.clone(),
+                    });
+                }
+                Ok(Value::Null)
+            }
+            Expr::Use { library, language } => {
+                if !self.scope.uses.iter().any(|s| {
+                    s.library == *library
+                        && crate::resolve::language_key(&s.language)
+                            == crate::resolve::language_key(language)
+                }) {
+                    self.scope.uses.push(crate::resolve::StealBinding {
+                        library: library.clone(),
+                        language: language.clone(),
+                        alias: None,
+                    });
+                }
+                Ok(Value::Null)
+            }
             Expr::TagDef(_) => Ok(Value::Null),
             Expr::TaggedFunctionDef { .. } => Ok(Value::Null),
             Expr::ForeignCall {
@@ -425,7 +462,7 @@ impl Interp {
                         function, language
                     ))
                 } else {
-                    Ok(Value::Null)
+                    self.eval_foreign_call(language, function, args, None)
                 }
             }
             Expr::Loop { condition, body } => {
@@ -701,14 +738,127 @@ impl Interp {
         }
     }
 
+    /// Call a foreign function through the host bridge: load the stolen
+    /// library in its own language runtime (python3, node, ruby, ...) and
+    /// return the converted result. `library_hint` comes from the module
+    /// resolver; without it, the stolen libraries for `language` are tried.
+    fn eval_foreign_call(
+        &mut self,
+        language: &str,
+        function: &str,
+        args: &[Expr],
+        library_hint: Option<&str>,
+    ) -> Result<Value, String> {
+        // Split `mod.member` so a module-qualified call names both parts.
+        let (hint, fn_name) = match function.rsplit_once('.') {
+            Some((module, member)) if library_hint.is_none() => (Some(module.to_string()), member),
+            _ => (library_hint.map(str::to_string), function),
+        };
+        // `print` is a guest builtin in every language lane: write the value
+        // to stdout like a compiled program does.
+        if fn_name == "print" {
+            let mut parts = Vec::new();
+            for a in args {
+                let v = self.eval(a)?;
+                parts.push(display_value(&v));
+            }
+            println!("{}", parts.join(" "));
+            return Ok(Value::Null);
+        }
+        let mut json_args = Vec::with_capacity(args.len());
+        for a in args {
+            let v = self.eval(a)?;
+            json_args.push(value_to_json(&v));
+        }
+        let canonical = crate::ecosystem::resolve_language(language)
+            .map(|d| d.key.to_ascii_lowercase())
+            .unwrap_or_else(|_| language.to_ascii_lowercase());
+        let mut libraries: Vec<String> = Vec::new();
+        if let Some(lib) = hint {
+            libraries.push(lib);
+        } else {
+            let key = crate::resolve::language_key(language);
+            for s in self.scope.steals.iter().chain(self.scope.uses.iter()) {
+                if crate::resolve::language_key(&s.language) == key
+                    && !libraries.contains(&s.library)
+                {
+                    libraries.push(s.library.clone());
+                }
+            }
+        }
+        if libraries.is_empty() {
+            return Err(format!(
+                "foreign call `{}()@{}` requires a steal first: add `steal( lib @ {} )` before use",
+                function, language, language
+            ));
+        }
+        let sandbox = crate::environment::EnvironmentStore::from_env().language_dir(&canonical);
+        std::fs::create_dir_all(&sandbox)
+            .map_err(|e| format!("cannot create sandbox {}: {e}", sandbox.display()))?;
+        let bridge_key = format!("{}|{}", canonical, sandbox.display());
+        let mut last_err = String::new();
+        for library in &libraries {
+            let reply = {
+                let mut map = foreign_bridges()
+                    .lock()
+                    .map_err(|_| "bridge lock poisoned".to_string())?;
+                if !map.contains_key(&bridge_key) {
+                    let host = crate::bridge::HostBridge::start(&canonical, &sandbox)?;
+                    map.insert(bridge_key.clone(), host);
+                }
+                let host = map.get_mut(&bridge_key).unwrap();
+                host.call(library, fn_name, &json_args)
+            };
+            match reply {
+                Ok(value) => return Ok(self.json_to_value(&value)),
+                Err(e) => {
+                    last_err = e;
+                    // One library is the common case: report its error.
+                    if libraries.len() == 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn json_to_value(&mut self, value: &serde_json::Value) -> Value {
+        match value {
+            serde_json::Value::Null => Value::Null,
+            serde_json::Value::Bool(b) => Value::Boolean(*b),
+            serde_json::Value::Number(n) => Value::Number(n.as_f64().unwrap_or(0.0)),
+            serde_json::Value::String(s) => Value::String(s.clone()),
+            serde_json::Value::Array(items) => {
+                let cell = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                self.track_array(&cell);
+                let values: Vec<Value> = items.iter().map(|i| self.json_to_value(i)).collect();
+                *cell.borrow_mut() = values;
+                Value::Array(cell)
+            }
+            serde_json::Value::Object(map) => {
+                let cell =
+                    std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Value)>::new()));
+                self.track_object(&cell);
+                let fields: Vec<(String, Value)> = map
+                    .iter()
+                    .map(|(k, v)| (k.clone(), self.json_to_value(v)))
+                    .collect();
+                *cell.borrow_mut() = fields;
+                Value::Object(cell)
+            }
+        }
+    }
+
     /// The interpreter has no scheduler, so `spawn` runs the target inline
-    /// and `join` is a no-op. Ordering and results match a joined thread for
-    /// deterministic programs; only actual overlap is missing.
+    /// and returns its result; `join` returns that result. Ordering and
+    /// results match a joined thread for deterministic programs; only actual
+    /// overlap is missing.
     fn eval_thread_builtin(&mut self, name: &str, args: &[Expr]) -> Result<Value, String> {
         match name {
             "spawn" => {
-                if args.len() != 2 {
-                    return Err(format!("spawn() takes 2 args, got {}", args.len()));
+                if args.is_empty() {
+                    return Err("spawn() expects a press function name as its first argument".into());
                 }
                 let fname = match &args[0] {
                     Expr::Variable(n) => n.clone(),
@@ -724,29 +874,24 @@ impl Interp {
                     .get(&fname)
                     .cloned()
                     .ok_or_else(|| format!("spawn(): unknown function `{}`", fname))?;
-                if f.params.len() != 1 {
-                    return Err("spawn(): target must take exactly one argument".into());
+                let given = args.len() - 1;
+                if f.params.len() != given {
+                    return Err(format!(
+                        "spawn(): target `{}` takes {} argument(s), got {}",
+                        fname,
+                        f.params.len(),
+                        given
+                    ));
                 }
-                let v = self.eval(&args[1])?;
-                let v = self.deep_copy(&v);
-                let mut fi = Interp::new();
-                fi.roots = self
-                    .env
-                    .variables
-                    .values()
-                    .chain(self.roots.iter())
-                    .cloned()
-                    .collect();
-                fi.env.variables.insert(f.params[0].clone(), v);
-                fi.eval_box(&f.body)?;
-                Ok(Value::Null)
+                let call = Expr::FunctionCall(fname, args[1..].to_vec());
+                self.eval(&call)
             }
             "join" => {
                 if args.len() != 1 {
                     return Err(format!("join() takes 1 arg, got {}", args.len()));
                 }
-                self.eval(&args[0])?;
-                Ok(Value::Null)
+                // With inline spawns the handle is the target's result.
+                self.eval(&args[0])
             }
             _ => unreachable!(),
         }
@@ -796,6 +941,63 @@ impl Interp {
             Value::String(s) => !s.is_empty(),
             Value::Array(a) => !a.borrow().is_empty(),
             Value::Object(o) => !o.borrow().is_empty(),
+        }
+    }
+}
+
+/// Persistent host-bridge processes, one per language and sandbox, shared
+/// across interpreters and closed when the process exits.
+fn foreign_bridges(
+) -> &'static std::sync::Mutex<HashMap<String, crate::bridge::HostBridge>> {
+    static BRIDGES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, crate::bridge::HostBridge>>> =
+        std::sync::OnceLock::new();
+    BRIDGES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Convert an interpreter value to the JSON the host bridge speaks.
+fn value_to_json(v: &Value) -> serde_json::Value {
+    match v {
+        Value::Null => serde_json::Value::Null,
+        Value::Boolean(b) => serde_json::Value::Bool(*b),
+        Value::Number(n) => serde_json::Number::from_f64(*n)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        Value::String(s) => serde_json::Value::String(s.clone()),
+        Value::Array(a) => serde_json::Value::Array(a.borrow().iter().map(value_to_json).collect()),
+        Value::Object(o) => {
+            let mut map = serde_json::Map::new();
+            for (k, v) in o.borrow().iter() {
+                map.insert(k.clone(), value_to_json(v));
+            }
+            serde_json::Value::Object(map)
+        }
+    }
+}
+
+/// Text form of a value for `print(...)@lang`.
+fn display_value(v: &Value) -> String {
+    match v {
+        Value::Null => "null".to_string(),
+        Value::Boolean(b) => b.to_string(),
+        Value::Number(n) => {
+            if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 {
+                format!("{}", *n as i64)
+            } else {
+                format!("{}", n)
+            }
+        }
+        Value::String(s) => s.clone(),
+        Value::Array(a) => {
+            let items: Vec<String> = a.borrow().iter().map(display_value).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Value::Object(o) => {
+            let fields: Vec<String> = o
+                .borrow()
+                .iter()
+                .map(|(k, v)| format!("\"{}\": {}", k, display_value(v)))
+                .collect();
+            format!("{{{}}}", fields.join(", "))
         }
     }
 }

@@ -121,9 +121,7 @@ impl LanguageDef {
             return false;
         };
         let command = template.replace("{lib}", lib);
-        std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&command)
+        crate::shell_command(&command)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()

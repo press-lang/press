@@ -4,6 +4,49 @@ use press::{
 };
 use std::io::{self, Write};
 
+/// Build the whole-program function list for the static type checker from
+/// the interpreter environment.
+fn function_defs(interp: &press::Interp) -> Vec<(String, Vec<String>, Expr)> {
+    let mut defs: Vec<(String, Vec<String>, Expr)> = interp
+        .env
+        .functions
+        .iter()
+        .map(|(name, f)| (name.clone(), f.params.clone(), (*f.body).clone()))
+        .collect();
+    let mut tagged: Vec<(String, Vec<String>, Expr)> = interp
+        .env
+        .tagged_functions
+        .iter()
+        .filter(|((_, name), _)| !defs.iter().any(|(n, _, _)| n == name))
+        .map(|((_, name), f)| (name.clone(), f.params.clone(), (*f.body).clone()))
+        .collect();
+    tagged.sort_by(|a, b| a.0.cmp(&b.0));
+    defs.extend(tagged);
+    defs
+}
+
+/// Run the static type checker on one REPL input. Variables already bound in
+/// the REPL are treated as dynamic (`Any`), matching how earlier inputs were
+/// evaluated.
+fn check(interp: &press::Interp, ex: &Expr) -> Result<(), String> {
+    let defs = function_defs(interp);
+    let vars: Vec<String> = interp.env.variables.keys().cloned().collect();
+    press::types::check_input(&defs, &vars, ex)
+}
+
+/// Type-check and evaluate one input, printing the result with `label` as the
+/// success prefix and `err_label` as the error prefix.
+fn eval_checked(interp: &mut press::Interp, ex: &Expr, label: &str, err_label: &str) {
+    if let Err(e) = check(interp, ex) {
+        println!("Type: {}", e);
+        return;
+    }
+    match interp.eval(ex) {
+        Ok(v) => println!("{}{:?}", label, v),
+        Err(e) => println!("{}{}", err_label, e),
+    }
+}
+
 fn repl() {
     let mut interp = press::Interp::new();
     println!("Press Language (REPL for ad-hoc evaluation; build with `rho build`)");
@@ -22,11 +65,19 @@ fn repl() {
         }
         if press::parser::is_def_start(inpt) {
             let trimmed = inpt.trim_start().trim();
+            let prev_funcs = interp.env.functions.clone();
+            let prev_tagged = interp.env.tagged_functions.clone();
             match parse_def(trimmed, 0, &mut interp.env) {
                 Ok((ex, end)) => {
                     let rest = &trimmed[end..].trim();
                     if !rest.is_empty() {
                         println!("Parse: trailing input after def");
+                        continue;
+                    }
+                    if let Err(e) = check(&interp, &Expr::Null) {
+                        interp.env.functions = prev_funcs;
+                        interp.env.tagged_functions = prev_tagged;
+                        println!("Type: {}", e);
                         continue;
                     }
                     match ex {
@@ -75,10 +126,7 @@ fn repl() {
                         println!("Parse: trailing input after let");
                         continue;
                     }
-                    match interp.eval(&ex) {
-                        Ok(v) => println!("Defined: {:?}", v),
-                        Err(e) => println!("Error: {}", e),
-                    }
+                    eval_checked(&mut interp, &ex, "Defined: ", "Error: ");
                     continue;
                 }
                 Err(e) => println!("Parse: {}", e),
@@ -93,10 +141,7 @@ fn repl() {
                         println!("Parse: trailing input after update");
                         continue;
                     }
-                    match interp.eval(&ex) {
-                        Ok(v) => println!("Updated: {:?}", v),
-                        Err(e) => println!("Error: {}", e),
-                    }
+                    eval_checked(&mut interp, &ex, "Updated: ", "Error: ");
                     continue;
                 }
                 Err(e) => println!("Parse: {}", e),
@@ -111,10 +156,7 @@ fn repl() {
                         println!("Parse: trailing input after import()");
                         continue;
                     }
-                    match interp.eval(&ex) {
-                        Ok(v) => println!("Result: {:?}", v),
-                        Err(e) => println!("Error: {}", e),
-                    }
+                    eval_checked(&mut interp, &ex, "Result: ", "Error: ");
                 }
                 Err(e) => println!("Parse: {}", e),
             }
@@ -128,10 +170,7 @@ fn repl() {
                         println!("Parse: trailing input after return()");
                         continue;
                     }
-                    match interp.eval(&ex) {
-                        Ok(v) => println!("Result: {:?}", v),
-                        Err(e) => println!("Error: {}", e),
-                    }
+                    eval_checked(&mut interp, &ex, "Result: ", "Error: ");
                 }
                 Err(e) => println!("Parse: {}", e),
             }
@@ -143,10 +182,7 @@ fn repl() {
                 || inpt.chars().nth(4) == Some('('))
         {
             match parse_loop(inpt, 0) {
-                Ok((ex, _)) => match interp.eval(&ex) {
-                    Ok(v) => println!("Result: {:?}", v),
-                    Err(e) => println!("Error: {}", e),
-                },
+                Ok((ex, _)) => eval_checked(&mut interp, &ex, "Result: ", "Error: "),
                 Err(e) => println!("Parse: {}", e),
             }
             continue;
@@ -157,10 +193,7 @@ fn repl() {
                 || inpt.chars().nth(2) == Some('('))
         {
             match parse_if(inpt, 0) {
-                Ok((ex, _)) => match interp.eval(&ex) {
-                    Ok(v) => println!("Result: {:?}", v),
-                    Err(e) => println!("Error: {}", e),
-                },
+                Ok((ex, _)) => eval_checked(&mut interp, &ex, "Result: ", "Error: "),
                 Err(e) => println!("Parse: {}", e),
             }
             continue;
@@ -173,10 +206,7 @@ fn repl() {
                         println!("Parse: trailing input after steal()");
                         continue;
                     }
-                    match interp.eval(&ex) {
-                        Ok(v) => println!("Result: {:?}", v),
-                        Err(e) => println!("Error: {}", e),
-                    }
+                    eval_checked(&mut interp, &ex, "Result: ", "Error: ");
                 }
                 Err(e) => println!("Parse: {}", e),
             }
@@ -189,10 +219,7 @@ fn repl() {
                     println!("Parse: trailing input after expression");
                     continue;
                 }
-                match interp.eval(&ex) {
-                    Ok(v) => println!("Result: {:?}", v),
-                    Err(e) => println!("Err: {}", e),
-                }
+                eval_checked(&mut interp, &ex, "Result: ", "Err: ");
                 continue;
             }
             Err(e) => println!("Parse: {}", e),

@@ -337,6 +337,27 @@ const TAG_ARRAY_RT: u64 = 5;
 const TAG_OBJECT_RT: u64 = 6;
 const TAG_ERROR_RT: u64 = 0;
 
+/// Object payload layout: `[count: i64][cap: i64][table: i64]`. The table is
+/// a plain heap block of `cap` `[key, value]` pairs, so `set()` can grow it.
+/// It is allocated with the C allocator (the generated code uses malloc and
+/// realloc on the same block) and freed with the object.
+pub(crate) const OBJECT_HEADER_WORDS: usize = 3;
+
+extern "C" {
+    fn malloc(size: usize) -> *mut std::ffi::c_void;
+    fn free(ptr: *mut std::ffi::c_void);
+}
+
+pub(crate) unsafe fn object_table_alloc(cap: usize) -> *mut u64 {
+    unsafe { malloc(cap.max(1) * 16) as *mut u64 }
+}
+
+pub(crate) unsafe fn object_table_free(ptr: *mut u64) {
+    if !ptr.is_null() {
+        unsafe { free(ptr as *mut std::ffi::c_void) }
+    }
+}
+
 /// Release the payload of one press_val element (deep): counted tags only,
 /// arrays walk their elements. `atomic` selects the counting mode, matching
 /// the release that triggered the walk (§20.2).
@@ -380,16 +401,19 @@ unsafe fn arc_free_block(payload: *mut u8, atomic: bool) {
             }
         }
     } else if header.kind == TAG_OBJECT_RT as u16 {
-        // Payload layout: [count: i64][key, value] * count
-        let count = unsafe { *(payload as *const i64) };
-        if count > 0 {
+        // Payload layout: [count: i64][cap: i64][table: i64]
+        let words = payload as *const u64;
+        let count = unsafe { *(words as *const i64) };
+        let table = unsafe { *words.add(2) } as *mut u64;
+        if count > 0 && !table.is_null() {
             for i in 0..count as usize {
-                let key = unsafe { *((payload as *const u64).add(1 + 2 * i)) };
-                let val = unsafe { *((payload as *const u64).add(2 + 2 * i)) };
+                let key = unsafe { *table.add(2 * i) };
+                let val = unsafe { *table.add(2 * i + 1) };
                 unsafe { release_element(key, atomic) };
                 unsafe { release_element(val, atomic) };
             }
         }
+        unsafe { object_table_free(table) };
     }
     #[cfg(feature = "press-arc-leak")]
     leak::unregister(payload);
@@ -516,21 +540,32 @@ unsafe fn copy_press_value(v: u64) -> u64 {
             let src = payload as *const u64;
             let count = unsafe { *(src as *const i64) };
             let count = count.max(0) as usize;
-            let bytes = (1 + 2 * count) * 8;
+            let bytes = OBJECT_HEADER_WORDS * 8;
             let out = arc_alloc(bytes, TAG_OBJECT_RT as u16);
             if out.is_null() {
                 return 0;
             }
+            let table = unsafe { object_table_alloc(count) };
+            if table.is_null() {
+                return 0;
+            }
+            let src_table = unsafe { *src.add(2) } as *const u64;
             let dst = out as *mut u64;
-            unsafe { *dst = count as u64 };
-            for i in 0..count {
-                let key = unsafe { *src.add(1 + 2 * i) };
-                let val = unsafe { *src.add(2 + 2 * i) };
-                let ck = unsafe { copy_press_value(key) };
-                let cv = unsafe { copy_press_value(val) };
-                unsafe {
-                    *dst.add(1 + 2 * i) = ck;
-                    *dst.add(2 + 2 * i) = cv;
+            unsafe {
+                *dst = count as u64;
+                *dst.add(1) = count as u64;
+                *dst.add(2) = table as u64;
+            }
+            if !src_table.is_null() {
+                for i in 0..count {
+                    let key = unsafe { *src_table.add(2 * i) };
+                    let val = unsafe { *src_table.add(2 * i + 1) };
+                    let ck = unsafe { copy_press_value(key) };
+                    let cv = unsafe { copy_press_value(val) };
+                    unsafe {
+                        *table.add(2 * i) = ck;
+                        *table.add(2 * i + 1) = cv;
+                    }
                 }
             }
             let bits = out as u64 & 0x0000_FFFF_FFFF_FFFF;
@@ -617,13 +652,17 @@ unsafe fn scan_block_references(
             }
         }
         k if k == TAG_OBJECT_RT as u16 => {
-            let count = unsafe { *(ptr as *const i64) };
+            let words = ptr as *const u64;
+            let count = unsafe { *(words as *const i64) };
             if count <= 0 {
                 return;
             }
-            let pairs = unsafe { (ptr as *const u64).add(1) };
+            let table = unsafe { *words.add(2) } as *const u64;
+            if table.is_null() {
+                return;
+            }
             for i in 0..(count as usize * 2) {
-                let v = unsafe { *pairs.add(i) };
+                let v = unsafe { *table.add(i) };
                 if let Some(idx) = press_val_to_block_idx(v, addr_to_idx) {
                     out.push(idx);
                 }

@@ -307,9 +307,7 @@ pub(super) fn run_build_command(dir: &Path, command: &str, tag: &str) -> Result<
     // Output is captured rather than inherited: installs run inside the
     // plugin manager's full-screen terminal, where stray output would corrupt
     // the display. The tail is reported only if the build fails.
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(command)
+    let output = crate::shell_command(command)
         .current_dir(dir)
         .stdin(Stdio::null())
         .output()

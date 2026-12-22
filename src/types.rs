@@ -369,20 +369,30 @@ impl Checker {
                 self.const_ty(Kind::Number)
             }
             "spawn" => {
-                arity(2)?;
+                if arg_tys.is_empty() {
+                    return Err(
+                        "type error: `spawn` expects a function name as its first argument"
+                            .to_string(),
+                    );
+                }
                 if let Some(Expr::Variable(target)) = args.first() {
                     if let Some(sig) = self.sigs.get(target).cloned() {
-                        if sig.params.len() != 1 {
+                        let given = arg_tys.len() - 1;
+                        if sig.params.len() != given {
                             return Err(format!(
-                                "type error: `spawn` target `{}` must take exactly one argument",
-                                target
+                                "type error: `spawn` target `{}` takes {} argument(s), got {}",
+                                target,
+                                sig.params.len(),
+                                given
                             ));
                         }
-                        self.ts.unify(
-                            sig.params[0],
-                            arg_tys[1],
-                            &format!("argument passed to `{}` by `spawn`", target),
-                        )?;
+                        for (i, (p, a)) in sig.params.iter().zip(arg_tys.iter().skip(1)).enumerate() {
+                            self.ts.unify(
+                                *p,
+                                *a,
+                                &format!("argument {} passed to `{}` by `spawn`", i + 1, target),
+                            )?;
+                        }
                     }
                 }
                 self.any_ty()
@@ -402,7 +412,7 @@ impl Checker {
             Expr::String(_) => Ok(self.const_ty(Kind::String)),
             Expr::Boolean(_) => Ok(self.const_ty(Kind::Bool)),
             Expr::Null => Ok(self.const_ty(Kind::Null)),
-            Expr::Object(_) => Ok(self.ts.fresh_var()),
+            Expr::Object(_) => Ok(self.const_ty(Kind::Object)),
             Expr::Variable(name) => match self.lookup_var(name) {
                 Some(t) => Ok(t),
                 None => Err(format!("type error: unknown variable `{}`", name)),
@@ -433,15 +443,17 @@ impl Checker {
             }
             Expr::FunctionCall(name, args) => {
                 if name == "spawn" {
-                    if args.len() != 2 {
-                        return Err(format!(
-                            "type error: `spawn` expects 2 argument(s), found {}",
-                            args.len()
-                        ));
+                    if args.is_empty() {
+                        return Err(
+                            "type error: `spawn` expects a function name as its first argument"
+                                .to_string(),
+                        );
                     }
                     // The first argument names a Press function, not a value.
-                    let arg_ty = self.check_expr(&args[1])?;
-                    let arg_tys = vec![self.any_ty(), arg_ty];
+                    let mut arg_tys = vec![self.any_ty()];
+                    for a in args.iter().skip(1) {
+                        arg_tys.push(self.check_expr(a)?);
+                    }
                     self.check_builtin(name, args, arg_tys)?;
                     return Ok(self.any_ty());
                 }
@@ -575,6 +587,26 @@ impl Checker {
         self.cur_ret = saved_ret;
         result
     }
+}
+
+/// Check one REPL input against `fn_defs`. Names in `known_vars` are already
+/// bound in the REPL and are treated as dynamic (`Any`).
+pub fn check_input(
+    fn_defs: &[(String, Vec<String>, Expr)],
+    known_vars: &[String],
+    expr: &Expr,
+) -> Result<(), String> {
+    let mut ck = Checker::new(fn_defs)?;
+    for (name, params, body) in fn_defs {
+        ck.check_function(name, params, body)?;
+    }
+    ck.scopes = vec![known_vars
+        .iter()
+        .map(|name| (name.clone(), ck.ts.make(Kind::Any)))
+        .collect()];
+    ck.cur_ret = None;
+    ck.check_expr(expr)?;
+    Ok(())
 }
 
 /// Check `fn_defs` and top-level `body_lines` for static type errors.

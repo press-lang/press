@@ -34,6 +34,7 @@ pub struct Codegen<'ctx> {
     i1: IntType<'ctx>,
     printf: FunctionValue<'ctx>,
     strcmp_fn: FunctionValue<'ctx>,
+    strlen_fn: FunctionValue<'ctx>,
     press_retain: FunctionValue<'ctx>,
     press_release: FunctionValue<'ctx>,
     /// press_rt ARC entry points (§20.2), declared always, defined by
@@ -76,6 +77,7 @@ pub struct Codegen<'ctx> {
     malloc_fn: FunctionValue<'ctx>,
     calloc_fn: FunctionValue<'ctx>,
     free_fn: FunctionValue<'ctx>,
+    realloc_fn: FunctionValue<'ctx>,
     press_arr_free: FunctionValue<'ctx>,
     press_arr_alloc: FunctionValue<'ctx>,
     press_arr_len: FunctionValue<'ctx>,
@@ -86,6 +88,10 @@ pub struct Codegen<'ctx> {
     press_gc_tidy: FunctionValue<'ctx>,
     pthread_create: FunctionValue<'ctx>,
     pthread_join: FunctionValue<'ctx>,
+    /// Windows thread entry points, used when the compiler target is Windows.
+    create_thread: FunctionValue<'ctx>,
+    wait_object: FunctionValue<'ctx>,
+    close_handle: FunctionValue<'ctx>,
     /// One trampoline per spawned press function, created on first `spawn`.
     thread_thunks: HashMap<String, FunctionValue<'ctx>>,
     /// Bodies of the top-level functions, used to reject thread targets that

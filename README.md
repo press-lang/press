@@ -61,11 +61,11 @@ update(x = add(1, 2))
 - [Plugins](https://github.com/press-lang/press/wiki/Plugins)
 - [rho and tools](https://github.com/press-lang/press/wiki/rho)
 - [Environment Store](https://github.com/press-lang/press/wiki/Environment-Store)
-- [Building and testing](https://github.com/press-lang/press/wiki/Building)
+- [Building](https://github.com/press-lang/press/wiki/Building)
 
 ## Ecosystem
 
-press is four sibling repositories: `press` (compiler, `rho`, `presslang`), `pressUI` (UI plugin), `press-rs-lib` (plugin SDK), and `press-test` (end-to-end suite). Dependency licence texts live in `license/`.
+press has two sibling repositories: `press` (compiler, `rho`, `presslang`) and `pressUI` (UI plugin). Plugins are written in Press itself: set `"plugins": true` in `rho.list` and run `rho build`. The interactive Manage view in `rho` installs and removes them. Dependency licence texts live in `license/`.
 
 ## License
 

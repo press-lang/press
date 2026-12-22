@@ -1,9 +1,7 @@
 //! Wire protocol constants (press-rs-lib/PROTOCOL.md), the frame buffer and
 //! cursor, and blocking frame IO over the plugin socket.
 
-use std::ffi::{c_char, c_int, c_void};
-
-use crate::sys::{errno, poll, pollfd, recv, send, EINTR, EAGAIN, MSG_NOSIGNAL, MSG_WAITALL, POLLIN};
+use std::ffi::c_char;
 use crate::arc;
 use crate::value::{
     encode, is_number, payload_of, press_val, tag_of, CANONICAL_NAN, TAG_ARRAY, TAG_BOOL_FALSE,
@@ -169,11 +167,16 @@ impl Buf {
                     self.err = Some("negative object size in wire value");
                     return false;
                 }
+                let table = unsafe { *ptr.add(2) } as *const u64;
+                if count > 0 && table.is_null() {
+                    self.err = Some("object has no entry table");
+                    return false;
+                }
                 self.put_u8(W_OBJECT);
                 self.put_u32(count as u32);
                 for i in 0..count as usize {
-                    let key = unsafe { *ptr.add(1 + 2 * i) };
-                    let val = unsafe { *ptr.add(2 + 2 * i) };
+                    let key = unsafe { *table.add(2 * i) };
+                    let val = unsafe { *table.add(2 * i + 1) };
                     if !self.put_value_depth(key, depth + 1)
                         || !self.put_value_depth(val, depth + 1)
                     {
@@ -326,13 +329,22 @@ impl<'a> Cursor<'a> {
             }
             W_OBJECT => {
                 let count = self.get_u32()? as usize;
-                let payload = arc::arc_alloc((1 + 2 * count) * 8, TAG_OBJECT as u16);
+                let payload = arc::arc_alloc(arc::OBJECT_HEADER_WORDS * 8, TAG_OBJECT as u16);
                 if payload.is_null() {
                     self.err = Some("out of memory decoding object from plugin");
                     return None;
                 }
+                let table = unsafe { arc::object_table_alloc(count) };
+                if table.is_null() {
+                    self.err = Some("out of memory decoding object from plugin");
+                    return None;
+                }
                 let slots = payload as *mut u64;
-                unsafe { *slots = count as u64 };
+                unsafe {
+                    *slots = count as u64;
+                    *slots.add(1) = count as u64;
+                    *slots.add(2) = table as u64;
+                }
                 for i in 0..count {
                     let key = self.get_value_depth(depth + 1)?;
                     if tag_of(key) != TAG_STR {
@@ -341,8 +353,8 @@ impl<'a> Cursor<'a> {
                     }
                     let val = self.get_value_depth(depth + 1)?;
                     unsafe {
-                        *slots.add(1 + 2 * i) = key;
-                        *slots.add(2 + 2 * i) = val;
+                        *table.add(2 * i) = key;
+                        *table.add(2 * i + 1) = val;
                     }
                 }
                 Some(encode(TAG_OBJECT, payload as u64))
@@ -353,81 +365,4 @@ impl<'a> Cursor<'a> {
             }
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Framing
-// ---------------------------------------------------------------------------
-
-pub(crate) fn write_all(fd: c_int, buf: &[u8]) -> bool {
-    let mut done = 0usize;
-    while done < buf.len() {
-        let n = unsafe {
-            send(fd, buf.as_ptr().add(done) as *const c_void, buf.len() - done, MSG_NOSIGNAL)
-        };
-        if n > 0 {
-            done += n as usize;
-            continue;
-        }
-        if n < 0 && errno() == EINTR {
-            continue;
-        }
-        return false;
-    }
-    true
-}
-
-pub(crate) fn write_frame(fd: c_int, payload: &[u8]) -> bool {
-    let header = (payload.len() as u32).to_be_bytes();
-    write_all(fd, &header) && write_all(fd, payload)
-}
-
-/// Read exactly `len` bytes. Returns the count read (short = plugin closed
-/// or failed).
-fn read_all(fd: c_int, buf: &mut [u8], len: usize, blocking: bool) -> usize {
-    let mut done = 0usize;
-    while done < len {
-        let n = unsafe {
-            recv(fd, buf.as_mut_ptr().add(done) as *mut c_void, len - done, MSG_WAITALL)
-        };
-        if n > 0 {
-            done += n as usize;
-            continue;
-        }
-        if n == 0 {
-            break;
-        }
-        let e = errno();
-        if e == EINTR {
-            continue;
-        }
-        if e == EAGAIN && blocking {
-            let mut pfd = pollfd { fd, events: POLLIN, revents: 0 };
-            let ready = unsafe { poll(&mut pfd, 1, 1000) };
-            if ready <= 0 {
-                break;
-            }
-            continue;
-        }
-        break;
-    }
-    done
-}
-
-/// 1 = frame read, 0 = plugin closed the connection, -1 = invalid frame.
-pub(crate) fn read_frame(fd: c_int) -> (i32, Vec<u8>) {
-    let mut header = [0u8; 4];
-    let got = read_all(fd, &mut header, 4, true);
-    if got != 4 {
-        return if got == 0 { (0, Vec::new()) } else { (-1, Vec::new()) };
-    }
-    let n = u32::from_be_bytes(header) as usize;
-    if n == 0 || n > MAX_FRAME {
-        return (-1, Vec::new());
-    }
-    let mut buf = vec![0u8; n];
-    if read_all(fd, &mut buf, n, true) != n {
-        return (0, Vec::new());
-    }
-    (1, buf)
 }

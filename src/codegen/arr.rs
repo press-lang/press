@@ -122,9 +122,33 @@ impl<'ctx> Codegen<'ctx> {
         };
         let is_arr = self.is_tag(a, value::TAG_ARRAY);
         let is_obj = self.is_tag(a, value::TAG_OBJECT);
+        let is_str = self.is_tag(a, value::TAG_STR);
         let ok = self.builder.build_or(is_arr, is_obj, "len_is_coll").unwrap();
+        let str_blk = self.ctx.append_basic_block(self.press_arr_len, "len_str");
+        let coll_blk = self.ctx.append_basic_block(self.press_arr_len, "len_coll");
         let good = self.ctx.append_basic_block(self.press_arr_len, "len_good");
         let bad = self.ctx.append_basic_block(self.press_arr_len, "len_bad");
+        self.builder
+            .build_conditional_branch(is_str, str_blk, coll_blk)
+            .unwrap();
+        // Strings: byte length up to the NUL terminator (same as presslang).
+        self.builder.position_at_end(str_blk);
+        let sp = self.payload_ptr(a);
+        let slen = self
+            .builder
+            .build_call(self.strlen_fn, &[sp.into()], "str_len")
+            .unwrap();
+        let slen_i = match slen.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::IntValue(v)) => v,
+            _ => self.i64.const_int(0, false),
+        };
+        let sf = self
+            .builder
+            .build_signed_int_to_float(slen_i, self.f64, "str_len_f")
+            .unwrap();
+        let sbits = self.num_bits(sf);
+        self.builder.build_return(Some(&sbits)).unwrap();
+        self.builder.position_at_end(coll_blk);
         self.builder
             .build_conditional_branch(ok, good, bad)
             .unwrap();
@@ -310,6 +334,19 @@ impl<'ctx> Codegen<'ctx> {
             BasicValueEnum::IntValue(v) => v,
             _ => unreachable!(),
         };
+        let tbl_slot = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.i64, data, &[self.i64.const_int(2, false)], "obj_tbl_slot")
+        }
+        .unwrap();
+        let tbl_bits = match self.builder.build_load(self.i64, tbl_slot, "obj_tbl").unwrap() {
+            BasicValueEnum::IntValue(v) => v,
+            _ => unreachable!(),
+        };
+        let data = self
+            .builder
+            .build_int_to_ptr(tbl_bits, self.i64.ptr_type(AddressSpace::default()), "obj_table")
+            .unwrap();
         let in_range = self
             .builder
             .build_int_compare(IntPredicate::SLT, i, count, "obj_in")
@@ -319,9 +356,8 @@ impl<'ctx> Codegen<'ctx> {
             .unwrap();
         self.builder.position_at_end(obj_body);
         let two = self.i64.const_int(2, false);
-        let one = self.i64.const_int(1, false);
         let two_i = self.builder.build_int_mul(i, two, "two_i").unwrap();
-        let key_index = self.builder.build_int_add(two_i, one, "key_i").unwrap();
+        let key_index = two_i;
         let key_slot = unsafe {
             self.builder
                 .build_in_bounds_gep(self.i64, data, &[key_index], "obj_key_slot")
@@ -353,8 +389,8 @@ impl<'ctx> Codegen<'ctx> {
             .build_conditional_branch(matched, obj_found, obj_next)
             .unwrap();
         self.builder.position_at_end(obj_found);
-        let two = self.i64.const_int(2, false);
-        let val_index = self.builder.build_int_add(two_i, two, "val_i").unwrap();
+        let one_v = self.i64.const_int(1, false);
+        let val_index = self.builder.build_int_add(two_i, one_v, "val_i").unwrap();
         let val_slot = unsafe {
             self.builder
                 .build_in_bounds_gep(self.i64, data, &[val_index], "obj_val_slot")
@@ -425,17 +461,20 @@ impl<'ctx> Codegen<'ctx> {
             .build_return(Some(&self.tag_const(value::TAG_NULL, 0)))
             .unwrap();
 
-        // Object path: replace an existing string key.
+        // Object path: replace an existing string key, or add a new one.
         let obj_start = self.ctx.append_basic_block(parent, "set_obj_start");
         let obj_cond = self.ctx.append_basic_block(parent, "set_obj_cond");
         let obj_body = self.ctx.append_basic_block(parent, "set_obj_body");
         let obj_next = self.ctx.append_basic_block(parent, "set_obj_next");
         let obj_found = self.ctx.append_basic_block(parent, "set_obj_found");
-        let obj_miss = self.ctx.append_basic_block(parent, "set_obj_miss");
+        let obj_append = self.ctx.append_basic_block(parent, "set_obj_append");
+        let obj_grow = self.ctx.append_basic_block(parent, "set_obj_grow");
+        let obj_append_do = self.ctx.append_basic_block(parent, "set_obj_append_do");
+        let obj_bad = self.ctx.append_basic_block(parent, "set_obj_bad");
         self.builder.position_at_end(obj_blk);
         let key_ok = self.is_tag(idx_val, value::TAG_STR);
         self.builder
-            .build_conditional_branch(key_ok, obj_start, obj_miss)
+            .build_conditional_branch(key_ok, obj_start, obj_bad)
             .unwrap();
         self.builder.position_at_end(obj_start);
         let idx_slot = self.builder.build_alloca(self.i64, "obj_i").unwrap();
@@ -443,7 +482,7 @@ impl<'ctx> Codegen<'ctx> {
             .build_store(idx_slot, self.i64.const_int(0, false))
             .unwrap();
         self.builder.build_unconditional_branch(obj_cond).unwrap();
-        self.builder.position_at_end(obj_miss);
+        self.builder.position_at_end(obj_bad);
         self.builder
             .build_return(Some(&self.tag_const(value::TAG_NULL, 0)))
             .unwrap();
@@ -468,21 +507,33 @@ impl<'ctx> Codegen<'ctx> {
             BasicValueEnum::IntValue(v) => v,
             _ => unreachable!(),
         };
+        let tbl_slot = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.i64, data, &[self.i64.const_int(2, false)], "obj_tbl_slot")
+        }
+        .unwrap();
+        let tbl_bits = match self.builder.build_load(self.i64, tbl_slot, "obj_tbl").unwrap() {
+            BasicValueEnum::IntValue(v) => v,
+            _ => unreachable!(),
+        };
+        let table = self
+            .builder
+            .build_int_to_ptr(tbl_bits, self.i64.ptr_type(AddressSpace::default()), "obj_table")
+            .unwrap();
         let in_range = self
             .builder
             .build_int_compare(IntPredicate::SLT, i, count, "obj_in")
             .unwrap();
         self.builder
-            .build_conditional_branch(in_range, obj_body, obj_miss)
+            .build_conditional_branch(in_range, obj_body, obj_append)
             .unwrap();
         self.builder.position_at_end(obj_body);
         let two = self.i64.const_int(2, false);
-        let one = self.i64.const_int(1, false);
         let two_i = self.builder.build_int_mul(i, two, "two_i").unwrap();
-        let key_index = self.builder.build_int_add(two_i, one, "key_i").unwrap();
+        let key_index = two_i;
         let key_slot = unsafe {
             self.builder
-                .build_in_bounds_gep(self.i64, data, &[key_index], "obj_key_slot")
+                .build_in_bounds_gep(self.i64, table, &[key_index], "obj_key_slot")
         }
         .unwrap();
         let key_v = match self.builder.build_load(self.i64, key_slot, "obj_key").unwrap() {
@@ -511,11 +562,11 @@ impl<'ctx> Codegen<'ctx> {
             .build_conditional_branch(matched, obj_found, obj_next)
             .unwrap();
         self.builder.position_at_end(obj_found);
-        let two2 = self.i64.const_int(2, false);
-        let val_index = self.builder.build_int_add(two_i, two2, "val_i").unwrap();
+        let one_v = self.i64.const_int(1, false);
+        let val_index = self.builder.build_int_add(two_i, one_v, "val_i").unwrap();
         let val_slot = unsafe {
             self.builder
-                .build_in_bounds_gep(self.i64, data, &[val_index], "obj_val_slot")
+                .build_in_bounds_gep(self.i64, table, &[val_index], "obj_val_slot")
         }
         .unwrap();
         if self.arc_enabled {
@@ -535,6 +586,118 @@ impl<'ctx> Codegen<'ctx> {
         let next_i = self.builder.build_int_add(i, one2, "next_i").unwrap();
         self.builder.build_store(idx_slot, next_i).unwrap();
         self.builder.build_unconditional_branch(obj_cond).unwrap();
+
+        // Append: grow the entry table when count has reached capacity, then
+        // write the new pair at index count and increment count.
+        self.builder.position_at_end(obj_append);
+        let cap_slot = unsafe {
+            self.builder.build_in_bounds_gep(
+                self.i64,
+                data,
+                &[self.i64.const_int(1, false)],
+                "set_cap_slot",
+            )
+        }
+        .unwrap();
+        let cap = match self.builder.build_load(self.i64, cap_slot, "set_cap").unwrap() {
+            BasicValueEnum::IntValue(v) => v,
+            _ => unreachable!(),
+        };
+        let full = self
+            .builder
+            .build_int_compare(IntPredicate::SGE, count, cap, "set_full")
+            .unwrap();
+        self.builder
+            .build_conditional_branch(full, obj_grow, obj_append_do)
+            .unwrap();
+        self.builder.position_at_end(obj_grow);
+        let cap2 = self
+            .builder
+            .build_int_mul(cap, self.i64.const_int(2, false), "set_cap2")
+            .unwrap();
+        let old_tbl = self
+            .builder
+            .build_int_to_ptr(tbl_bits, self.i8_ptr, "set_old_tbl")
+            .unwrap();
+        let new_bytes = self
+            .builder
+            .build_int_mul(cap2, self.i64.const_int(16, false), "set_bytes")
+            .unwrap();
+        let grown = self
+            .builder
+            .build_call(
+                self.realloc_fn,
+                &[old_tbl.into(), new_bytes.into()],
+                "set_grow_call",
+            )
+            .unwrap();
+        let new_tbl = match grown.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::PointerValue(p)) => p,
+            _ => self.i8_ptr.const_null(),
+        };
+        let new_null = self.builder.build_is_null(new_tbl, "set_grow_null").unwrap();
+        let grow_ok = self.ctx.append_basic_block(parent, "set_obj_grow_ok");
+        self.builder
+            .build_conditional_branch(new_null, obj_bad, grow_ok)
+            .unwrap();
+        self.builder.position_at_end(grow_ok);
+        let new_bits = self
+            .builder
+            .build_ptr_to_int(new_tbl, self.i64, "set_new_bits")
+            .unwrap();
+        self.builder.build_store(tbl_slot, new_bits).unwrap();
+        self.builder.build_store(cap_slot, cap2).unwrap();
+        self.builder.build_unconditional_branch(obj_append_do).unwrap();
+
+        self.builder.position_at_end(obj_append_do);
+        let app_count = match self.builder.build_load(self.i64, data, "app_count").unwrap() {
+            BasicValueEnum::IntValue(v) => v,
+            _ => unreachable!(),
+        };
+        let app_tbl_bits = match self.builder.build_load(self.i64, tbl_slot, "app_tbl").unwrap() {
+            BasicValueEnum::IntValue(v) => v,
+            _ => unreachable!(),
+        };
+        let app_table = self
+            .builder
+            .build_int_to_ptr(
+                app_tbl_bits,
+                self.i64.ptr_type(AddressSpace::default()),
+                "app_table",
+            )
+            .unwrap();
+        let two_c = self
+            .builder
+            .build_int_mul(app_count, self.i64.const_int(2, false), "app_two")
+            .unwrap();
+        let app_val_i = self
+            .builder
+            .build_int_add(two_c, self.i64.const_int(1, false), "app_val_i")
+            .unwrap();
+        let app_key_slot = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.i64, app_table, &[two_c], "app_key_slot")
+        }
+        .unwrap();
+        let app_val_slot = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.i64, app_table, &[app_val_i], "app_val_slot")
+        }
+        .unwrap();
+        if self.arc_enabled {
+            // The object owns the new key and value; the key argument is a
+            // temporary that its caller releases.
+            self.emit_retain(idx_val);
+            self.emit_retain(val);
+        }
+        self.builder.build_store(app_key_slot, idx_val).unwrap();
+        self.builder.build_store(app_val_slot, val).unwrap();
+        let app_next = self
+            .builder
+            .build_int_add(app_count, self.i64.const_int(1, false), "app_next")
+            .unwrap();
+        self.builder.build_store(data, app_next).unwrap();
+        self.builder.build_return(Some(&val)).unwrap();
     }
 
     /// Release an array's native block. The handle is passed by value, so it
@@ -574,6 +737,45 @@ impl<'ctx> Codegen<'ctx> {
                 .build_call(self.press_release, &[arg.into()], "arc_release_free")
                 .unwrap();
         } else {
+            // Non-ARC objects own a separate entry table: free it first.
+            let freed_obj = self.ctx.append_basic_block(f, "arrfree_objs");
+            let freed_plain = self.ctx.append_basic_block(f, "arrfree_plain");
+            self.builder
+                .build_conditional_branch(is_obj, freed_obj, freed_plain)
+                .unwrap();
+            self.builder.position_at_end(freed_obj);
+            let words = match self
+                .builder
+                .build_bit_cast(p, self.i64.ptr_type(AddressSpace::default()), "of_obj_words")
+                .unwrap()
+            {
+                BasicValueEnum::PointerValue(q) => q,
+                _ => unreachable!(),
+            };
+            let tbl_slot = unsafe {
+                self.builder
+                    .build_in_bounds_gep(self.i64, words, &[self.i64.const_int(2, false)], "of_tbl_slot")
+            }
+            .unwrap();
+            let tbl_bits = match self.builder.build_load(self.i64, tbl_slot, "of_tbl").unwrap() {
+                BasicValueEnum::IntValue(v) => v,
+                _ => unreachable!(),
+            };
+            let tbl_ptr = self
+                .builder
+                .build_int_to_ptr(tbl_bits, self.i8_ptr, "of_tbl_ptr")
+                .unwrap();
+            let tbl_null = self.builder.build_is_null(tbl_ptr, "of_tbl_null").unwrap();
+            let of_free_tbl = self.ctx.append_basic_block(f, "of_free_tbl");
+            self.builder
+                .build_conditional_branch(tbl_null, freed_plain, of_free_tbl)
+                .unwrap();
+            self.builder.position_at_end(of_free_tbl);
+            self.builder
+                .build_call(self.free_fn, &[tbl_ptr.into()], "of_tbl_free")
+                .unwrap();
+            self.builder.build_unconditional_branch(freed_plain).unwrap();
+            self.builder.position_at_end(freed_plain);
             self.builder
                 .build_call(self.free_fn, &[p.into()], "arrfree")
                 .unwrap();

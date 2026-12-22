@@ -427,19 +427,25 @@ fn cycle_reclaim_preserves_reachable_cycle() {
 #[test]
 fn cycle_reclaim_frees_object_cycle() {
     // objA -> objB -> objA via "next" key
-    let obj_a = arc_alloc(3 * 8, TAG_OBJECT as u16); // count + 1 pair
+    let obj_a = arc_alloc(3 * 8, TAG_OBJECT as u16); // count, cap, table
     let obj_b = arc_alloc(3 * 8, TAG_OBJECT as u16);
     unsafe {
-        *(obj_a as *mut i64) = 1;
-        *(obj_b as *mut i64) = 1;
         // objA["next"] = tag(objB); objB["next"] = tag(objA)
         let tag_b = encode(TAG_OBJECT, obj_b as u64 & PAYLOAD_MASK);
         let tag_a = encode(TAG_OBJECT, obj_a as u64 & PAYLOAD_MASK);
-        // payload: [count][key0][value0]
-        *((obj_a as *mut u64).add(1)) = 0; // key is a number (immediate)
-        *((obj_a as *mut u64).add(2)) = tag_b;
-        *((obj_b as *mut u64).add(1)) = 0;
-        *((obj_b as *mut u64).add(2)) = tag_a;
+        let table_a = crate::arc::object_table_alloc(1);
+        let table_b = crate::arc::object_table_alloc(1);
+        // payload: [count][cap][table]; table: [key0][value0]
+        *(obj_a as *mut i64) = 1;
+        *((obj_a as *mut u64).add(1)) = 1;
+        *((obj_a as *mut u64).add(2)) = table_a as u64;
+        *table_a = 0; // key is a number (immediate)
+        *table_a.add(1) = tag_b;
+        *(obj_b as *mut i64) = 1;
+        *((obj_b as *mut u64).add(1)) = 1;
+        *((obj_b as *mut u64).add(2)) = table_b as u64;
+        *table_b = 0;
+        *table_b.add(1) = tag_a;
     }
     collect_cycles();
     assert!(!is_tracked(obj_a), "obj_a freed");

@@ -229,7 +229,9 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Lower an object literal `{ "k": v, ... }` to a TAG_OBJECT ARC block:
-    /// `[count: i64][key: press_val][value: press_val] * count` (§20.1).
+    /// `[count: i64][cap: i64][data: i64]`. `data` points to a separate heap
+    /// table of `cap` `[key, value]` pairs, so `set(obj, key, val)` can add a
+    /// new key by growing that table without moving the object handle.
     /// Keys are string literals (enforced by the parser). Keys and values are
     /// retained so the block owns its elements; the result is a fresh owned
     /// press_val, so callers transfer it without an extra retain.
@@ -238,7 +240,7 @@ impl<'ctx> Codegen<'ctx> {
         pairs: &[(String, Box<Expr>)],
     ) -> Result<Repr<'ctx>, String> {
         let n = pairs.len();
-        let size = self.i64.const_int(((1 + 2 * n) * 8) as u64, false);
+        let size = self.i64.const_int((3 * 8) as u64, false);
         let payload = if self.arc_enabled {
             // ARC always uses press_arc_alloc, which prepends the ARC header; its body
             // is defined by press_rt and linked into every binary.
@@ -291,6 +293,52 @@ impl<'ctx> Codegen<'ctx> {
         self.builder
             .build_store(count_slot, self.i64.const_int(n as u64, false))
             .unwrap();
+        let cap = n.max(4) as u64;
+        let cap_slot = unsafe {
+            self.builder.build_in_bounds_gep(
+                self.i64,
+                data,
+                &[self.i64.const_int(1, false)],
+                "obj_cap_slot",
+            )
+        }.unwrap();
+        self.builder
+            .build_store(cap_slot, self.i64.const_int(cap, false))
+            .unwrap();
+        // Entry table: `cap` pairs of press_val, owned by this object.
+        let alloc = self
+            .builder
+            .build_call(
+                self.malloc_fn,
+                &[self.i64.const_int(cap * 16, false).into()],
+                "obj_table",
+            )
+            .map_err(|e| e.to_string())?;
+        let table_ptr = match alloc.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::PointerValue(p)) => p,
+            _ => return Err("malloc did not return a pointer".into()),
+        };
+        let table_bits = self
+            .builder
+            .build_ptr_to_int(table_ptr, self.i64, "obj_table_bits")
+            .unwrap();
+        let data_slot = unsafe {
+            self.builder.build_in_bounds_gep(
+                self.i64,
+                data,
+                &[self.i64.const_int(2, false)],
+                "obj_data_slot",
+            )
+        }.unwrap();
+        self.builder.build_store(data_slot, table_bits).unwrap();
+        let table = match self
+            .builder
+            .build_bit_cast(table_ptr, i64_ptr, "obj_table_i64")
+            .unwrap()
+        {
+            BasicValueEnum::PointerValue(p) => p,
+            _ => unreachable!(),
+        };
         for (i, (key, value)) in pairs.iter().enumerate() {
             let key_b = self.val_string(key);
             let val_v = self.compile_expr(value)?;
@@ -311,16 +359,16 @@ impl<'ctx> Codegen<'ctx> {
             let key_slot = unsafe {
                 self.builder.build_in_bounds_gep(
                     self.i64,
-                    data,
-                    &[self.i64.const_int((1 + 2 * i) as u64, false)],
+                    table,
+                    &[self.i64.const_int((2 * i) as u64, false)],
                     "obj_key_slot",
                 )
             }.unwrap();
             let val_slot = unsafe {
                 self.builder.build_in_bounds_gep(
                     self.i64,
-                    data,
-                    &[self.i64.const_int((2 + 2 * i) as u64, false)],
+                    table,
+                    &[self.i64.const_int((2 * i + 1) as u64, false)],
                     "obj_val_slot",
                 )
             }.unwrap();

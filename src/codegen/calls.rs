@@ -1,4 +1,5 @@
 use super::*;
+use inkwell::values::BasicMetadataValueEnum;
 impl<'ctx> Codegen<'ctx> {
     /// Define `press_arr_free` now (owning unit, when the analysis found a
     /// `free(...)` call). Other units leave it declared.
@@ -43,6 +44,8 @@ impl<'ctx> Codegen<'ctx> {
             .get(name)
             .cloned()
             .ok_or_else(|| format!("spawn(): unknown function `{}`", name))?;
+        let arity = self.function_arity.get(name).copied().unwrap_or(0);
+        let numeric = self.numeric_functions.get(name).copied().unwrap_or(false);
         let thunk_ty = self.i8_ptr.fn_type(&[self.i8_ptr.into()], false);
         let thunk = self
             .module
@@ -54,31 +57,67 @@ impl<'ctx> Codegen<'ctx> {
             Some(BasicValueEnum::PointerValue(p)) => p,
             _ => return Err("thread thunk argument is not a pointer".into()),
         };
-        let boxed = self
+        // The argument block is `[result: press_val][arg0..argN-1]`.
+        let block = match self
             .builder
-            .build_load(self.i64, raw, "thread_arg")
+            .build_bit_cast(raw, self.i64.ptr_type(AddressSpace::default()), "thread_block")
             .map_err(|e| e.to_string())?
-            .into_int_value();
-        if self.numeric_functions.get(name).copied().unwrap_or(false) {
-            let f = self
+        {
+            BasicValueEnum::PointerValue(p) => p,
+            _ => return Err("thread argument block is not a pointer".into()),
+        };
+        let mut call_args: Vec<BasicMetadataValueEnum> = Vec::new();
+        let mut loaded_args: Vec<IntValue<'ctx>> = Vec::new();
+        for i in 0..arity {
+            let slot = unsafe {
+                self.builder
+                    .build_in_bounds_gep(
+                        self.i64,
+                        block,
+                        &[self.i64.const_int((1 + i) as u64, false)],
+                        "thread_arg_slot",
+                    )
+                    .map_err(|e| e.to_string())?
+            };
+            let boxed = self
                 .builder
-                .build_bit_cast(boxed, self.f64, "thread_argf")
+                .build_load(self.i64, slot, "thread_arg")
                 .map_err(|e| e.to_string())?
-                .into_float_value();
-            self.builder
-                .build_call(target, &[f.into()], "thread_call")
-                .map_err(|e| e.to_string())?;
-        } else {
-            self.builder
-                .build_call(target, &[boxed.into()], "thread_call")
-                .map_err(|e| e.to_string())?;
+                .into_int_value();
+            loaded_args.push(boxed);
+            if numeric {
+                let f = self
+                    .builder
+                    .build_bit_cast(boxed, self.f64, "thread_argf")
+                    .map_err(|e| e.to_string())?
+                    .into_float_value();
+                call_args.push(f.into());
+            } else {
+                call_args.push(boxed.into());
+            }
         }
-        if self.arc_enabled {
-            self.emit_release(boxed);
-        }
-        self.builder
-            .build_call(self.free_fn, &[raw.into()], "thread_free_arg")
+        let call = self
+            .builder
+            .build_call(target, &call_args, "thread_call")
             .map_err(|e| e.to_string())?;
+        // Store the target's return value in the block for `join`.
+        let result_bits = match call.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::FloatValue(f)) => self
+                .builder
+                .build_bit_cast(f, self.i64, "thread_retf")
+                .map_err(|e| e.to_string())?
+                .into_int_value(),
+            ValueKind::Basic(BasicValueEnum::IntValue(v)) => v,
+            _ => self.i64.const_int(0, false),
+        };
+        self.builder
+            .build_store(block, result_bits)
+            .map_err(|e| e.to_string())?;
+        if self.arc_enabled {
+            for arg in loaded_args {
+                self.emit_release(arg);
+            }
+        }
         let null = self.i8_ptr.const_null();
         self.builder
             .build_return(Some(&null.as_basic_value_enum()))
@@ -90,20 +129,17 @@ impl<'ctx> Codegen<'ctx> {
         Ok(thunk)
     }
 
-    /// `spawn(f, arg)` / `join(handle)`. Handles are `TAG_CELL` payloads that
-    /// own a small malloc block holding the `pthread_t`. State is shared by
-    /// passing an array; `join` is the synchronization point.
+    /// `spawn(f, a, b, ...)` / `join(handle)`. The handle is a `TAG_CELL`
+    /// payload that owns a small malloc block: space for the thread id
+    /// followed by a pointer to the argument/result block. The thread copies
+    /// its arguments in and stores its return value there; `join` waits and
+    /// returns that value. State is shared by passing an array; `join` is the
+    /// synchronization point.
     pub(super) fn compile_thread_builtin(&mut self, name: &str, args: &[Expr]) -> Result<Repr<'ctx>, String> {
         match name {
             "spawn" => {
-                if cfg!(target_os = "windows") {
-                    return Err(
-                        "spawn() is not supported on Windows yet (pthreads are not available)"
-                            .to_string(),
-                    );
-                }
-                if args.len() != 2 {
-                    return Err(format!("spawn() takes 2 args, got {}", args.len()));
+                if args.is_empty() {
+                    return Err("spawn() expects a press function name as its first argument".into());
                 }
                 let fname = match &args[0] {
                     Expr::Variable(n) => n.clone(),
@@ -116,8 +152,13 @@ impl<'ctx> Codegen<'ctx> {
                 if !self.functions.contains_key(&fname) {
                     return Err(format!("spawn(): unknown function `{}`", fname));
                 }
-                if self.function_arity.get(&fname).copied().unwrap_or(0) != 1 {
-                    return Err("spawn(): target must take exactly one argument".into());
+                let arity = self.function_arity.get(&fname).copied().unwrap_or(0);
+                let given = args.len() - 1;
+                if arity != given {
+                    return Err(format!(
+                        "spawn(): target `{}` takes {} argument(s), got {}",
+                        fname, arity, given
+                    ));
                 }
                 if let Some(body) = self.function_bodies.get(&fname).cloned() {
                     if let Some(lang) =
@@ -147,36 +188,120 @@ impl<'ctx> Codegen<'ctx> {
                         }
                     }
                 }
-                let r = self.compile_expr(&args[1])?;
-                let boxed = self.as_boxed(r);
-                // No aliasing: the thread gets its own deep copy.
-                let boxed = if self.arc_enabled {
-                    self.emit_copy_boxed(boxed)
-                } else {
-                    boxed
+                // Argument/result block: [result][arg0..argN-1].
+                let block_bytes = 8 * (1 + arity as u64);
+                let block_ptr = self.malloc_bytes(block_bytes)?;
+                let block = match self
+                    .builder
+                    .build_bit_cast(
+                        block_ptr,
+                        self.i64.ptr_type(AddressSpace::default()),
+                        "spawn_block",
+                    )
+                    .map_err(|e| e.to_string())?
+                {
+                    BasicValueEnum::PointerValue(p) => p,
+                    _ => return Err("spawn block is not a pointer".into()),
                 };
-                let arg_ptr = self.malloc_bytes(8)?;
-                self.builder
-                    .build_store(arg_ptr, boxed)
+                for (i, a) in args.iter().skip(1).enumerate() {
+                    let r = self.compile_expr(a)?;
+                    let boxed = self.as_boxed(r);
+                    // No aliasing: the thread gets its own deep copy.
+                    let boxed = if self.arc_enabled {
+                        self.emit_copy_boxed(boxed)
+                    } else {
+                        boxed
+                    };
+                    let slot = unsafe {
+                        self.builder
+                            .build_in_bounds_gep(
+                                self.i64,
+                                block,
+                                &[self.i64.const_int((1 + i) as u64, false)],
+                                "spawn_arg_slot",
+                            )
+                            .map_err(|e| e.to_string())?
+                    };
+                    self.builder
+                        .build_store(slot, boxed)
+                        .map_err(|e| e.to_string())?;
+                }
+                // Handle block: 64 bytes for the thread id, then the argument
+                // block pointer.
+                let out_ptr = self.malloc_bytes(72)?;
+                let out_words = match self
+                    .builder
+                    .build_bit_cast(
+                        out_ptr,
+                        self.i64.ptr_type(AddressSpace::default()),
+                        "spawn_out_words",
+                    )
+                    .map_err(|e| e.to_string())?
+                {
+                    BasicValueEnum::PointerValue(p) => p,
+                    _ => return Err("spawn handle block is not a pointer".into()),
+                };
+                let block_bits = self
+                    .builder
+                    .build_ptr_to_int(block_ptr, self.i64, "spawn_block_bits")
                     .map_err(|e| e.to_string())?;
-                // 64 bytes is comfortably larger than pthread_t on every
-                // supported host.
-                let out_ptr = self.malloc_bytes(64)?;
+                let block_slot = unsafe {
+                    self.builder
+                        .build_in_bounds_gep(
+                            self.i64,
+                            out_words,
+                            &[self.i64.const_int(8, false)],
+                            "spawn_block_slot",
+                        )
+                        .map_err(|e| e.to_string())?
+                };
+                self.builder
+                    .build_store(block_slot, block_bits)
+                    .map_err(|e| e.to_string())?;
                 let thunk = self.thread_thunk(&fname)?;
                 let thunk_ptr = thunk.as_global_value().as_pointer_value();
                 let null = self.i8_ptr.const_null();
-                self.builder
-                    .build_call(
-                        self.pthread_create,
-                        &[
-                            out_ptr.into(),
-                            null.into(),
-                            thunk_ptr.into(),
-                            arg_ptr.into(),
-                        ],
-                        "pthread_create",
-                    )
-                    .map_err(|e| e.to_string())?;
+                if cfg!(target_os = "windows") {
+                    let handle = self
+                        .builder
+                        .build_call(
+                            self.create_thread,
+                            &[
+                                null.into(),
+                                self.i64.const_int(0, false).into(),
+                                thunk_ptr.into(),
+                                block_ptr.into(),
+                                self.i32.const_int(0, false).into(),
+                                null.into(),
+                            ],
+                            "CreateThread",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let hval = match handle.try_as_basic_value() {
+                        ValueKind::Basic(BasicValueEnum::PointerValue(p)) => p,
+                        _ => return Err("CreateThread did not return a handle".into()),
+                    };
+                    let hbits = self
+                        .builder
+                        .build_ptr_to_int(hval, self.i64, "thread_handle_bits")
+                        .map_err(|e| e.to_string())?;
+                    self.builder
+                        .build_store(out_words, hbits)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    self.builder
+                        .build_call(
+                            self.pthread_create,
+                            &[
+                                out_ptr.into(),
+                                null.into(),
+                                thunk_ptr.into(),
+                                block_ptr.into(),
+                            ],
+                            "pthread_create",
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
                 let bits = self
                     .builder
                     .build_ptr_to_int(out_ptr, self.i64, "thread_bits")
@@ -197,41 +322,123 @@ impl<'ctx> Codegen<'ctx> {
                     .unwrap();
                 let join_blk = self.ctx.append_basic_block(func.clone(), "thread_join");
                 let done = self.ctx.append_basic_block(func, "thread_done");
+                let pred_blk = self.builder.get_insert_block().unwrap();
                 let is_thread = self.is_tag(handle, value::TAG_CELL);
                 self.builder
                     .build_conditional_branch(is_thread, join_blk, done)
                     .map_err(|e| e.to_string())?;
                 self.builder.position_at_end(join_blk);
                 let p = self.payload_ptr(handle);
-                // pthread_join takes the pthread_t by value while
-                // pthread_create takes a pointer to it; both are one machine
-                // word on every supported host, so load the stored value and
-                // pass its bits through the pointer-typed parameter.
-                let tid = self
+                let out_words = match self
                     .builder
-                    .build_load(self.i64, p, "thread_tid")
+                    .build_bit_cast(
+                        p,
+                        self.i64.ptr_type(AddressSpace::default()),
+                        "join_out_words",
+                    )
+                    .map_err(|e| e.to_string())?
+                {
+                    BasicValueEnum::PointerValue(q) => q,
+                    _ => return Err("join handle is not a pointer".into()),
+                };
+                if cfg!(target_os = "windows") {
+                    let hbits = self
+                        .builder
+                        .build_load(self.i64, out_words, "join_handle_bits")
+                        .map_err(|e| e.to_string())?
+                        .into_int_value();
+                    let hval = self
+                        .builder
+                        .build_int_to_ptr(hbits, self.i8_ptr, "join_handle")
+                        .map_err(|e| e.to_string())?;
+                    let null = self.i8_ptr.const_null();
+                    self.builder
+                        .build_call(
+                            self.wait_object,
+                            &[hval.into(), self.i32.const_int(0xFFFF_FFFF, false).into()],
+                            "WaitForSingleObject",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    self.builder
+                        .build_call(self.close_handle, &[hval.into()], "CloseHandle")
+                        .map_err(|e| e.to_string())?;
+                    let _ = null;
+                } else {
+                    // pthread_join takes the pthread_t by value while
+                    // pthread_create takes a pointer to it; both are one
+                    // machine word on every supported host, so load the
+                    // stored value and pass its bits through the
+                    // pointer-typed parameter.
+                    let tid = self
+                        .builder
+                        .build_load(self.i64, out_words, "thread_tid")
+                        .map_err(|e| e.to_string())?
+                        .into_int_value();
+                    let tid_ptr = self
+                        .builder
+                        .build_int_to_ptr(tid, self.i8_ptr, "thread_tid_ptr")
+                        .map_err(|e| e.to_string())?;
+                    let null = self.i8_ptr.const_null();
+                    self.builder
+                        .build_call(
+                            self.pthread_join,
+                            &[tid_ptr.into(), null.into()],
+                            "pthread_join",
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                // Take the result out of the argument block and free it.
+                let block_slot = unsafe {
+                    self.builder
+                        .build_in_bounds_gep(
+                            self.i64,
+                            out_words,
+                            &[self.i64.const_int(8, false)],
+                            "join_block_slot",
+                        )
+                        .map_err(|e| e.to_string())?
+                };
+                let block_bits = self
+                    .builder
+                    .build_load(self.i64, block_slot, "join_block_bits")
                     .map_err(|e| e.to_string())?
                     .into_int_value();
-                let tid_ptr = self
+                let block_i8 = self
                     .builder
-                    .build_int_to_ptr(tid, self.i8_ptr, "thread_tid_ptr")
+                    .build_int_to_ptr(block_bits, self.i8_ptr, "join_block_i8")
                     .map_err(|e| e.to_string())?;
-                let null = self.i8_ptr.const_null();
-                self.builder
-                    .build_call(
-                        self.pthread_join,
-                        &[tid_ptr.into(), null.into()],
-                        "pthread_join",
+                let block = self
+                    .builder
+                    .build_int_to_ptr(
+                        block_bits,
+                        self.i64.ptr_type(AddressSpace::default()),
+                        "join_block",
                     )
+                    .map_err(|e| e.to_string())?;
+                let result = self
+                    .builder
+                    .build_load(self.i64, block, "join_result")
+                    .map_err(|e| e.to_string())?
+                    .into_int_value();
+                self.builder
+                    .build_call(self.free_fn, &[block_i8.into()], "thread_free_args")
                     .map_err(|e| e.to_string())?;
                 self.builder
                     .build_call(self.free_fn, &[p.into()], "thread_free")
                     .map_err(|e| e.to_string())?;
+                let done_from_join = self.builder.get_insert_block().unwrap();
                 self.builder
                     .build_unconditional_branch(done)
                     .map_err(|e| e.to_string())?;
                 self.builder.position_at_end(done);
-                Ok(Repr::Boxed(self.tag_const(value::TAG_NULL, 0)))
+                let phi = self
+                    .builder
+                    .build_phi(self.i64, "join_value")
+                    .map_err(|e| e.to_string())?;
+                let null_const = self.tag_const(value::TAG_NULL, 0);
+                phi.add_incoming(&[(&result, done_from_join), (&null_const, pred_blk)]);
+                let val = phi.as_basic_value().into_int_value();
+                Ok(Repr::Boxed(val))
             }
             _ => unreachable!(),
         }

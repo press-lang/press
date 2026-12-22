@@ -52,9 +52,7 @@ fn frontend_version_string(def: &LanguageDef) -> Result<String, String> {
     let Some(cmd) = def.frontend_version.as_deref() else {
         return Ok(def.frontend.clone().unwrap_or_default());
     };
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
+    let output = press::shell_command(cmd)
         .current_dir(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
         .output()
         .map_err(|e| format!("failed to run frontend_version for {}: {}", def.key, e))?;
@@ -119,8 +117,8 @@ fn run_wasm_frontend(
         "running {} frontend: {}",
         def.key, command
     ));
-    let mut frontend = Command::new("sh");
-    frontend.arg("-c").arg(&command).current_dir(root);
+    let mut frontend = press::shell_command(&command);
+    frontend.current_dir(root);
     if bridge_forced {
         frontend.env("PRESS_WASM_BRIDGE", "1");
     }
@@ -246,8 +244,8 @@ fn run_frontend_one(
         .replace("{language}", &quote(&def.key))
         .replace("{root}", &quote(&root.display().to_string()));
     progress.log(format!("running {} frontend: {}", def.key, command));
-    let mut frontend = Command::new("sh");
-    frontend.arg("-c").arg(&command).current_dir(root);
+    let mut frontend = press::shell_command(&command);
+    frontend.current_dir(root);
     if bridge_forced {
         frontend.env("PRESS_WASM_BRIDGE", "1");
     }

@@ -82,10 +82,7 @@ pub(crate) fn install_entry(
             .replace("{sandbox}", &sandbox.display().to_string());
         let status = progress
             .run(
-                Command::new("sh")
-                    .arg("-c")
-                    .arg(&command)
-                    .current_dir(sandbox),
+                press::shell_command(&command).current_dir(sandbox),
             )
             .map_err(|io_err| {
                 format!(
@@ -122,10 +119,7 @@ pub(crate) fn install_entry(
     if let Some(install_cmd) = automatic_install {
         let status = progress
             .run(
-                Command::new("sh")
-                    .arg("-c")
-                    .arg(&install_cmd)
-                    .current_dir(sandbox),
+                press::shell_command(&install_cmd).current_dir(sandbox),
             )
             .map_err(|io_err| format!("failed to run install for {}@{}: {}", lib, lang, io_err))?;
         if !status.success() {
@@ -489,7 +483,9 @@ pub(crate) fn locate_shim_dir(root: &Path, relative: &str) -> Option<PathBuf> {
 
 /// A JDK that can embed a JVM: JNI headers plus the `libjvm` server library.
 pub(crate) fn valid_java_home(path: &Path) -> bool {
-    path.join("include/jni.h").is_file() && path.join("lib/server/libjvm.so").is_file()
+    path.join("include/jni.h").is_file()
+        && (path.join("lib/server/libjvm.so").is_file()
+            || path.join("bin/server/jvm.dll").is_file())
 }
 
 /// Target triple requested for generated programs (`PRESS_TARGET`), if set.
@@ -513,12 +509,20 @@ pub(crate) fn cargo_release_dir(target_dir: &Path, triple: Option<&str>) -> Path
 /// Find a usable JDK when `JAVA_HOME` is not exported. Distro JDKs live under
 /// `/usr/lib/jvm`; IDE-bundled runtimes (used in CI here) live under `/opt`.
 pub(crate) fn detect_java_home() -> Option<PathBuf> {
-    if let Ok(out) = Command::new("sh")
-        .arg("-c")
-        .arg("command -v javac")
-        .output()
-    {
-        let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    if let Ok(java_home) = std::env::var("JAVA_HOME") {
+        let home = PathBuf::from(java_home);
+        if valid_java_home(&home) {
+            return Some(home);
+        }
+    }
+    #[cfg(windows)]
+    let lookup = Command::new("where").arg("javac").output();
+    #[cfg(not(windows))]
+    let lookup = press::shell_command("command -v javac").output();
+    if let Ok(out) = lookup {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let first = text.lines().next().unwrap_or("").trim().to_string();
+        let path = PathBuf::from(first);
         if path.is_file() {
             if let Ok(canonical) = fs::canonicalize(path) {
                 if let Some(home) = canonical.parent().and_then(Path::parent) {

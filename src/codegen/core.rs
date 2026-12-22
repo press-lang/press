@@ -21,6 +21,8 @@ impl<'ctx> Codegen<'ctx> {
         let printf = module.add_function("printf", printf_ty, None);
         let strcmp_ty = i32.fn_type(&[i8_ptr.into(), i8_ptr.into()], false);
         let strcmp_fn = module.add_function("strcmp", strcmp_ty, None);
+        let strlen_ty = i64.fn_type(&[i8_ptr.into()], false);
+        let strlen_fn = module.add_function("strlen", strlen_ty, None);
 
         // Value ABI: every runtime entry point speaks press_val (i64).
         let retain_ty = i64.fn_type(&[i64.into()], false);
@@ -94,6 +96,8 @@ impl<'ctx> Codegen<'ctx> {
         let calloc_fn = module.add_function("calloc", calloc_ty, None);
         let free_ty = void.fn_type(&[i8_ptr.into()], false);
         let free_fn = module.add_function("free", free_ty, None);
+        let realloc_ty = i8_ptr.fn_type(&[i8_ptr.into(), i64.into()], false);
+        let realloc_fn = module.add_function("realloc", realloc_ty, None);
         let arr_free_ty = i64.fn_type(&[i64.into()], false);
         let press_arr_free = module.add_function("press_arr_free", arr_free_ty, None);
         let arr_alloc_ty = i64.fn_type(&[i64.into()], false);
@@ -116,6 +120,23 @@ impl<'ctx> Codegen<'ctx> {
         let pthread_create = module.add_function("pthread_create", pthread_create_ty, None);
         let pthread_join_ty = i32.fn_type(&[i8_ptr.into(), i8_ptr.into()], false);
         let pthread_join = module.add_function("pthread_join", pthread_join_ty, None);
+        // Windows threads (`spawn` on Windows): CreateThread, wait, close.
+        let create_thread_ty = i8_ptr.fn_type(
+            &[
+                i8_ptr.into(),
+                i64.into(),
+                i8_ptr.into(),
+                i8_ptr.into(),
+                i32.into(),
+                i8_ptr.into(),
+            ],
+            false,
+        );
+        let create_thread = module.add_function("CreateThread", create_thread_ty, None);
+        let wait_object_ty = i32.fn_type(&[i8_ptr.into(), i32.into()], false);
+        let wait_object = module.add_function("WaitForSingleObject", wait_object_ty, None);
+        let close_handle_ty = i32.fn_type(&[i8_ptr.into()], false);
+        let close_handle = module.add_function("CloseHandle", close_handle_ty, None);
 
         // Part 6 step 2: bake the registry's shim bindings into this module.
         // Each getter is extern_weak, so linking no shim object is valid.
@@ -189,6 +210,7 @@ impl<'ctx> Codegen<'ctx> {
             i1,
             printf,
             strcmp_fn,
+            strlen_fn,
             press_retain,
             press_release,
             press_arc_alloc,
@@ -214,9 +236,13 @@ impl<'ctx> Codegen<'ctx> {
             malloc_fn,
             calloc_fn,
             free_fn,
+            realloc_fn,
             press_arr_free,
             pthread_create,
             pthread_join,
+            create_thread,
+            wait_object,
+            close_handle,
             thread_thunks: HashMap::new(),
             function_bodies: HashMap::new(),
             function_arity: HashMap::new(),

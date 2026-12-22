@@ -43,14 +43,15 @@ fn with_path_prefix(var: &str, dirs: &[String]) -> Option<String> {
     if dirs.is_empty() {
         return None;
     }
+    let sep = if cfg!(windows) { ';' } else { ':' };
     let old = std::env::var(var).unwrap_or_default();
     let mut parts = dirs.to_vec();
-    for p in old.split(':') {
+    for p in old.split(sep) {
         if !p.is_empty() && !parts.iter().any(|x| x == p) {
             parts.push(p.to_string());
         }
     }
-    Some(parts.join(":"))
+    Some(parts.join(&sep.to_string()))
 }
 
 /// Add a sandbox-installed toolchain (`<sandbox>/toolchain`) to the host
@@ -572,11 +573,12 @@ fn press_to_json(value: press_val) -> Json {
                     return Json::Object(Vec::new());
                 }
                 let count = unsafe { *(ptr as *const i64) };
+                let table = unsafe { *ptr.add(2) } as *const u64;
                 let mut fields = Vec::new();
-                if count > 0 {
+                if count > 0 && !table.is_null() {
                     for i in 0..count as usize {
-                        let key = unsafe { *ptr.add(1 + 2 * i) };
-                        let val = unsafe { *ptr.add(2 + 2 * i) };
+                        let key = unsafe { *table.add(2 * i) };
+                        let val = unsafe { *table.add(2 * i + 1) };
                         let key_str = if tag_of(key) == TAG_STR {
                             let kp = (key & crate::value::PAYLOAD_MASK) as usize as *const c_char;
                             if kp.is_null() {
@@ -649,16 +651,22 @@ fn json_to_press_at(value: &Json, top: bool) -> press_val {
             encode(TAG_ARRAY, payload as u64)
         }
         Json::Object(fields) => {
-            let payload = crate::arc::arc_alloc((1 + 2 * fields.len()) * 8, TAG_OBJECT as u16);
+            let payload = crate::arc::arc_alloc(crate::arc::OBJECT_HEADER_WORDS * 8, TAG_OBJECT as u16);
             if payload.is_null() {
+                return encode(TAG_NULL, 0);
+            }
+            let table = unsafe { crate::arc::object_table_alloc(fields.len()) };
+            if table.is_null() {
                 return encode(TAG_NULL, 0);
             }
             let slots = payload as *mut u64;
             unsafe {
                 *slots = fields.len() as u64;
+                *slots.add(1) = fields.len() as u64;
+                *slots.add(2) = table as u64;
                 for (i, (key, val)) in fields.iter().enumerate() {
-                    *slots.add(1 + 2 * i) = arc_string(key);
-                    *slots.add(2 + 2 * i) = json_to_press_at(val, false);
+                    *table.add(2 * i) = arc_string(key);
+                    *table.add(2 * i + 1) = json_to_press_at(val, false);
                 }
             }
             encode(TAG_OBJECT, payload as u64)
