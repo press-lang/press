@@ -79,7 +79,7 @@ jobs:
           set -euo pipefail
           asset=llvm-21.1.8-windows-amd64-msvc17-msvcrt.7z
           url="https://github.com/c3lang/win-llvm/releases/download/llvm_21_1_8/$asset"
-          curl -fsSL -o "$RUNNER_TEMP/$asset" "$url"
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$RUNNER_TEMP/$asset" "$url"
           mkdir -p /c/LLVM21
           7z x -y '-oC:\LLVM21' "$RUNNER_TEMP/$asset" > /dev/null
           posix=/c/LLVM21/llvm-21.1.8-windows-amd64-msvc17-msvcrt
