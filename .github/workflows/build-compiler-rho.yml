@@ -6,11 +6,11 @@
 # variable is read by llvm-sys' own build script, so it must be set in the job
 # environment rather than in build.rs.
 #
-# The compiler + rho build on Linux, macOS and Windows. The full `rho build`
-# smoke test runs on Linux and macOS; Windows currently verifies the binaries
-# and `rho help` only (the plugin host and shell installers are Unix-only).
-# Linux jobs run in the prebuilt CI images (see ci-images.yml), so no
-# dependencies are installed per run.
+# The compiler + rho build on Linux and Windows. The full `rho build` smoke
+# test runs on Linux; Windows currently verifies the binaries and `rho help`
+# only (the plugin host and shell installers are Unix-only). Linux jobs run in
+# the prebuilt CI images (see ci-images.yml), so no dependencies are installed
+# per run.
 #
 # The smoke-test project is generated inline (a tiny main.pressl that steals
 # from python, js, and a git-hosted c library is NOT used here because network
@@ -37,17 +37,14 @@ permissions:
   packages: read
 
 jobs:
-  # macOS and Windows build on the host; Linux builds in the prebuilt image.
+  # Windows builds on the host; Linux builds in the prebuilt image.
   build:
     name: Build presslang + rho on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # GitHub-hosted macOS arm64 (macos-latest) is starved: jobs wait
-        # about 15 minutes and then get cancelled. The Intel label does get
-        # a runner, after a shorter queue.
-        os: [macos-15-intel, windows-latest]
+        os: [windows-latest]
 
     defaults:
       run:
@@ -58,19 +55,6 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache LLVM 21 (macOS)
-        if: runner.os == 'macOS'
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/llvm21
-          key: llvm21-macos-conda-21.1.8-${{ runner.arch }}-v1
-
-      # Use the prebuilt conda-forge LLVM 21: Homebrew has no Intel bottles,
-      # and the conda env is cached between runs.
-      - name: Install LLVM 21 (macOS)
-        if: runner.os == 'macOS'
-        run: sh .github/scripts/install-llvm21-macos.sh
 
       # Official LLVM Windows installers ship no llvm-config or static libs.
       # This prebuilt package has the full LLVM 21.1.8 + LLD libraries built
@@ -112,70 +96,15 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --quiet
 
-      - name: Verify binaries (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          ls -la target/release/presslang target/release/rho
-          if out=$(./target/release/rho help 2>&1); then
-            printf '%s\n' "$out"
-          else
-            code=$?
-            printf '%s\n' "$out"
-            if command -v otool >/dev/null 2>&1; then
-              otool -L target/release/rho || true
-              otool -l target/release/rho | grep -A2 LC_RPATH || true
-            fi
-            echo "::error title=rho help failed::$(printf '%s' "$out" | tail -n 5 | tr '\n' ' ')"
-            exit "$code"
-          fi
-          # Stamp the binaries with the commit they were built from, so a
-          # downstream job can refuse anything but this run's fresh compiler.
-          printf '%s\n' "$GITHUB_SHA" > target/release/press-binaries.commit
-
+      # Stamp the binaries with the commit they were built from, so a
+      # downstream job can refuse anything but this run's fresh compiler.
       - name: Verify binaries (Windows)
-        if: runner.os == 'Windows'
         run: |
           ls -la target/release/presslang.exe target/release/rho.exe
           ./target/release/rho.exe help
           printf '%s\n' "$GITHUB_SHA" > target/release/press-binaries.commit
 
-      # End-to-end smoke test of `rho build`: scan pressSRC/*.pressl, emit
-      # rho.list, install the stolen deps into the global ~/.rho sandbox, compile through
-      # LLVM, and link a native executable.
-      - name: rho build smoke test
-        if: runner.os != 'Windows'
-        run: |
-          mkdir -p smoke/pressSRC
-          cat > smoke/pressSRC/main.pressl <<'EOF'
-          steal( math @ python "true" )
-          def (add(a, b))(a + b)
-          add(2, 3)
-          EOF
-          ( cd smoke && ../target/release/rho build )
-          test -x smoke/press
-          ( cd smoke && ./press )
-
-      - name: Show smoke-test artifacts
-        if: always() && runner.os != 'Windows'
-        shell: bash
-        run: |
-          ls -la smoke/press.ll smoke/press.s smoke/press smoke/rho.list ~/.rho 2>/dev/null || true
-          ls -la smoke-ui/press.ll smoke-ui/press smoke-ui/rho.list 2>/dev/null || true
-
-      - name: Upload binaries (Unix)
-        if: runner.os != 'Windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: press-binaries-${{ matrix.os }}
-          path: |
-            target/release/presslang
-            target/release/rho
-            target/release/press-binaries.commit
-          if-no-files-found: error
-          retention-days: 7
-
       - name: Upload binaries (Windows)
-        if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: press-binaries-${{ matrix.os }}

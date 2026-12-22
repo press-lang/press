@@ -11,15 +11,15 @@ permissions:
   packages: read
 
 jobs:
-  # macOS and Windows build on the host; Linux builds in the prebuilt CI
-  # images (see ci-images.yml), so no dependencies are installed per run.
+  # Windows builds on the host; Linux builds in the prebuilt CI images
+  # (see ci-images.yml), so no dependencies are installed per run.
   build:
     name: Build presslang + rho on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [windows-latest]
     defaults:
       run:
         shell: bash
@@ -37,21 +37,6 @@ jobs:
 
       # inkwell/llvm-sys pin the LLVM 21 API; llvm-sys reads
       # LLVM_SYS_211_PREFIX from the job environment during `cargo build`.
-      - name: Install LLVM 21 (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install llvm@21
-          brew install lld || true
-          prefix="$(brew --prefix llvm@21)"
-          version="$("$prefix/bin/llvm-config" --version)"
-          echo "LLVM $version at $prefix"
-          case "$version" in
-            21.*) ;;
-            *) echo "LLVM 21 required, got $version"; exit 1 ;;
-          esac
-          echo "LLVM_SYS_211_PREFIX=$prefix" >> "$GITHUB_ENV"
-          echo "$prefix/bin" >> "$GITHUB_PATH"
-
       # Official LLVM Windows installers ship no llvm-config or static libs.
       # This prebuilt package has the full LLVM 21.1.8 + LLD libraries built
       # with the MSVC dynamic CRT, matching the Rust MSVC toolchain.
@@ -84,42 +69,17 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --quiet 2>&1
 
-      - name: Verify binaries (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          ls -la target/release/presslang target/release/rho
-          ./target/release/rho help
-          printf 'def (f(x))(x)\nf(2)\n' | ./target/release/presslang
-
       - name: Verify binaries (Windows)
         if: runner.os == 'Windows'
         run: |
           ls -la target/release/presslang.exe target/release/rho.exe
           ./target/release/rho.exe help
 
-      - name: Package macOS release
-        if: runner.os == 'macOS'
-        run: |
-          arch=$(printf '%s' "${RUNNER_ARCH:-$(uname -m)}" | tr '[:upper:]' '[:lower:]')
-          tar -czf "target/release/presslang-macos-${arch}.tar.gz" \
-            -C target/release presslang rho
-
       - name: Package Windows release
         if: runner.os == 'Windows'
         run: |
           arch=$(printf '%s' "${RUNNER_ARCH:-$(uname -m)}" | tr '[:upper:]' '[:lower:]')
           ( cd target/release && 7z a "presslang-windows-${arch}.zip" presslang.exe rho.exe )
-
-      - name: Upload release binaries (macOS)
-        if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v4
-        with:
-          name: press-binaries-macos-latest
-          path: |
-            target/release/presslang
-            target/release/rho
-            target/release/presslang-macos-*.tar.gz
-          retention-days: 7
 
       - name: Upload release binaries (Windows)
         if: runner.os == 'Windows'
@@ -366,12 +326,6 @@ jobs:
           name: press-binaries-ubuntu-latest
           path: dist/linux
 
-      - name: Download macOS binaries
-        uses: actions/download-artifact@v4
-        with:
-          name: press-binaries-macos-latest
-          path: dist/macos
-
       - name: Download Windows binaries
         uses: actions/download-artifact@v4
         with:
@@ -407,7 +361,6 @@ jobs:
         run: |
           # Re-running a tag build updates the existing release assets.
           assets="dist/linux/presslang dist/linux/rho \
-            dist/macos/presslang-macos-*.tar.gz \
             dist/windows/presslang-windows-*.zip \
             dist/presslang.deb dist/presslang.rpm dist/presslang.pkg.tar.zst"
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then

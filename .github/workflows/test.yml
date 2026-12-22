@@ -7,8 +7,8 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
-# A new push cancels the older run on the same ref, so stale queued macOS
-# jobs do not pile up behind the new one.
+# A new push cancels the older run on the same ref, so stale queued jobs do
+# not pile up behind the new one.
 concurrency:
   group: tests-${{ github.ref }}
   cancel-in-progress: true
@@ -18,7 +18,7 @@ permissions:
   packages: read
 
 jobs:
-  # macOS and Windows run on the host; Linux runs in the prebuilt CI image
+  # Windows runs on the host; Linux runs in the prebuilt CI image
   # (see .github/workflows/ci-images.yml) so no dependencies are installed
   # per run.
   test:
@@ -27,10 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # GitHub-hosted macOS arm64 (macos-latest) is starved: jobs wait
-        # about 15 minutes and then get cancelled. The Intel label does get
-        # a runner, after a shorter queue.
-        os: [macos-15-intel, windows-latest]
+        os: [windows-latest]
 
     defaults:
       run:
@@ -43,20 +40,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-
-      - name: Cache LLVM 21 (macOS)
-        if: runner.os == 'macOS'
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/llvm21
-          key: llvm21-macos-conda-21.1.8-${{ runner.arch }}-v1
-
-      # Homebrew has no Intel macOS bottles for llvm@21, so `brew install`
-      # builds LLVM from source and never finishes. The script uses the
-      # prebuilt conda-forge LLVM 21 instead.
-      - name: Install LLVM 21 (macOS)
-        if: runner.os == 'macOS'
-        run: sh .github/scripts/install-llvm21-macos.sh
 
       # Official LLVM Windows installers ship no llvm-config or static libs.
       # This prebuilt package has the full LLVM 21.1.8 + LLD libraries built
