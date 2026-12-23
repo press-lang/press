@@ -23,7 +23,7 @@ pub(crate) fn is_number(v: press_val) -> bool {
     v & NAN_MASK != NAN_MASK
 }
 pub(crate) fn tag_of(v: press_val) -> u64 {
-    (((v & TAG_MASK) >> 48) - 8) & 0xf
+    (((v & TAG_MASK) >> 48).wrapping_sub(8)) & 0xf
 }
 pub(crate) fn payload_of(v: press_val) -> u64 {
     v & PAYLOAD_MASK

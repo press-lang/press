@@ -131,6 +131,26 @@ jobs:
       - name: Run tests
         run: cargo test --no-fail-fast
 
+      # M5 WASM lane coverage gate: every backend language builds and runs
+      # through the single WASM -> LLVM path, the embedded language runtimes
+      # (CPython, QuickJS, Lua, mruby, PHP) plus the host-built Go and Swift
+      # runtimes execute real language features without their host runtime on
+      # PATH, lowered WASM features and the Guest ABI
+      # work, registry frontends use the WASM lane, and repeated builds are
+      # byte-identical.
+      - name: WASM lane coverage gate
+        run: |
+          cargo test --test wasm_lane_m1_test --test quickjs_lane_test \
+            --test python_lane_test --test lua_lane_test --test ruby_lane_test \
+            --test php_lane_test --test go_lane_test --test swift_lane_test \
+            --test managed_lane_test \
+            --test wasm_lower_test --test wasm_eh_test --test wasm_funcref_test \
+            --test wasm_gc_test --test guest_abi_test \
+            --test runtime_digest_test --test m5_coverage_test \
+            --test registry_wasm_frontend_all_test \
+            --test registry_wasm_frontend_build_test \
+            --test reproducibility_test -- --nocapture
+
       # §3.2 determinism gate (serial half): same source must lower to
       # byte-identical IR across runs. Parallel codegen must match this output.
       - name: Determinism gate
@@ -255,6 +275,104 @@ jobs:
 
       - name: Run tests
         run: cargo test --no-fail-fast --features llvm-force-dynamic
+
+
+  # macOS / Apple Silicon (aarch64) gate. Hosted macos-14 runners are arm64;
+  # this exercises the native linker + WASM lane on Mach-O/aarch64 and runs
+  # the language fixtures whose toolchains are installed by Homebrew.
+  test-macos:
+    name: Test on macOS (aarch64)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install LLVM 21
+        run: |
+          set -euo pipefail
+          brew install llvm@21 || brew install llvm
+          prefix="$(brew --prefix llvm@21 2>/dev/null || brew --prefix llvm)"
+          echo "LLVM_SYS_211_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-registry-macos-${{ hashFiles('Cargo.lock') }}
+
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: cargo-build-macos-aarch64-${{ hashFiles('Cargo.lock') }}
+
+      - name: Check
+        run: cargo check --all-targets
+
+      - name: WASM lane coverage gate (macOS/aarch64)
+        run: |
+          cargo test --test wasm_lower_test --test wasm_eh_test \
+            --test wasm_funcref_test --test wasm_gc_test --test guest_abi_test \
+            --test m5_coverage_test --test registry_wasm_frontend_all_test \
+            --test registry_wasm_frontend_build_test --test reproducibility_test -- --nocapture
+
+  # Linux aarch64 gate (GitHub-hosted Ubuntu 24.04 arm64 runner).
+  test-linux-aarch64:
+    name: Test on Linux (aarch64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 21 and base build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl wget git build-essential pkg-config \
+            lsb-release software-properties-common gnupg zlib1g-dev libffi-dev libxml2-dev
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21
+          sudo apt-get install -y --no-install-recommends llvm-21-dev libpolly-21-dev
+          rm -f llvm.sh
+          echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-registry-linux-arm64-${{ hashFiles('Cargo.lock') }}
+
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: cargo-build-ubuntu-arm64-${{ hashFiles('Cargo.lock') }}
+
+      - name: Check
+        run: cargo check --all-targets
+
+      - name: WASM lane coverage gate (Linux aarch64)
+        run: |
+          cargo test --test wasm_lower_test --test wasm_eh_test \
+            --test wasm_funcref_test --test wasm_gc_test --test guest_abi_test \
+            --test m5_coverage_test --test registry_wasm_frontend_all_test \
+            --test registry_wasm_frontend_build_test --test reproducibility_test -- --nocapture
 
   # Run the compiler + rho build in the same workflow run as the tests, so one
   # push runs everything at once.

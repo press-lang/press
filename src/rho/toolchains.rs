@@ -25,11 +25,10 @@ pub(super) fn ensure_toolchains(root: &Path) -> Result<(), String> {
             continue;
         };
         apply_toolchain_env(&store, &def.key);
-        // A WASM-frontend language only needs its backend interpreter when a
-        // call actually enters the host bridge. Guest-local builtins (`add`,
-        // `inc`, `print`, ...) do not need it.
-        let needs_bridge = project_needs_bridge(root, &def.key).unwrap_or(true);
-        let needs_backend = def.shim_lang.as_deref() != Some("wasm-frontend") || needs_bridge;
+        // A WASM-frontend language compiles libraries to WASM at build time
+        // and lowers them through wasm_lower; the produced binary never starts
+        // a language runtime. No backend interpreter is needed on PATH.
+        let needs_backend = !def.is_wasm_frontend();
         if needs_backend {
             if let Some(check) = def.tool_check.clone() {
                 let skip_java_home = def
@@ -43,7 +42,7 @@ pub(super) fn ensure_toolchains(root: &Path) -> Result<(), String> {
             }
         }
 
-        if def.shim_lang.as_deref() == Some("wasm-frontend") {
+        if def.is_wasm_frontend() {
             if let Some(frontend_tool) = def.frontend_tool.clone() {
                 if !tool_present(&frontend_tool) {
                     install_toolchain(&def, &frontend_tool)?;
@@ -52,19 +51,6 @@ pub(super) fn ensure_toolchains(root: &Path) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn project_needs_bridge(root: &Path, language: &str) -> Result<bool, String> {
-    for path in find_pressl_files(root)? {
-        let text = fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-        if press::rho_scan::source_needs_bridge_for_language(&text, language)
-            .map_err(|e| format!("{}: {}", path.display(), e))?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn toolchain_root(store: &EnvironmentStore, language: &str) -> PathBuf {
@@ -484,7 +470,7 @@ fn repair_toolchain_paths(root: &Path, language: &str) -> Option<PathBuf> {
     scan_dir
 }
 
-/// Create the command names the bridge expects when a package only installs
+/// Create the command names the frontend expects when a package only installs
 /// a versioned binary (for example `lua5.4` -> `lua`).
 fn ensure_tool_aliases(root: &Path, language: &str) {
     let bin = root.join("usr/bin");

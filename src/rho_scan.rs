@@ -429,9 +429,10 @@ fn collect_foreign_targets(expr: &Expr, out: &mut Vec<ForeignTarget>) {
 
 const GUEST_BUILTINS: [&str; 7] = ["inc", "add", "concat", "print", "raise", "release", "dispatch"];
 
-/// True when `text` has a call that must run through the host bridge for
-/// `language`. Guest-local builtins (`add`, `inc`, `print`, ...) do not need
-/// the backend interpreter; real member calls do.
+/// True when `text` has a non-builtin member call for `language`. Legacy
+/// helper name: the host bridge is removed, so compiled programs lower every
+/// library through the WASM lane. Guest-local builtins (`add`, `inc`,
+/// `print`, ...) are excluded.
 pub fn source_needs_bridge_for_language(text: &str, language: &str) -> Result<bool, String> {
     let exprs = parse_statements(text)?;
     let canonical = crate::auto_steal::canonical_language(language);

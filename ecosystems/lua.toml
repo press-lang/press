@@ -12,14 +12,15 @@ pkg_pacman = "lua luarocks"
 backend = "engine"
 import_t = "require('{lib}')"
 shim = "libpress_shim_lua.so"
-shim_lang = "wasm-frontend"
-shim_src = ""
-# WASM frontend (docs/wasm-every-language-plan.md stage 1): runs at build
+# WASM frontend (FULL-WASM-LLVM-INTEGRATION-PLAN.md): runs at build
 # time, emits one guest module for the stolen library, and lowers it through
 # press::wasm_lower instead of compiling a native Rust shim crate.
 frontend = "press_wasm_frontend lua {lib} {sandbox} {output}"
 frontend_tool = "press_wasm_frontend --version"
 frontend_version = "press_wasm_frontend --version"
-frontend_imports = ["env.press_rt_concat_raw=press_rt_concat_raw", "env.press_rt_put_raw=press_rt_put_raw"]
 # Thread class for §3.4 (D2): one runtime per process, calls are serialized.
 threadsafe = "free"
+
+runtime = "lua54-wasi"
+wasm_target = "wasm32-wasip1"
+imports = ["press", "wasi_snapshot_preview1"]

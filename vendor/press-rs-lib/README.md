@@ -1,8 +1,8 @@
 # press-rs-lib
 
-The Rust SDK (`press-plugin`) for Press plugins: a small, dependency-free
-library implementing **plugin protocol v1** — the framed socketpair protocol
-a press program uses to talk to an out-of-process plugin executable.
+The `press-plugin` library: a small, dependency-free library implementing
+**plugin protocol v1** — the framed socketpair protocol a press program uses
+to talk to an out-of-process plugin executable.
 Full wire spec: [`PROTOCOL.md`](PROTOCOL.md).
 
 ```rust
@@ -65,14 +65,13 @@ cargo test
 - [press](https://github.com/press-lang/press) — compiler + `rho` (host side:
   `src/plugins.rs`, pinning, `runtime/press_plugin_host.c`)
 - [pressUI](https://github.com/press-lang/pressUI) — the reference plugin
-  built on this SDK
 - [press-test](https://github.com/press-lang/press-test) — end-to-end suite
-  (`plugin_test` on the press side installs this SDK's `hello_plugin`)
+  (`plugin_test` on the press side installs the `hello_plugin` example)
 
 ## Licence
 
 Declared `MIT` in [`Cargo.toml`](Cargo.toml); there is no root `LICENSE`
-file yet (add one so redistributors can copy the holder line). The SDK has
+file yet (add one so redistributors can copy the holder line). The library has
 **zero external dependencies** — [`license/`](license/) states this and
 regenerates (crate → version → SPDX → texts) if that changes:
 `python3 license/tools/generate_licenses.py` (CI: `--check`).

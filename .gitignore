@@ -75,7 +75,14 @@ press-dictionary.md
 # Built binaries placed at the repo root (Cargo output goes to target/)
 /presslang
 /rho
+/press_wasm_frontend
+/press_bench
+/wasm_frontend_default
 *.exe
+
+# Java/Kotlin scratch class output from local builds
+*.class
+.kotlin/
 
 # IDE / editor / agent tooling
 .idea/

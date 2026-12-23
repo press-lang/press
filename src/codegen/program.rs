@@ -89,6 +89,10 @@ impl<'ctx> Codegen<'ctx> {
         let main_entry = self.ctx.append_basic_block(main.clone(), "entry");
         self.builder.position_at_end(main_entry);
         self.entry_block = Some(main_entry);
+        // Register Guest ABI callbacks before any guest can call back into
+        // this program. Trampolines are emitted only by the owning unit; the
+        // other partition units keep declarations for their target functions.
+        self.register_guest_callbacks()?;
         // Callback names must be in the host table before any call can ask the
         // plugin to invoke one, so this runs ahead of the program body.
         if !self.plugins.is_empty() {

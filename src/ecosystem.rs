@@ -106,6 +106,20 @@ pub struct LanguageDef {
     /// each entry is `"module.name=runtime_symbol"`.
     #[serde(default)]
     pub frontend_imports: Vec<String>,
+    /// Guest runtime asset name/version needed in the store
+    /// (`$STORE/runtime/<language>/<version>/`), plan "Language frontend
+    /// contract".
+    #[serde(default)]
+    pub runtime: Option<String>,
+    /// WASM target feature set the frontend emits (plan "Language frontend
+    /// contract"), e.g. `wasm32-wasip1`, `wasm32-wasip1+bulk-memory`.
+    #[serde(default)]
+    pub wasm_target: Option<String>,
+    /// Guest ABI imports the emitted runtime/module requires. A missing
+    /// import fails lowering with a named build error (plan "Language
+    /// frontend contract").
+    #[serde(default)]
+    pub imports: Vec<String>,
 }
 
 impl LanguageDef {
@@ -127,6 +141,11 @@ impl LanguageDef {
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
+    }
+
+    /// True when this language uses the build-time WASM frontend lane.
+    pub fn is_wasm_frontend(&self) -> bool {
+        self.frontend.is_some() || self.shim_lang.as_deref() == Some("wasm-frontend")
     }
 
     /// Look up by primary key *or* alias (`py` finds `python`).
@@ -190,6 +209,9 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
     let mut frontend_tool: Option<String> = None;
     let mut frontend_version: Option<String> = None;
     let mut frontend_imports: Vec<String> = Vec::new();
+    let mut runtime: Option<String> = None;
+    let mut wasm_target: Option<String> = None;
+    let mut imports: Vec<String> = Vec::new();
     for (lineno, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -216,6 +238,12 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
                 frontend_imports = parse_string_array(v)
                     .map_err(|e| format!("ecosystems TOML line {}: {}", lineno + 1, e))?
             }
+            "imports" => {
+                imports = parse_string_array(v)
+                    .map_err(|e| format!("ecosystems TOML line {}: {}", lineno + 1, e))?
+            }
+            "runtime" => runtime = Some(parse_string(v, lineno)?),
+            "wasm_target" => wasm_target = Some(parse_string(v, lineno)?),
             "key" => key = Some(parse_string(v, lineno)?),
             "name" => name = Some(parse_string(v, lineno)?),
             "manager" => manager = Some(parse_string(v, lineno)?),
@@ -288,6 +316,9 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
         frontend_tool,
         frontend_version,
         frontend_imports,
+        runtime,
+        wasm_target,
+        imports,
     })
 }
 
@@ -442,6 +473,9 @@ pub fn resolve_language_in(languages: &[LanguageDef], key: &str) -> Result<Langu
         frontend_tool: None,
         frontend_version: None,
         frontend_imports: Vec::new(),
+        runtime: None,
+        wasm_target: None,
+        imports: Vec::new(),
     })
 }
 
@@ -509,7 +543,8 @@ pub struct RhoList {
     /// and keeps user edits when it rewrites `rho.list`.
     #[serde(default)]
     pub runtimes: std::collections::BTreeMap<String, RuntimePin>,
-    /// `language:library` entries that force the native-package host bridge.
+    /// Legacy `language:library` entries that forced the native-package host
+    /// bridge. Read-only and ignored: the host bridge is removed.
     #[serde(default)]
     pub bridge: Vec<String>,
     /// When true, `rho build` builds the program as an installable plugin
@@ -542,7 +577,8 @@ impl RhoList {
             });
     }
 
-    /// True when `language:library` is listed in the `bridge` force list.
+    /// True when `language:library` is listed in the legacy `bridge` list.
+    /// Informational only: every library uses the WASM lane.
     pub fn bridge_requested(&self, language: &str, library: &str) -> bool {
         self.bridge.iter().any(|entry| {
             entry == &format!("{language}:{library}")

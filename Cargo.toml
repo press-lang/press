@@ -60,6 +60,8 @@ press-plugin = { path = "vendor/press-rs-lib" }
 # reviewed in docs/dependency-licence-review.md.
 wasm-smith = "0.264"
 arbitrary = "1"
+# WAT -> wasm for tests that need newer proposals than the host wat2wasm.
+wat = "1.264"
 
 [patch.crates-io]
 llvm-sys = { path = "vendor/llvm-sys" }

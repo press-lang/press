@@ -7,7 +7,7 @@ use press::ecosystem::{environment_languages, LanguageDef};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const BACKEND_LANGUAGES: [&str; 7] = [
+const BACKEND_LANGUAGES: [&str; 9] = [
     "lua",
     "python",
     "ruby",
@@ -15,6 +15,8 @@ const BACKEND_LANGUAGES: [&str; 7] = [
     "typescript",
     "java",
     "kotlin",
+    "go",
+    "php",
 ];
 
 fn language(key: &str) -> LanguageDef {
@@ -28,10 +30,24 @@ fn language(key: &str) -> LanguageDef {
 fn backend_languages_use_real_wasm_frontends() {
     for key in BACKEND_LANGUAGES {
         let def = language(key);
-        assert_eq!(
-            def.shim_lang.as_deref(),
-            Some("wasm-frontend"),
+        assert!(
+            def.is_wasm_frontend(),
             "{} must use the WASM frontend lane, not a native shim",
+            key
+        );
+        assert!(
+            def.runtime.is_some(),
+            "{} must declare a guest runtime asset",
+            key
+        );
+        assert!(
+            def.wasm_target.as_deref().is_some_and(|t| t.contains("wasm32")),
+            "{} must declare a wasm32 target feature set",
+            key
+        );
+        assert!(
+            !def.imports.is_empty(),
+            "{} must declare its guest ABI imports",
             key
         );
         let frontend = def
@@ -56,21 +72,13 @@ fn backend_languages_use_real_wasm_frontends() {
             key
         );
         assert!(
-            def.frontend_imports
-                .iter()
-                .any(|b| b.contains("press_rt_concat_raw")),
-            "{} frontend must bind the shared WASM runtime helpers",
-            key
-        );
-        assert_eq!(
-            def.shim_src.as_deref(),
-            Some(""),
+            def.shim_src.is_none(),
             "{} must not point at a native shim crate",
             key
         );
         assert!(
-            !def.frontend_imports.iter().any(|b| b.contains("eval")),
-            "{} still binds the removed eval surface",
+            !def.imports.iter().any(|b| b.contains("bridge")),
+            "{} still lists a host bridge import",
             key
         );
         assert!(def.shim.is_some(), "{} has no shim library name", key);

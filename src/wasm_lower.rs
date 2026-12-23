@@ -14,13 +14,28 @@
 //! where the differential tests and the crossing row agree).
 //!
 //! Lane scope (v1, named errors - never silent miscompilation):
-//! - types i32/i64/f32/f64/v128 (+ funcref tables), one i32 index memory,
-//!   multi-value, sign-extension, saturating truncation, bulk memory,
-//!   reference-types funcref tables, extended const, full SIMD (all 236
-//!   standard SIMD operators lower; relaxed SIMD is rejected);
-//! - rejected at validate time (`stage: "validate"`): relaxed SIMD,
-//!   threads/shared memory, tail calls, multi-memory, exceptions,
-//!   memory64, GC/function-references/component model, wide arithmetic;
+//! - types i32/i64/f32/f64/v128 (+ funcref tables), i32/i64 index memories
+//!   including multi-memory and memory64, multi-value, sign-extension,
+//!   saturating truncation, bulk memory, reference-types funcref tables,
+//!   extended const, full SIMD (standard and relaxed), wide arithmetic, tail
+//!   calls;
+//! - shared memories, threads/atomic operators and atomic wait/notify lower
+//!   in-module (atomics use deterministic sequential single-thread
+//!   semantics; guest state remains one instance per host thread);
+//! - exception handling lowers with user-space unwinding through a
+//!   module-level exception tag and payload slots: legacy `try`/`catch`/
+//!   `catch_all`/`throw`/`delegate`/`rethrow`, and the new `try_table`
+//!   (`catch`/`catch_ref`/`catch_all`/`catch_all_ref`) with `throw_ref` and
+//!   `exnref` values (records allocated on the host heap);
+//! - function references (`ref.func`/`ref.null`, `call_ref`,
+//!   `return_call_ref`, `ref.as_non_null`, `br_on_null`, `br_on_non_null`)
+//!   and GC (recursive/sub types, structs, packed fields, arrays, `i31`,
+//!   `ref.eq`, `ref.test`/`ref.cast`, `br_on_cast`/`br_on_cast_fail`,
+//!   `any.convert_extern`/`extern.convert_any`, array data/elem initialisers)
+//!   lower; GC objects are `malloc`-allocated with a nominal type-id header
+//!   and are not reclaimed;
+//! - rejected at validate time (`stage: "validate"`): continuation types and
+//!   the component model;
 //! - imports: the WASI p1 surface (`WASI_SUBSET`) implemented in-module
 //!   (`fd_*`, `path_*`, `sock_accept/recv/send/shutdown`, `poll_oneoff`,
 //!   stdio, clock/random, args/environ) with full host access (the old
@@ -45,7 +60,7 @@ use inkwell::values::{
     BasicValue, BasicValueEnum, FunctionValue, GlobalValue, IntValue, PhiValue, PointerValue,
     VectorValue,
 };
-use inkwell::{FloatPredicate, IntPredicate, OptimizationLevel};
+use inkwell::{AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate, OptimizationLevel};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
@@ -155,22 +170,12 @@ fn lane_features() -> wasmparser::WasmFeatures {
     // GC_TYPES stays enabled: rec-group encodings of plain function
     // types are emitted by modern toolchains. GC *operations* (the GC
     // bit) and struct/array types are still rejected (lower stage).
+    f.insert(F::EXCEPTIONS | F::LEGACY_EXCEPTIONS | F::FUNCTION_REFERENCES | F::GC);
     f.remove(
-        F::RELAXED_SIMD
-            | F::THREADS
-            | F::SHARED_EVERYTHING_THREADS
-            | F::TAIL_CALL
-            | F::MULTI_MEMORY
-            | F::EXCEPTIONS
-            | F::MEMORY64
-            | F::GC
-            | F::FUNCTION_REFERENCES
-            | F::COMPONENT_MODEL
+        F::COMPONENT_MODEL
             | F::MEMORY_CONTROL
             | F::CUSTOM_PAGE_SIZES
-            | F::LEGACY_EXCEPTIONS
             | F::STACK_SWITCHING
-            | F::WIDE_ARITHMETIC
             | F::CUSTOM_DESCRIPTORS,
     );
     f
@@ -179,6 +184,21 @@ fn lane_features() -> wasmparser::WasmFeatures {
 fn dbg_stage(msg: &str) {
     if std::env::var_os("PRESS_WASM_LOWER_DEBUG").is_some() {
         eprintln!("[wasm_lower] {msg}");
+    }
+}
+
+/// Linux futex syscall number for the current press target, when known.
+/// Only 64-bit Linux layouts are listed because the wait helper builds a
+/// native `struct timespec` with two 64-bit fields.
+fn linux_futex_syscall() -> Option<u64> {
+    let triple = crate::emit::target_triple();
+    if crate::emit::triple_os(&triple) != "linux" {
+        return None;
+    }
+    match crate::emit::triple_arch(&triple) {
+        "x86_64" => Some(202),
+        "aarch64" | "riscv64" => Some(98),
+        _ => None,
     }
 }
 
@@ -194,29 +214,184 @@ enum WTy {
     F64,
     V128,
     FuncRef,
-    /// externref / typed-ref: present in the type grammar, rejected here
-    /// because the lane feature set disables their proposals
-    /// (GC/function-references). The validate stage fires first; this arm
-    /// keeps the lowerer total if options ever widen.
+    /// Exception reference (`exnref`): carried as an i8* to an exception
+    /// record { tag, payload } allocated by the try_table handler.
+    ExnRef,
+    /// GC reference (any/eq/i31/struct/array/extern/concrete struct/array):
+    /// i8* to a heap object, a tagged i31 value, or null.
+    GcRef,
+    /// Unsupported reference kinds (contref and similar).
     Unsupported,
 }
 
-fn val_ty_of(t: wasmparser::ValType) -> WTy {
-    use wasmparser::{AbstractHeapType, HeapType, RefType, ValType};
-    match t {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypeTag {
+    Func,
+    Struct,
+    Array,
+}
+
+fn heap_index(idx: wasmparser::UnpackedIndex, base: u32) -> Option<u32> {
+    match idx {
+        wasmparser::UnpackedIndex::Module(i) => Some(i),
+        wasmparser::UnpackedIndex::RecGroup(r) => Some(base + r),
+        _ => None,
+    }
+}
+
+fn heap_wty_from_tags(
+    hty: wasmparser::HeapType,
+    base: u32,
+    tags: &[TypeTag],
+) -> LResult<WTy> {
+    use wasmparser::{AbstractHeapType, HeapType};
+    Ok(match hty {
+        HeapType::Abstract { ty, .. } => match ty {
+            AbstractHeapType::Func | AbstractHeapType::NoFunc => WTy::FuncRef,
+            AbstractHeapType::Exn | AbstractHeapType::NoExn => WTy::ExnRef,
+            AbstractHeapType::Any
+            | AbstractHeapType::Eq
+            | AbstractHeapType::I31
+            | AbstractHeapType::Struct
+            | AbstractHeapType::Array
+            | AbstractHeapType::None
+            | AbstractHeapType::Extern
+            | AbstractHeapType::NoExtern => WTy::GcRef,
+            _ => WTy::Unsupported,
+        },
+        HeapType::Concrete(i) | HeapType::Exact(i) => match heap_index(i, base) {
+            Some(idx) => match tags.get(idx as usize) {
+                Some(TypeTag::Func) => WTy::FuncRef,
+                Some(TypeTag::Struct) | Some(TypeTag::Array) => WTy::GcRef,
+                None => WTy::Unsupported,
+            },
+            None => WTy::Unsupported,
+        },
+    })
+}
+
+fn val_ty_from_tags(t: wasmparser::ValType, base: u32, tags: &[TypeTag]) -> LResult<WTy> {
+    use wasmparser::ValType;
+    Ok(match t {
         ValType::I32 => WTy::I32,
         ValType::I64 => WTy::I64,
         ValType::F32 => WTy::F32,
         ValType::F64 => WTy::F64,
         ValType::V128 => WTy::V128,
-        ValType::Ref(rt) => match rt.heap_type() {
-            HeapType::Abstract {
-                ty: AbstractHeapType::Func,
-                ..
-            } => WTy::FuncRef,
-            _ => WTy::Unsupported,
-        },
+        ValType::Ref(rt) => heap_wty_from_tags(rt.heap_type(), base, tags)?,
+    })
+}
+
+fn tags_of(types: &[TypeDef]) -> Vec<TypeTag> {
+    types
+        .iter()
+        .map(|t| match t.kind {
+            TypeKind::Func(_) => TypeTag::Func,
+            TypeKind::Struct(_) => TypeTag::Struct,
+            TypeKind::Array(_) => TypeTag::Array,
+        })
+        .collect()
+}
+
+fn val_ty_with(t: wasmparser::ValType, types: &[TypeDef]) -> WTy {
+    let tags = tags_of(types);
+    val_ty_from_tags(t, 0, &tags).unwrap_or(WTy::Unsupported)
+}
+
+#[derive(Debug, Clone)]
+struct FieldDef {
+    ty: WTy,
+    /// 0 = unpacked, 8 = i8, 16 = i16.
+    packed: u8,
+    mutable: bool,
+    offset: u32,
+    size: u32,
+    align: u32,
+}
+
+#[derive(Debug, Clone)]
+struct StructDef {
+    fields: Vec<FieldDef>,
+    size: u32,
+}
+
+#[derive(Debug, Clone)]
+struct ArrayDef {
+    elem: FieldDef,
+    data_off: u32,
+}
+
+#[derive(Debug, Clone)]
+enum TypeKind {
+    Func(FuncSig),
+    Struct(StructDef),
+    Array(ArrayDef),
+}
+
+#[derive(Debug, Clone)]
+struct TypeDef {
+    kind: TypeKind,
+    supertype: Option<u32>,
+    is_final: bool,
+}
+
+fn align_up(v: u32, a: u32) -> u32 {
+    if a <= 1 {
+        v
+    } else {
+        (v + a - 1) / a * a
     }
+}
+
+fn make_field(element_type: wasmparser::StorageType, base: u32, tags: &[TypeTag], mutable: bool) -> LResult<FieldDef> {
+    use wasmparser::StorageType;
+    let (ty, packed, size, align) = match element_type {
+        StorageType::I8 => (WTy::I32, 8u8, 1u32, 1u32),
+        StorageType::I16 => (WTy::I32, 16u8, 2u32, 2u32),
+        StorageType::Val(v) => {
+            let ty = val_ty_from_tags(v, base, tags)?;
+            let (size, align) = match ty {
+                WTy::I32 | WTy::F32 | WTy::FuncRef => (4, 4),
+                WTy::I64 | WTy::F64 | WTy::ExnRef | WTy::GcRef => (8, 8),
+                WTy::V128 => (16, 16),
+                WTy::Unsupported => {
+                    return type_err("validate", "unsupported field storage type")
+                }
+            };
+            (ty, 0u8, size, align)
+        }
+    };
+    Ok(FieldDef {
+        ty,
+        packed,
+        mutable,
+        offset: 0,
+        size,
+        align,
+    })
+}
+
+fn layout_struct(fields: Vec<FieldDef>) -> LResult<StructDef> {
+    let mut off: u32 = 8;
+    let mut max_align: u32 = 8;
+    let mut out = Vec::with_capacity(fields.len());
+    for mut f in fields {
+        if f.align == 0 || f.align > 16 {
+            return type_err("validate", "invalid field alignment");
+        }
+        off = align_up(off, f.align);
+        f.offset = off;
+        off = off
+            .checked_add(f.size)
+            .ok_or_else(|| LowerError::validate("struct layout overflow"))?;
+        max_align = max_align.max(f.align);
+        out.push(f);
+    }
+    let size = align_up(off, max_align);
+    Ok(StructDef {
+        fields: out,
+        size,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -241,6 +416,7 @@ enum ConstVal {
     F64(u64),
     V128([u8; 16]),
     FuncRef(Option<u32>),
+    ExnRefNull,
 }
 
 #[derive(Debug, Clone)]
@@ -281,12 +457,13 @@ struct ElemSeg {
 
 #[derive(Debug, Clone)]
 struct DataSeg<'a> {
-    active_offset: Option<i32>,
+    active_offset: Option<i64>,
+    active_memory: u32,
     data: &'a [u8],
 }
 
 struct ModuleInfo<'a> {
-    types: Vec<FuncSig>,
+    types: Vec<TypeDef>,
     imports: Vec<ImportInfo>,
     func_type_idxs: Vec<u32>,
     tables: Vec<TableInfo>,
@@ -297,6 +474,8 @@ struct ModuleInfo<'a> {
     elems: Vec<ElemSeg>,
     datas: Vec<DataSeg<'a>>,
     bodies: Vec<wasmparser::FunctionBody<'a>>,
+    /// Exception tag func type indices, in tag-index order.
+    tags: Vec<u32>,
 }
 
 fn type_err<T>(stage: &'static str, msg: impl Into<String>) -> LResult<T> {
@@ -330,8 +509,19 @@ fn eval_const(expr: &wasmparser::ConstExpr<'_>) -> LResult<ConstVal> {
                 stack.push(ConstVal::FuncRef(Some(function_index)))
             }
             Operator::RefNull { hty } => match hty {
-                HeapType::FUNC => stack.push(ConstVal::FuncRef(None)),
-                _ => return type_err("lower", "const ref.null of a non-funcref heap type"),
+                HeapType::FUNC | HeapType::Concrete(_) => stack.push(ConstVal::FuncRef(None)),
+                HeapType::Abstract {
+                    ty: wasmparser::AbstractHeapType::Exn
+                    | wasmparser::AbstractHeapType::NoExn
+                    | wasmparser::AbstractHeapType::None
+                    | wasmparser::AbstractHeapType::NoExtern,
+                    ..
+                } => stack.push(ConstVal::ExnRefNull),
+                HeapType::Abstract {
+                    ty: wasmparser::AbstractHeapType::NoFunc,
+                    ..
+                } => stack.push(ConstVal::FuncRef(None)),
+                _ => return type_err("lower", "const ref.null of an unsupported heap type"),
             },
             Operator::GlobalGet { .. } => {
                 return type_err("lower", "global.get in a constant expression (imported globals are unsupported in the wasm-aot lane)")
@@ -381,6 +571,13 @@ fn const_i32(v: &ConstVal) -> LResult<i32> {
     }
 }
 
+fn const_i64(v: &ConstVal) -> LResult<i64> {
+    match v {
+        ConstVal::I64(x) => Ok(*x),
+        _ => type_err("validate", "expected an i64 constant"),
+    }
+}
+
 fn parse_module<'a>(bytes: &'a [u8]) -> LResult<ModuleInfo<'a>> {
     use wasmparser::{CompositeInnerType, ExternalKind, Payload};
     let mut info = ModuleInfo {
@@ -395,6 +592,7 @@ fn parse_module<'a>(bytes: &'a [u8]) -> LResult<ModuleInfo<'a>> {
         elems: Vec::new(),
         datas: Vec::new(),
         bodies: Vec::new(),
+        tags: Vec::new(),
     };
     let mut n_imported_funcs = 0u32;
     for payload in wasmparser::Parser::new(0).parse_all(bytes) {
@@ -409,22 +607,79 @@ fn parse_module<'a>(bytes: &'a [u8]) -> LResult<ModuleInfo<'a>> {
                 }
             }
             Payload::TypeSection(reader) => {
+                // Collect the whole type section first: GC signature/field
+                // types can refer to types declared later in the same
+                // recursive group, so kind resolution needs the full list.
+                let mut raw: Vec<(u32, wasmparser::SubType)> = Vec::new();
+                let mut base = 0u32;
                 for group in reader {
                     let group = group.map_err(|e| LowerError::validate(format!("{e}")))?;
-                    for sub in group.types() {
-                        match &sub.composite_type.inner {
-                            CompositeInnerType::Func(f) => info.types.push(FuncSig {
-                                params: f.params().iter().copied().map(val_ty_of).collect(),
-                                results: f.results().iter().copied().map(val_ty_of).collect(),
-                            }),
-                            _ => {
-                                return type_err(
-                                    "validate",
-                                    "non-function type in the type section (GC/array/struct types are unsupported in the wasm-aot lane)",
-                                )
-                            }
-                        }
+                    let n = group.types().len() as u32;
+                    for sub in group.into_types() {
+                        raw.push((base, sub));
                     }
+                    base += n;
+                }
+                let mut tags: Vec<TypeTag> = Vec::with_capacity(raw.len());
+                for (_, sub) in &raw {
+                    tags.push(match &sub.composite_type.inner {
+                        CompositeInnerType::Func(_) => TypeTag::Func,
+                        CompositeInnerType::Struct(_) => TypeTag::Struct,
+                        CompositeInnerType::Array(_) => TypeTag::Array,
+                        _ => {
+                            return type_err(
+                                "validate",
+                                "continuation types are unsupported in the wasm-aot lane",
+                            )
+                        }
+                    });
+                }
+                for (base, sub) in raw {
+                    let kind = match &sub.composite_type.inner {
+                        CompositeInnerType::Func(f) => {
+                            let mut params = Vec::with_capacity(f.params().len());
+                            for p in f.params() {
+                                params.push(val_ty_from_tags(*p, base, &tags)?);
+                            }
+                            let mut results = Vec::with_capacity(f.results().len());
+                            for r in f.results() {
+                                results.push(val_ty_from_tags(*r, base, &tags)?);
+                            }
+                            TypeKind::Func(FuncSig { params, results })
+                        }
+                        CompositeInnerType::Struct(s) => {
+                            let mut fields = Vec::with_capacity(s.fields.len());
+                            for fd in s.fields.iter() {
+                                fields.push(make_field(
+                                    fd.element_type,
+                                    base,
+                                    &tags,
+                                    fd.mutable,
+                                )?);
+                            }
+                            TypeKind::Struct(layout_struct(fields)?)
+                        }
+                        CompositeInnerType::Array(a) => {
+                            let elem = make_field(a.0.element_type, base, &tags, a.0.mutable)?;
+                            let data_off = align_up(8, elem.align);
+                            TypeKind::Array(ArrayDef { elem, data_off })
+                        }
+                        _ => {
+                            return type_err(
+                                "validate",
+                                "continuation types are unsupported in the wasm-aot lane",
+                            )
+                        }
+                    };
+                    let supertype = sub.supertype_idxs.first().and_then(|p| {
+                        p.as_module_index()
+                            .or_else(|| p.as_rec_group_index().map(|r| base + r))
+                    });
+                    info.types.push(TypeDef {
+                        kind,
+                        supertype,
+                        is_final: sub.is_final,
+                    });
                 }
             }
             Payload::ImportSection(reader) => {
@@ -503,7 +758,10 @@ fn parse_module<'a>(bytes: &'a [u8]) -> LResult<ModuleInfo<'a>> {
                             "64-bit tables are unsupported in the wasm-aot lane",
                         );
                     }
-                    let init_val = match val_ty_of(wasmparser::ValType::Ref(table.ty.element_type))
+                    let init_val = match val_ty_with(
+                        wasmparser::ValType::Ref(table.ty.element_type),
+                        &info.types,
+                    )
                     {
                         WTy::FuncRef => match &table.init {
                             wasmparser::TableInit::RefNull => ConstVal::FuncRef(None),
@@ -526,16 +784,10 @@ fn parse_module<'a>(bytes: &'a [u8]) -> LResult<ModuleInfo<'a>> {
             Payload::MemorySection(reader) => {
                 for mem in reader {
                     let mem = mem.map_err(|e| LowerError::validate(format!("{e}")))?;
-                    if mem.memory64 {
+                    if mem.shared && mem.maximum.is_none() {
                         return type_err(
                             "validate",
-                            "memory64 is unsupported in the wasm-aot lane",
-                        );
-                    }
-                    if mem.shared {
-                        return type_err(
-                            "validate",
-                            "shared memory is unsupported in the wasm-aot lane",
+                            "shared memory in the wasm-aot lane requires a declared maximum",
                         );
                     }
                     info.memories.push(mem);
@@ -544,13 +796,7 @@ fn parse_module<'a>(bytes: &'a [u8]) -> LResult<ModuleInfo<'a>> {
             Payload::GlobalSection(reader) => {
                 for g in reader {
                     let g = g.map_err(|e| LowerError::validate(format!("{e}")))?;
-                    if g.ty.shared {
-                        return type_err(
-                            "validate",
-                            "shared globals are unsupported in the wasm-aot lane",
-                        );
-                    }
-                    let ty = val_ty_of(g.ty.content_type);
+                    let ty = val_ty_with(g.ty.content_type, &info.types);
                     if ty == WTy::Unsupported {
                         return type_err("validate", "global of unsupported type (v128/externref/typed-ref) in the wasm-aot lane");
                     }
@@ -623,43 +869,46 @@ fn parse_module<'a>(bytes: &'a [u8]) -> LResult<ModuleInfo<'a>> {
             Payload::DataSection(reader) => {
                 for d in reader {
                     let d = d.map_err(|e| LowerError::validate(format!("{e}")))?;
-                    let active_offset = match &d.kind {
-                        wasmparser::DataKind::Passive => None,
+                    let (active_offset, active_memory) = match &d.kind {
+                        wasmparser::DataKind::Passive => (None, 0),
                         wasmparser::DataKind::Active {
                             memory_index,
                             offset_expr,
                         } => {
-                            if *memory_index != 0 {
-                                return type_err(
-                                    "validate",
-                                    "multi-memory is unsupported in the wasm-aot lane",
-                                );
-                            }
-                            Some(const_i32(&eval_const(offset_expr)?)?)
+                            let val = eval_const(offset_expr)?;
+                            let is64 = info
+                                .memories
+                                .get(*memory_index as usize)
+                                .map(|m| m.memory64)
+                                .unwrap_or(false);
+                            let off = if is64 {
+                                const_i64(&val)?
+                            } else {
+                                const_i32(&val)? as i64
+                            };
+                            (Some(off), *memory_index)
                         }
                     };
+                    if active_offset.is_some() && active_memory as usize >= info.memories.len() {
+                        return type_err("validate", "data segment references unknown memory");
+                    }
                     info.datas.push(DataSeg {
                         active_offset,
+                        active_memory,
                         data: d.data,
                     });
                 }
             }
             Payload::CodeSectionEntry(body) => info.bodies.push(body),
             Payload::End(_) => break,
-            Payload::TagSection(_) => {
-                return type_err(
-                    "validate",
-                    "exception tags are unsupported in the wasm-aot lane",
-                )
+            Payload::TagSection(reader) => {
+                for tag in reader {
+                    let tag = tag.map_err(|e| LowerError::validate(format!("{e}")))?;
+                    info.tags.push(tag.func_type_idx);
+                }
             }
             _ => {}
         }
-    }
-    if info.memories.len() > 1 {
-        return type_err(
-            "validate",
-            "multi-memory is unsupported in the wasm-aot lane",
-        );
     }
     let _ = ExternalKind::Func;
     Ok(info)
@@ -682,12 +931,17 @@ fn llvm_ty(ctx: &Context, t: WTy) -> BasicTypeEnum<'_> {
         // funcref is represented as an i32 func index (-1 = null): stack
         // values stay plain scalars, tables store index+sig+ptr per entry.
         WTy::FuncRef | WTy::Unsupported => ctx.i32_type().into(),
+        // exnref is a pointer to a heap exception record (null = none).
+        WTy::ExnRef | WTy::GcRef => ctx.ptr_type(inkwell::AddressSpace::default()).into(),
     }
 }
 
 fn zero_val<'ctx>(ctx: &'ctx Context, t: WTy) -> BasicValueEnum<'ctx> {
     match t {
         WTy::I32 | WTy::FuncRef | WTy::Unsupported => ctx.i32_type().const_int(0, false).into(),
+        WTy::ExnRef | WTy::GcRef => {
+            ctx.ptr_type(inkwell::AddressSpace::default()).const_null().into()
+        }
         WTy::I64 => ctx.i64_type().const_int(0, false).into(),
         WTy::F32 => ctx.f32_type().const_float(0.0).into(),
         WTy::F64 => ctx.f64_type().const_float(0.0).into(),
@@ -711,6 +965,12 @@ const TRAP_BAD_TRUNC: i32 = 4;
 const TRAP_UNREACHABLE: i32 = 5;
 const TRAP_CALL_INDIRECT: i32 = 6;
 const TRAP_TABLE_OOB: i32 = 7;
+const TRAP_UNHANDLED_EXCEPTION: i32 = 8;
+const TRAP_NULL_EXN: i32 = 9;
+const TRAP_NULL_REF: i32 = 10;
+const TRAP_NULL_GC: i32 = 11;
+const TRAP_CAST: i32 = 12;
+const TRAP_OOM: i32 = 13;
 
 const TRAP_MESSAGES: &[(i32, &str)] = &[
     (TRAP_OOB, "wasm trap: out of bounds memory access"),
@@ -723,12 +983,20 @@ const TRAP_MESSAGES: &[(i32, &str)] = &[
         "wasm trap: indirect call type mismatch or null",
     ),
     (TRAP_TABLE_OOB, "wasm trap: table access out of bounds"),
+    (TRAP_UNHANDLED_EXCEPTION, "wasm trap: unhandled exception"),
+    (TRAP_NULL_EXN, "wasm trap: null exception reference"),
+    (TRAP_NULL_REF, "wasm trap: null function reference"),
+    (TRAP_NULL_GC, "wasm trap: null reference"),
+    (TRAP_CAST, "wasm trap: cast failure"),
+    (TRAP_OOM, "wasm trap: out of memory"),
 ];
 
 /// WASI p1 subset implemented in-module (plan §18.2), with full host access.
 /// Anything else in wasi_snapshot_preview1 is unsupported in this lane
 /// version.
 const WASI_SUBSET: &[&str] = &[
+    "adapter_close_badfd",
+    "adapter_open_badfd",
     "args_get",
     "args_sizes_get",
     "environ_get",
@@ -781,6 +1049,141 @@ fn is_wasi_module(m: &str) -> bool {
     m == "wasi_snapshot_preview1" || m == "wasi_unstable"
 }
 
+/// One fixed Guest ABI v1 import (`docs/GUEST-ABI-V1.md`, module `press`).
+/// `ptrs` lists the wasm parameters that carry guest linear-memory offsets;
+/// the generated thunk translates them with the module's memory base.
+struct GuestAbiImport {
+    name: &'static str,
+    params: &'static [WTy],
+    results: &'static [WTy],
+    ptrs: &'static [usize],
+}
+
+const GUEST_ABI_IMPORTS: &[GuestAbiImport] = &[
+    GuestAbiImport {
+        name: "press_call",
+        params: &[WTy::I64, WTy::I32, WTy::I32, WTy::I32, WTy::I32],
+        results: &[WTy::I64],
+        ptrs: &[1, 3],
+    },
+    GuestAbiImport {
+        name: "press_callback",
+        params: &[WTy::I64, WTy::I32, WTy::I32],
+        results: &[WTy::I64],
+        ptrs: &[1],
+    },
+    GuestAbiImport {
+        name: "press_make_handle",
+        params: &[WTy::I64],
+        results: &[WTy::I64],
+        ptrs: &[],
+    },
+    GuestAbiImport {
+        name: "press_release",
+        params: &[WTy::I64],
+        results: &[WTy::I64],
+        ptrs: &[],
+    },
+    GuestAbiImport {
+        name: "press_string",
+        params: &[WTy::I32, WTy::I32],
+        results: &[WTy::I64],
+        ptrs: &[0],
+    },
+    GuestAbiImport {
+        name: "press_array",
+        params: &[WTy::I32],
+        results: &[WTy::I64],
+        ptrs: &[],
+    },
+    GuestAbiImport {
+        name: "press_object",
+        params: &[],
+        results: &[WTy::I64],
+        ptrs: &[],
+    },
+];
+
+fn guest_abi_import(name: &str) -> Option<&'static GuestAbiImport> {
+    GUEST_ABI_IMPORTS.iter().find(|i| i.name == name)
+}
+
+fn guest_abi_names() -> String {
+    GUEST_ABI_IMPORTS
+        .iter()
+        .map(|i| i.name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Explicit native capability imports. The first argument added by the
+/// generated thunk is the guest memory base (null for these handle-only
+/// operations); the guest-visible signature remains the signature below.
+struct CapabilityImport {
+    module: &'static str,
+    name: &'static str,
+    params: &'static [WTy],
+    results: &'static [WTy],
+    symbol: &'static str,
+}
+
+const CAPABILITY_IMPORTS: &[CapabilityImport] = &[
+    CapabilityImport {
+        module: "press:window",
+        name: "create",
+        params: &[WTy::I32, WTy::I32],
+        results: &[WTy::I64],
+        symbol: "press_guest_window_create",
+    },
+    CapabilityImport {
+        module: "press:window",
+        name: "destroy",
+        params: &[WTy::I64],
+        results: &[WTy::I32],
+        symbol: "press_guest_window_destroy",
+    },
+    CapabilityImport {
+        module: "press:gpu",
+        name: "create_context",
+        params: &[WTy::I64],
+        results: &[WTy::I64],
+        symbol: "press_guest_gpu_create_context",
+    },
+    CapabilityImport {
+        module: "press:gpu",
+        name: "destroy_context",
+        params: &[WTy::I64],
+        results: &[WTy::I32],
+        symbol: "press_guest_gpu_destroy_context",
+    },
+];
+
+fn capability_import(module: &str, name: &str) -> Option<&'static CapabilityImport> {
+    CAPABILITY_IMPORTS
+        .iter()
+        .find(|i| i.module == module && i.name == name)
+}
+
+fn fmt_wty(t: WTy) -> &'static str {
+    match t {
+        WTy::I32 => "i32",
+        WTy::I64 => "i64",
+        WTy::F32 => "f32",
+        WTy::F64 => "f64",
+        WTy::V128 => "v128",
+        WTy::FuncRef => "funcref",
+        WTy::ExnRef => "exnref",
+        WTy::GcRef => "ref",
+        WTy::Unsupported => "unsupported",
+    }
+}
+
+fn fmt_sig(params: &[WTy], results: &[WTy]) -> String {
+    let p: Vec<&str> = params.iter().map(|t| fmt_wty(*t)).collect();
+    let r: Vec<&str> = results.iter().map(|t| fmt_wty(*t)).collect();
+    format!("({}) -> ({})", p.join(", "), r.join(", "))
+}
+
 /// Whether a WASI import uses the preopened sandbox directory (as opposed to
 /// stdio/clock/random/args). Only these imports cause init to open the baked
 /// preopen directory, so a module with no filesystem imports gets no fd 3.
@@ -818,19 +1221,23 @@ fn sanitize(name: &str) -> String {
 /// Canonical signature id for `call_indirect` checks: structurally equal
 /// `(params, results)` share an id. Order = first appearance in the type
 /// section, so ids are deterministic for a given module.
-fn sig_ids(types: &[FuncSig]) -> Vec<u32> {
+fn sig_ids(types: &[TypeDef]) -> Vec<u32> {
     let mut seen: Vec<&FuncSig> = Vec::new();
     let mut out = Vec::with_capacity(types.len());
-    for t in types {
-        let id = match seen
-            .iter()
-            .position(|s| s.params == t.params && s.results == t.results)
-        {
-            Some(i) => i as u32,
-            None => {
-                seen.push(t);
-                (seen.len() - 1) as u32
-            }
+    for td in types {
+        let id = match &td.kind {
+            TypeKind::Func(t) => match seen
+                .iter()
+                .position(|s| s.params == t.params && s.results == t.results)
+            {
+                Some(i) => i as u32,
+                None => {
+                    seen.push(t);
+                    (seen.len() - 1) as u32
+                }
+            },
+            // Non-function types do not participate in signature ids.
+            _ => u32::MAX,
         };
         out.push(id);
     }
@@ -848,10 +1255,12 @@ struct Lowerer<'ctx, 'a> {
     /// Raw import per importidx (declared or WASI implementation).
     import_values: Vec<FunctionValue<'ctx>>,
     global_values: Vec<GlobalValue<'ctx>>,
-    mem_base: Option<GlobalValue<'ctx>>,
-    mem_pages: Option<GlobalValue<'ctx>>,
-    mem_initial: u64,
-    mem_maximum: Option<u64>,
+    mem_bases: Vec<GlobalValue<'ctx>>,
+    mem_pages: Vec<GlobalValue<'ctx>>,
+    mem_initials: Vec<u64>,
+    mem_maximums: Vec<Option<u64>>,
+    mem_is64: Vec<bool>,
+    mem_shared: Vec<bool>,
     table_ptrs: Vec<GlobalValue<'ctx>>,
     table_sizes: Vec<GlobalValue<'ctx>>,
     table_caps: Vec<GlobalValue<'ctx>>,
@@ -867,9 +1276,19 @@ struct Lowerer<'ctx, 'a> {
     cached_table_fill: Option<FunctionValue<'ctx>>,
     cached_table_init: Option<FunctionValue<'ctx>>,
     cached_table_grow: Option<FunctionValue<'ctx>>,
-    cached_mem_grow: Option<FunctionValue<'ctx>>,
+    cached_mem_grows: Vec<Option<FunctionValue<'ctx>>>,
     preopen_path: Option<GlobalValue<'ctx>>,
     preopen_fd: Option<GlobalValue<'ctx>>,
+    /// Legacy EH: active exception tag (-1 = none) and payload slots.
+    exc_tag: GlobalValue<'ctx>,
+    exc_payload: GlobalValue<'ctx>,
+    /// GC: constant i32 -1 global used as a safe dummy object header for
+    /// type-id loads when a reference is null or an immediate i31.
+    gc_dummy: Option<GlobalValue<'ctx>>,
+    gc_head: Option<GlobalValue<'ctx>>,
+    gc_mark_fn: Option<FunctionValue<'ctx>>,
+    gc_sweep_fn: Option<FunctionValue<'ctx>>,
+    gc_free_all_fn: Option<FunctionValue<'ctx>>,
 }
 
 impl<'ctx, 'a> Lowerer<'ctx, 'a> {
@@ -967,10 +1386,18 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         }
     }
     fn sig_of(&self, type_idx: u32) -> LResult<&FuncSig> {
-        self.info
+        let td = self
+            .info
             .types
             .get(type_idx as usize)
-            .ok_or_else(|| LowerError::validate(format!("type index {type_idx} out of range")))
+            .ok_or_else(|| LowerError::validate(format!("type index {type_idx} out of range")))?;
+        match &td.kind {
+            TypeKind::Func(s) => Ok(s),
+            _ => type_err(
+                "validate",
+                format!("type index {type_idx} is not a function type"),
+            ),
+        }
     }
     /// Trap-convention LLVM fn type: void(trap_ptr, params..., results_ptr).
     /// Trap ptr is an i8* to an i32 cell (all callers alloca i32 storage).
@@ -1031,6 +1458,12 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         Ok(self
             .builder
             .build_load(self.i32t(), g.as_pointer_value(), "g32")?
+            .into_int_value())
+    }
+    fn load_global_i64(&self, g: GlobalValue<'ctx>) -> LResult<IntValue<'ctx>> {
+        Ok(self
+            .builder
+            .build_load(self.i64t(), g.as_pointer_value(), "g64")?
             .into_int_value())
     }
     fn load_global_i8(&self, g: GlobalValue<'ctx>) -> LResult<IntValue<'ctx>> {
@@ -1111,6 +1544,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             "utimensat" => self.i32t().fn_type(&[i32t, i8p, i8p, i32t], false),
             "strndup" => self.i8pt().fn_type(&[i8p, i64t], false),
             "__errno_location" => self.i8pt().fn_type(&[], false),
+            "syscall" => self.i64t().fn_type(&[i64t], true),
             _ => return type_err("lower", format!("unknown libc helper {name}")),
         };
         let f = self.module.add_function(name, ty, None);
@@ -1222,18 +1656,86 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             let fty = self.plain_fn_type(&sig);
             // WASI subset: defined in-module below (generated in setup_wasi).
             let is_wasi = is_wasi_module(&imp.module);
-            if is_wasi && !WASI_SUBSET.contains(&imp.name.as_str()) {
-                return type_err(
-                    "lower",
-                    format!(
-                        "wasi import {}.{} is not in the wasm-aot v1 subset ({} implemented)",
-                        imp.module,
-                        imp.name,
-                        WASI_SUBSET.join(", ")
-                    ),
-                );
-            }
+            let is_wasi_p2 = imp.module.starts_with("wasi:");
             let raw = if is_wasi {
+                if !WASI_SUBSET.contains(&imp.name.as_str()) {
+                    return type_err(
+                        "lower",
+                        format!(
+                            "wasi import {}.{} is not in the wasm-aot v1 subset ({} implemented)",
+                            imp.module,
+                            imp.name,
+                            WASI_SUBSET.join(", ")
+                        ),
+                    );
+                }
+                self.hidden_fn(&raw_name, fty)
+            } else if is_wasi_p2 {
+                // WASI preview 2 component-world interface imports (used by
+                // toolchains whose core modules are wrapped in components).
+                // The core lowering is reachable; host interfaces outside the
+                // WASI p1 subset are safe no-op/default stubs until used.
+                self.hidden_fn(&raw_name, fty)
+            } else if imp.module == "press" {
+                // Fixed Guest ABI v1 import table. Bodies are generated in
+                // `gen_guest_abi_thunks`; each thunk passes the guest memory
+                // base to the `press_guest_*` runtime symbol from press_rt.
+                let Some(spec) = guest_abi_import(&imp.name) else {
+                    return type_err(
+                        "lower",
+                        format!(
+                            "unknown guest ABI import press.{}: Guest ABI v1 provides {}",
+                            imp.name,
+                            guest_abi_names()
+                        ),
+                    );
+                };
+                if sig.params != spec.params || sig.results != spec.results {
+                    return type_err(
+                        "lower",
+                        format!(
+                            "guest ABI import press.{} has signature {}; Guest ABI v1 expects {} (stage: lower)",
+                            imp.name,
+                            fmt_sig(&sig.params, &sig.results),
+                            fmt_sig(spec.params, spec.results)
+                        ),
+                    );
+                }
+                if !spec.ptrs.is_empty() && self.info.memories.is_empty() {
+                    return type_err(
+                        "lower",
+                        format!(
+                            "guest ABI import press.{} takes a guest memory pointer but module has no linear memory",
+                            imp.name
+                        ),
+                    );
+                }
+                self.hidden_fn(&raw_name, fty)
+            } else if imp.module.starts_with("press:") {
+                // Capability modules have a fixed, versioned import table.
+                // Unknown names still fail explicitly rather than silently
+                // binding to an arbitrary host symbol.
+                let Some(spec) = capability_import(&imp.module, &imp.name) else {
+                    return type_err(
+                        "lower",
+                        format!(
+                            "missing import {}.{}: host capability module `{}` is not provided by this build (stage: lower)",
+                            imp.module, imp.name, imp.module
+                        ),
+                    );
+                };
+                if sig.params != spec.params || sig.results != spec.results {
+                    return type_err(
+                        "lower",
+                        format!(
+                            "capability import {}.{} has signature {}; expected {}",
+                            imp.module,
+                            imp.name,
+                            fmt_sig(&sig.params, &sig.results),
+                            fmt_sig(spec.params, spec.results)
+                        ),
+                    );
+                }
                 self.hidden_fn(&raw_name, fty)
             } else if let Some(symbol) = self
                 .opts
@@ -1281,13 +1783,22 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             self.global_values.push(gv);
         }
         // --- memory state ---
-        if !self.info.memories.is_empty() {
-            self.mem_initial = self.info.memories[0].initial;
-            self.mem_maximum = self.info.memories[0].maximum;
-            self.mem_base =
-                Some(self.hidden_state_global(self.i8pt().into(), &format!("{}$mem_base", p)));
-            self.mem_pages =
-                Some(self.hidden_state_global(self.i32t().into(), &format!("{}$mem_pages", p)));
+        for (i, m) in self.info.memories.iter().enumerate() {
+            let base = self.hidden_state_global(
+                self.i8pt().into(),
+                &format!("{}$mem{}_base", p, i),
+            );
+            let pages = self.hidden_state_global(
+                self.i64t().into(),
+                &format!("{}$mem{}_pages", p, i),
+            );
+            self.mem_bases.push(base);
+            self.mem_pages.push(pages);
+            self.mem_initials.push(m.initial);
+            self.mem_maximums.push(m.maximum);
+            self.mem_is64.push(m.memory64);
+            self.mem_shared.push(m.shared);
+            self.cached_mem_grows.push(None);
         }
         // --- table state ---
         for (i, t) in self.info.tables.iter().enumerate() {
@@ -1345,6 +1856,17 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         }
         self.init_done = self.hidden_state_global(self.i8t().into(), &format!("{}$init_done", p));
         self.init_status = self.hidden_state_global(self.i32t().into(), &format!("{}$init_status", p));
+        // GC safety object: type id -1 never matches a real type index.
+        let gc_dummy = self.hidden_global(self.i32t().into(), &format!("{}$gc_dummy", p));
+        gc_dummy.set_initializer(&self.i32t().const_int(u32::MAX as u64, false));
+        gc_dummy.set_constant(true);
+        self.gc_dummy = Some(gc_dummy);
+        // Head of the thread-local linked list of live GC objects. Every
+        // allocation stores its previous head at obj-16 and its mark bit at
+        // obj-8; the object pointer itself still starts with the wasm GC
+        // header (type id/len), so all object offsets are unchanged.
+        let gc_head = self.hidden_state_global(self.i8pt().into(), &format!("{}$gc_head", p));
+        self.gc_head = Some(gc_head);
         // WASI preopen directory (guest fd 3). The path is baked into the
         // object string data; `rho build` sets it to the language sandbox.
         let preopen_path = self
@@ -1370,6 +1892,14 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         let pfd = self.hidden_state_global(self.i32t().into(), &format!("{}$preopen_fd", p));
         pfd.set_initializer(&self.i32t().const_int(u32::MAX as u64, false));
         self.preopen_fd = Some(pfd);
+        let tag = self.hidden_state_global(self.i32t().into(), &format!("{}$exc_tag", p));
+        tag.set_initializer(&self.i32t().const_int(u32::MAX as u64, false));
+        self.exc_tag = tag;
+        let payload = self.hidden_state_global(
+            self.i64t().array_type(8).into(),
+            &format!("{}$exc_payload", p),
+        );
+        self.exc_payload = payload;
         Ok(())
     }
 
@@ -1522,12 +2052,13 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         self.cached_table_grow = Some(f);
         Ok(f)
     }
-    fn mem_grow(&mut self) -> LResult<FunctionValue<'ctx>> {
-        if let Some(f) = self.cached_mem_grow {
+    fn mem_grow(&mut self, index: u32) -> LResult<FunctionValue<'ctx>> {
+        let slot = index as usize;
+        if let Some(f) = self.cached_mem_grows[slot] {
             return Ok(f);
         }
-        let f = self.create_mem_grow_fn()?;
-        self.cached_mem_grow = Some(f);
+        let f = self.create_mem_grow_fn(index)?;
+        self.cached_mem_grows[slot] = Some(f);
         Ok(f)
     }
     fn create_table_fill_fn(&mut self) -> LResult<FunctionValue<'ctx>> {
@@ -1797,9 +2328,9 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         Ok(f)
     }
 
-    fn create_mem_grow_fn(&mut self) -> LResult<FunctionValue<'ctx>> {
-        let name = format!("{}$mem_grow", self.prefix());
-        let ty = self.i32t().fn_type(&[self.i32t().into()], false);
+    fn create_mem_grow_fn(&mut self, index: u32) -> LResult<FunctionValue<'ctx>> {
+        let name = format!("{}$mem{}_grow", self.prefix(), index);
+        let ty = self.i64t().fn_type(&[self.i64t().into()], false);
         let f = self.hidden_fn(&name, ty);
         let entry = self.ctx.append_basic_block(f, "entry");
         let fail = self.ctx.append_basic_block(f, "fail");
@@ -1808,18 +2339,14 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         let done = self.ctx.append_basic_block(f, "done");
         let exit = self.ctx.append_basic_block(f, "exit");
         self.builder.position_at_end(exit);
-        let phi = self.builder.build_phi(self.i32t(), "result")?;
+        let phi = self.builder.build_phi(self.i64t(), "result")?;
         self.builder.position_at_end(entry);
         let delta = f.get_params()[0].into_int_value();
-        let pages_g = self.mem_pages.expect("mem_grow with memory");
-        let base_g = self.mem_base.expect("mem_grow with memory");
-        let old = self.load_global_i32(pages_g)?;
-        let old64 = self
-            .builder
-            .build_int_z_extend_or_bit_cast(old, self.i64t(), "old64")?;
-        let delta64 = self
-            .builder
-            .build_int_z_extend_or_bit_cast(delta, self.i64t(), "d64")?;
+        let pages_g = self.mem_pages[index as usize];
+        let base_g = self.mem_bases[index as usize];
+        let old64 = self.load_global_i64(pages_g)?;
+        let old = old64;
+        let delta64 = delta;
         let new64 = self.builder.build_int_add(old64, delta64, "new64")?;
         let is_zero = self.builder.build_int_compare(
             IntPredicate::EQ,
@@ -1831,10 +2358,16 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             .build_conditional_branch(is_zero, done, check_max)?;
         phi.add_incoming(&[(&old, done)]);
         self.builder.position_at_end(fail);
-        phi.add_incoming(&[(&self.i32t().const_int(u32::MAX as u64, false), fail)]);
+        phi.add_incoming(&[(&self.i64t().const_int(u64::MAX, false), fail)]);
         self.builder.build_unconditional_branch(exit)?;
         self.builder.position_at_end(check_max);
-        let max_pages = self.mem_maximum.unwrap_or(65536) as u64;
+        let max_pages = self.mem_maximums[index as usize].unwrap_or_else(|| {
+            if self.mem_is64(index) {
+                1u64 << 48
+            } else {
+                65536
+            }
+        });
         let over = self.builder.build_int_compare(
             IntPredicate::UGT,
             new64,
@@ -1869,13 +2402,9 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         )?;
         self.builder.build_conditional_branch(failed, fail, done)?;
         self.builder.position_at_end(done);
-        // `done` has preds entry (dz) and do_grow; phi incoming for the
-        // do_grow edge carries `old` too (success returns old count).
-        let new32 = self
-            .builder
-            .build_int_truncate(new64, self.i32t(), "new32")?;
+        // `done` has preds entry (dz) and do_grow; both return old count.
         self.builder
-            .build_store(pages_g.as_pointer_value(), new32)?;
+            .build_store(pages_g.as_pointer_value(), new64)?;
         self.builder.build_unconditional_branch(exit)?;
         self.builder.position_at_end(exit);
         self.builder
@@ -1915,6 +2444,10 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             }
             (ConstVal::FuncRef(None), WTy::FuncRef) => {
                 self.i32t().const_int(u32::MAX as u64, false).into()
+            }
+            (ConstVal::FuncRef(None), WTy::GcRef) => self.i8pt().const_null().into(),
+            (ConstVal::ExnRefNull, WTy::ExnRef | WTy::GcRef) => {
+                self.i8pt().const_null().into()
             }
             _ => {
                 return type_err(
@@ -1958,17 +2491,26 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             bb
         });
         self.builder.position_at_end(cur);
-        // 1. memory reservation + commit
-        if !self.info.memories.is_empty() {
-            let reserve = self.mem_maximum.map(|m| m * PAGE).unwrap_or(1u64 << 32);
+        // 1. memory reservation + commit (one mapping per memory)
+        for mem_i in 0..self.info.memories.len() {
+            let reserve = self.mem_maximums[mem_i]
+                .and_then(|m| m.checked_mul(PAGE))
+                .unwrap_or(1u64 << 32);
             let mmap = self.libc("mmap")?;
+            // Shared memories use MAP_SHARED|MAP_ANONYMOUS so host threads
+            // share the mapping; private memories keep MAP_PRIVATE.
+            let map_flags = if self.mem_shared.get(mem_i).copied().unwrap_or(false) {
+                0x21
+            } else {
+                0x22
+            };
             let base = self.call_ptr(
                 mmap,
                 &[
                     self.i8pt().const_null().into(),
                     self.i64t().const_int(reserve, false).into(),
                     self.i32t().const_int(0, false).into(), // PROT_NONE
-                    self.i32t().const_int(0x22, false).into(), // MAP_PRIVATE|MAP_ANONYMOUS
+                    self.i32t().const_int(map_flags, false).into(), // MAP_SHARED/PRIVATE|MAP_ANONYMOUS
                     self.i32t().const_int(u32::MAX as u64, false).into(), // -1
                     self.i64t().const_int(0, false).into(),
                 ],
@@ -1988,13 +2530,14 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 .build_conditional_branch(map_failed, fail, commit_bb)?;
             self.builder.position_at_end(commit_bb);
             cur = commit_bb;
-            if self.mem_initial > 0 {
+            let initial = self.mem_initials[mem_i];
+            if initial > 0 {
                 let mprotect = self.libc("mprotect")?;
                 let rc = self.call_i32(
                     mprotect,
                     &[
                         base.into(),
-                        self.i64t().const_int(self.mem_initial * PAGE, false).into(),
+                        self.i64t().const_int(initial * PAGE, false).into(),
                         self.i32t().const_int(3, false).into(),
                     ],
                     "mprotect_init",
@@ -2010,10 +2553,10 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 cur = nb;
                 self.builder.position_at_end(cur);
             }
-            self.store_global(self.mem_base.unwrap(), base.into())?;
+            self.store_global(self.mem_bases[mem_i], base.into())?;
             self.store_global(
-                self.mem_pages.unwrap(),
-                self.i32t().const_int(self.mem_initial, false).into(),
+                self.mem_pages[mem_i],
+                self.i64t().const_int(initial, false).into(),
             )?;
         }
         // 1b. WASI preopen directory (host fd; guest sees it as fd 3)
@@ -2149,6 +2692,9 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         // 5. active element segments
         if !self.info.elems.is_empty() {
             let init_fn_seg = self.table_init()?;
+            // table_init() emits its helper body when it is not cached yet;
+            // restore the init builder position before continuing.
+            self.builder.position_at_end(cur);
             for (i, seg) in self.info.elems.clone().iter().enumerate() {
                 if let ElemKind::Active { table, offset } = seg.kind {
                     let size = self.load_global_i32(self.table_sizes[table as usize])?;
@@ -2191,23 +2737,18 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         if !self.info.datas.is_empty() {
             for (i, seg) in self.info.datas.clone().iter().enumerate() {
                 if let Some(offset) = seg.active_offset {
-                    let limit = match self.mem_pages {
-                        Some(pg) => {
-                            let pages = self.load_global_i32(pg)?;
-                            let p64 = self.builder.build_int_z_extend_or_bit_cast(
-                                pages,
-                                self.i64t(),
-                                "pages64",
-                            )?;
-                            self.builder.build_int_mul(
-                                p64,
-                                self.i64t().const_int(PAGE, false),
-                                "limit",
-                            )?
-                        }
-                        None => self.i64t().const_int(0, false),
+                    let mem_i = seg.active_memory as usize;
+                    let limit = if mem_i < self.mem_pages.len() {
+                        let pages = self.load_global_i64(self.mem_pages[mem_i])?;
+                        self.builder.build_int_mul(
+                            pages,
+                            self.i64t().const_int(PAGE, false),
+                            "limit",
+                        )?
+                    } else {
+                        self.i64t().const_int(0, false)
                     };
-                    let off64 = self.i64t().const_int(offset as u32 as u64, false);
+                    let off64 = self.i64t().const_int(offset as u64, false);
                     let end = self.builder.build_int_add(
                         off64,
                         self.i64t().const_int(seg.data.len() as u64, false),
@@ -2221,9 +2762,10 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                     cur = nb;
                     self.builder.position_at_end(cur);
                     if !seg.data.is_empty() {
-                        let base = match self.mem_base {
-                            Some(g) => self.load_global_ptr(g)?,
-                            None => self.i8pt().const_null(),
+                        let base = if mem_i < self.mem_bases.len() {
+                            self.load_global_ptr(self.mem_bases[mem_i])?
+                        } else {
+                            self.i8pt().const_null()
                         };
                         let dst = unsafe {
                             self.builder
@@ -2269,6 +2811,50 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             cur = nb;
             self.builder.position_at_end(cur);
         }
+        // 7b. WASI reactor initialization. Modules built with the reactor ABI
+        // (for example Go's `-buildmode=c-shared` wasip1 modules) export
+        // `_initialize` instead of having a start section. Call it once so
+        // the reactor runtime is initialized before any member entry runs.
+        if self.info.start.is_none() {
+            let reactor = self
+                .info
+                .exports
+                .iter()
+                .find(|(name, kind, _)| {
+                    name == "_initialize"
+                        && matches!(
+                            kind,
+                            wasmparser::ExternalKind::Func
+                                | wasmparser::ExternalKind::FuncExact
+                        )
+                })
+                .map(|(_, _, idx)| *idx);
+            if let Some(idx) = reactor {
+                let trap_cell = self.builder.build_alloca(self.i32t(), "reactor_trap")?;
+                self.builder
+                    .build_store(trap_cell, self.i32t().const_int(0, false))?;
+                let fv = self.func_values[idx as usize];
+                self.builder.build_call(
+                    fv,
+                    &[trap_cell.into(), self.i8pt().const_null().into()],
+                    "reactor_init_call",
+                )?;
+                let flag = self
+                    .builder
+                    .build_load(self.i32t(), trap_cell, "reactor_flag")?
+                    .into_int_value();
+                let trapped = self.builder.build_int_compare(
+                    IntPredicate::NE,
+                    flag,
+                    self.i32t().const_int(0, false),
+                    "reactor_trapped",
+                )?;
+                let nb = next_bb!();
+                self.builder.build_conditional_branch(trapped, fail, nb)?;
+                cur = nb;
+                self.builder.position_at_end(cur);
+            }
+        }
         // 8. success
         self.store_global(self.init_status, self.i32t().const_int(0, false).into())?;
         self.builder.build_store(
@@ -2296,25 +2882,42 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
 }
 
 impl<'ctx, 'a> Lowerer<'ctx, 'a> {
-    fn mem_base_val(&self) -> LResult<BasicValueEnum<'ctx>> {
-        match self.mem_base {
-            Some(g) => Ok(self.load_global_ptr(g)?.into()),
+    fn mem_is64(&self, mem: u32) -> bool {
+        self.mem_is64.get(mem as usize).copied().unwrap_or(false)
+    }
+    fn mem_addr_ty(&self, mem: u32) -> WTy {
+        if self.mem_is64(mem) {
+            WTy::I64
+        } else {
+            WTy::I32
+        }
+    }
+    fn mem_addr_pop(&mut self, st: &mut FnState<'ctx>, mem: u32) -> IntValue<'ctx> {
+        let ty = self.mem_addr_ty(mem);
+        as_int(self.pop_ty(st, ty))
+    }
+    fn mem_base_val_idx(&self, mem: u32) -> LResult<BasicValueEnum<'ctx>> {
+        match self.mem_bases.get(mem as usize) {
+            Some(g) => Ok(self.load_global_ptr(*g)?.into()),
             None => Ok(self.i8pt().const_null().into()),
         }
     }
-    fn mem_limit_i64(&self) -> LResult<IntValue<'ctx>> {
-        match self.mem_pages {
+    fn mem_base_val(&self) -> LResult<BasicValueEnum<'ctx>> {
+        self.mem_base_val_idx(0)
+    }
+    fn mem_limit_i64_idx(&self, mem: u32) -> LResult<IntValue<'ctx>> {
+        match self.mem_pages.get(mem as usize) {
             Some(pg) => {
-                let pages = self.load_global_i32(pg)?;
-                let p64 =
-                    self.builder
-                        .build_int_z_extend_or_bit_cast(pages, self.i64t(), "mlim_p")?;
+                let p64 = self.load_global_i64(*pg)?;
                 Ok(self
                     .builder
                     .build_int_mul(p64, self.i64t().const_int(PAGE, false), "mlim")?)
             }
             None => Ok(self.i64t().const_int(0, false)),
         }
+    }
+    fn mem_limit_i64(&self) -> LResult<IntValue<'ctx>> {
+        self.mem_limit_i64_idx(0)
     }
     /// `ptr+len <= mem_limit` (i32 guest pointer + i32 length, u64 math).
     fn range_ok(&self, ptr: IntValue<'ctx>, len: IntValue<'ctx>) -> LResult<IntValue<'ctx>> {
@@ -2395,7 +2998,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             "sched_yield" => (&[], &[I32]),
             "args_get" | "environ_get" => (&[I32, I32], &[I32]),
             "args_sizes_get" | "environ_sizes_get" => (&[I32, I32], &[I32]),
-            "fd_close" | "fd_datasync" | "fd_sync" => (&[I32], &[I32]),
+            "fd_close" | "fd_datasync" | "fd_sync" | "adapter_close_badfd" | "adapter_open_badfd" => (&[I32], &[I32]),
             "fd_tell" | "fd_prestat_get" | "fd_filestat_get" | "fd_fdstat_get" => {
                 (&[I32, I32], &[I32])
             }
@@ -2730,6 +3333,108 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         Ok(out)
     }
 
+    /// Generate the in-module thunks for fixed Guest ABI v1 imports
+    /// (`press.*`). Each thunk passes the guest memory base as the first
+    /// argument of the `press_guest_*` runtime symbol and translates guest
+    /// memory offsets (listed in `GuestAbiImport::ptrs`) to host pointers.
+    fn gen_guest_abi_thunks(&mut self) -> LResult<()> {
+        let imports = self.info.imports.clone();
+        for (i, imp) in imports.iter().enumerate() {
+            let (symbol, ptrs): (String, &[usize]) = if imp.module == "press" {
+                let Some(spec) = guest_abi_import(&imp.name) else {
+                    continue;
+                };
+                (format!("press_guest_{}", imp.name), spec.ptrs)
+            } else if let Some(spec) = capability_import(&imp.module, &imp.name) {
+                (spec.symbol.to_string(), &[])
+            } else {
+                continue;
+            };
+            let sig = self.sig_of(imp.type_idx)?.clone();
+            let f = self.import_values[i];
+            let entry = self.ctx.append_basic_block(f, "entry");
+            self.builder.position_at_end(entry);
+            let i8p = self.i8pt();
+            let base_global = self.mem_bases.first().copied();
+            let base = if !ptrs.is_empty() {
+                match base_global {
+                    Some(g) => self
+                        .builder
+                        .build_load(i8p, g.as_pointer_value(), "abi_mem_base")?
+                        .into_pointer_value(),
+                    None => return type_err("lower", "guest ABI pointer import without memory"),
+                }
+            } else {
+                i8p.const_null()
+            };
+            let mut rparams: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> = vec![i8p.into()];
+            for (k, t) in sig.params.iter().enumerate() {
+                if ptrs.contains(&k) {
+                    rparams.push(i8p.into());
+                } else {
+                    rparams.push(llvm_ty(self.ctx, *t).into());
+                }
+            }
+            let rty = match sig.results.as_slice() {
+                [] => self.ctx.void_type().fn_type(&rparams, false),
+                [single] => llvm_ty(self.ctx, *single).fn_type(&rparams, false),
+                _ => {
+                    return type_err(
+                        "lower",
+                        format!("guest ABI import press.{} has multiple results", imp.name),
+                    )
+                }
+            };
+            let runtime = match self.module.get_function(&symbol) {
+                Some(f) => f,
+                None => self.module.add_function(&symbol, rty, None),
+            };
+            let mut cargs: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+                vec![base.into()];
+            let params = f.get_params();
+            for (k, t) in sig.params.iter().enumerate() {
+                let p = params[k];
+                if ptrs.contains(&k) {
+                    let off = match t {
+                        WTy::I32 => self.builder.build_int_z_extend(
+                            p.into_int_value(),
+                            self.i64t(),
+                            "abi_off",
+                        )?,
+                        WTy::I64 => p.into_int_value(),
+                        _ => {
+                            return type_err(
+                                "lower",
+                                format!(
+                                    "guest ABI import press.{}: pointer parameter {k} is not an integer",
+                                    imp.name
+                                ),
+                            )
+                        }
+                    };
+                    let ptr = unsafe {
+                        self.builder
+                            .build_gep(self.i8t(), base, &[off.into()], "abi_ptr")?
+                    };
+                    cargs.push(ptr.into());
+                } else {
+                    cargs.push(p.into());
+                }
+            }
+            let call = self.builder.build_call(runtime, &cargs, "abi_call")?;
+            if sig.results.is_empty() {
+                self.builder.build_return(None)?;
+            } else {
+                let v = call
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("guest ABI import result");
+                self.builder.build_return(Some(&v))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Fill the bodies of the in-module WASI implementations (the raw
     /// import functions created in `setup`).
     fn gen_wasi(&mut self) -> LResult<()> {
@@ -2794,7 +3499,8 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 "fd_datasync" => self.gen_wasi_unary_fd(f, "fdatasync")?,
                 "fd_fdstat_get" => self.gen_wasi_fdstat_get(f)?,
                 "fd_fdstat_set_flags" | "fd_fdstat_set_rights" | "fd_advise"
-                | "path_filestat_set_times" | "fd_filestat_set_times" | "proc_raise" => {
+                | "path_filestat_set_times" | "fd_filestat_set_times" | "proc_raise"
+                | "adapter_close_badfd" | "adapter_open_badfd" => {
                     let entry = self.ctx.append_basic_block(f, "entry");
                     self.builder.position_at_end(entry);
                     self.builder
@@ -2830,6 +3536,31 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 "sock_send" => self.gen_wasi_sock_io(f, true)?,
                 "sock_shutdown" => self.gen_wasi_sock_shutdown(f)?,
                 _ => unreachable!("checked by check_wasi_sig"),
+            }
+        }
+        // Preview-2 world imports: emit deterministic default-value stubs.
+        // C#/.NET WASI builds carry several wasi:* interface imports from the
+        // linked sysroot; none are required for scalar managed exports. A
+        // component that actually depends on preview-2 streams/sockets should
+        // be built as a preview-1 module or use explicit host bindings.
+        for (i, imp) in imports.iter().enumerate() {
+            if !imp.module.starts_with("wasi:") {
+                continue;
+            }
+            let sig = self.sig_of(imp.type_idx)?.clone();
+            let f = self.import_values[i];
+            let entry = self.ctx.append_basic_block(f, "p2_entry");
+            self.builder.position_at_end(entry);
+            if sig.results.is_empty() {
+                self.builder.build_return(None)?;
+            } else {
+                let rv: BasicValueEnum<'ctx> = match sig.results[0] {
+                    WTy::I64 => self.i64t().const_int(0, false).into(),
+                    WTy::F32 => self.ctx.f32_type().const_float(0.0).into(),
+                    WTy::F64 => self.ctx.f64_type().const_float(0.0).into(),
+                    _ => self.i32t().const_int(0, false).into(),
+                };
+                self.builder.build_return(Some(&rv))?;
             }
         }
         Ok(())
@@ -3022,6 +3753,9 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         let ioerr = self.ctx.append_basic_block(f, "ioerr");
         let fault = self.ctx.append_basic_block(f, "fault");
         self.builder.position_at_end(entry);
+        let off_cell = self.builder.build_alloca(self.i64t(), "off")?;
+        self.builder
+            .build_store(off_cell, self.i64t().const_int(0, false))?;
         let p = f.get_params();
         let buf = p[0].into_int_value();
         let len = p[1].into_int_value();
@@ -3030,9 +3764,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         self.builder.position_at_end(fault);
         self.builder
             .build_return(Some(&self.i32t().const_int(21, false)))?;
-        let off_cell = self.builder.build_alloca(self.i64t(), "off")?;
-        self.builder
-            .build_store(off_cell, self.i64t().const_int(0, false))?;
         self.builder.position_at_end(header);
         let off = self
             .builder
@@ -3428,7 +4159,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
     fn gen_wasi_pio(&mut self, f: FunctionValue<'ctx>, write: bool) -> LResult<()> {
         let entry = self.ctx.append_basic_block(f, "entry");
         let header = self.ctx.append_basic_block(f, "loop");
-        let body = self.ctx.append_basic_block(f, "body");
         let fault = self.ctx.append_basic_block(f, "fault");
         let ioerr = self.ctx.append_basic_block(f, "ioerr");
         let exit = self.ctx.append_basic_block(f, "exit");
@@ -4178,6 +4908,18 @@ enum FrameKind {
     Loop,
     If,
     Else,
+    Try,
+    TryTable,
+}
+
+#[derive(Debug, Clone)]
+struct TtCatch {
+    /// Tag matched (None = catch_all).
+    tag: Option<u32>,
+    /// Label depth relative to the frames outside the try_table block.
+    label: u32,
+    /// catch_ref / catch_all_ref: pass an exnref to the target label.
+    is_ref: bool,
 }
 
 struct Frame<'ctx> {
@@ -4192,6 +4934,20 @@ struct Frame<'ctx> {
     else_block: Option<BasicBlock<'ctx>>,
     entry_block: BasicBlock<'ctx>,
     start_values: Vec<BasicValueEnum<'ctx>>,
+    /// Legacy EH: dispatch block for this try/catch frame.
+    handler_bb: Option<BasicBlock<'ctx>>,
+    /// Catch clauses `(tag, block)`; `None` tag is catch_all.
+    catches: Vec<(Option<u32>, BasicBlock<'ctx>)>,
+    /// True once lowering is inside a catch handler of this try frame.
+    in_catch: bool,
+    /// Legacy EH: when this try ends with `delegate`, exceptions from its body
+    /// are forwarded to this block instead of being caught by this frame.
+    delegate_bb: Option<BasicBlock<'ctx>>,
+    /// Legacy EH: saved tag + payload of the exception caught by this try,
+    /// used by `rethrow` to re-raise the same exception later.
+    caught_save: Option<PointerValue<'ctx>>,
+    /// try_table proposal: catch clauses attached to this frame.
+    tt_catches: Vec<TtCatch>,
 }
 
 impl<'ctx> Frame<'ctx> {
@@ -4341,6 +5097,344 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         self.pos(st, cont_bb);
         Ok(())
     }
+
+    // --- Legacy exception handling (tag-based try/catch/throw) -----------
+    //
+    // Unwinding is user-space: a module-level `exc_tag` global holds the
+    // active thrown tag (u32::MAX = none) and `exc_payload` holds up to eight
+    // 64-bit argument slots. A throw branches to the nearest lexical catch
+    // dispatcher in the current function, or to the function's propagate
+    // block (which returns zero results) so callers observe the flag after
+    // the call. Every call site checks the flag and continues propagation.
+    // `wasi-libc` setjmp/longjmp (built with `-mllvm -wasm-enable-sjlj`) uses
+    // tag 0 with one i32 jmp_buf pointer, which this lowering supports.
+
+    fn exc_tag_ptr(&self) -> PointerValue<'ctx> {
+        self.exc_tag.as_pointer_value()
+    }
+    fn exc_payload_base(&mut self) -> LResult<PointerValue<'ctx>> {
+        let p = self.exc_payload.as_pointer_value();
+        let cast = self.builder.build_pointer_cast(
+            p,
+            self.i64t().ptr_type(inkwell::AddressSpace::default()),
+            "exc_payload_p",
+        )?;
+        Ok(cast)
+    }
+    fn exc_payload_slot(&mut self, idx: u64) -> LResult<PointerValue<'ctx>> {
+        let base = self.exc_payload_base()?;
+        Ok(unsafe {
+            self.builder.build_gep(
+                self.i64t(),
+                base,
+                &[self.i64t().const_int(idx, false).into()],
+                "exc_slot",
+            )
+        }?)
+    }
+    fn exc_pack_arg(&mut self, v: BasicValueEnum<'ctx>) -> LResult<IntValue<'ctx>> {
+        Ok(match v {
+            BasicValueEnum::IntValue(i) => {
+                if i.get_type().get_bit_width() < 64 {
+                    self.builder.build_int_z_extend(i, self.i64t(), "exc_ze")?
+                } else {
+                    i
+                }
+            }
+            BasicValueEnum::FloatValue(f) => {
+                if f.get_type() == self.ctx.f32_type() {
+                    let b = self.builder.build_bit_cast(f, self.i32t(), "exc_f32b")?;
+                    let i = b.into_int_value();
+                    self.builder.build_int_z_extend(i, self.i64t(), "exc_f32z")?
+                } else {
+                    self.builder.build_bit_cast(f, self.i64t(), "exc_f64b")?.into_int_value()
+                }
+            }
+            _ => self.i64t().const_int(0, false),
+        })
+    }
+    fn exc_unpack_arg(&mut self, raw: IntValue<'ctx>, ty: WTy) -> LResult<BasicValueEnum<'ctx>> {
+        Ok(match ty {
+            WTy::I32 => {
+                let t = self.builder.build_int_truncate(raw, self.i32t(), "exc_i32")?;
+                t.into()
+            }
+            WTy::I64 => raw.into(),
+            WTy::F32 => {
+                let t = self.builder.build_int_truncate(raw, self.i32t(), "exc_f32t")?;
+                self.builder.build_bit_cast(t, self.ctx.f32_type(), "exc_f32")?
+            }
+            WTy::F64 => self.builder.build_bit_cast(raw, self.ctx.f64_type(), "exc_f64")?,
+            _ => self.i32t().const_int(0, false).into(),
+        })
+    }
+    fn exc_store(&mut self, tag_index: u32, args: &[BasicValueEnum<'ctx>]) -> LResult<()> {
+        if args.len() > 8 {
+            return type_err(
+                "lower",
+                format!("exception tag {tag_index} has {} params; max 8", args.len()),
+            );
+        }
+        self.builder.build_store(
+            self.exc_tag_ptr(),
+            self.i32t().const_int(tag_index as u64, false),
+        )?;
+        for (i, a) in args.iter().enumerate() {
+            let packed = self.exc_pack_arg(*a)?;
+            let slot = self.exc_payload_slot(i as u64)?;
+            self.builder.build_store(slot, packed)?;
+        }
+        Ok(())
+    }
+    fn exc_clear(&mut self) -> LResult<()> {
+        self.builder.build_store(
+            self.exc_tag_ptr(),
+            self.i32t().const_int(u32::MAX as u64, false),
+        )?;
+        Ok(())
+    }
+    fn exc_load_args(&mut self, tag_index: u32) -> LResult<Vec<BasicValueEnum<'ctx>>> {
+        let sig_idx = *self
+            .info
+            .tags
+            .get(tag_index as usize)
+            .ok_or_else(|| LowerError::validate(format!("throw of unknown tag {tag_index}")))?;
+        let params = self.sig_of(sig_idx)?.params.clone();
+        let mut out = Vec::with_capacity(params.len());
+        for (i, ty) in params.iter().enumerate() {
+            let slot = self.exc_payload_slot(i as u64)?;
+            let raw = self
+                .builder
+                .build_load(self.i64t(), slot, "exc_arg")?
+                .into_int_value();
+            out.push(self.exc_unpack_arg(raw, *ty)?);
+        }
+        Ok(out)
+    }
+    /// Nearest enclosing catch dispatcher, or the function propagate block.
+    fn exc_target_bb(&self, st: &FnState<'ctx>) -> BasicBlock<'ctx> {
+        for fr in st.frames.iter().rev() {
+            if matches!(fr.kind, FrameKind::Try | FrameKind::TryTable) && !fr.in_catch {
+                if let Some(h) = fr.handler_bb {
+                    return h;
+                }
+            }
+        }
+        st.prop_bb
+    }
+    /// Exception target outside the frame at index `below` (used by rethrow
+    /// and by try_table handlers, which must not re-enter their own frame).
+    fn exc_target_below(&self, st: &FnState<'ctx>, below: usize) -> BasicBlock<'ctx> {
+        for fr in st.frames[..below].iter().rev() {
+            if matches!(fr.kind, FrameKind::Try | FrameKind::TryTable) && !fr.in_catch {
+                if let Some(h) = fr.handler_bb {
+                    return h;
+                }
+            }
+        }
+        st.prop_bb
+    }
+    /// Save the active exception tag + payload into a fresh stack alloca
+    /// (`[9 x i64]`, slot 8 = tag) so `rethrow` can restore it later.
+    fn exc_save_caught(&mut self) -> LResult<PointerValue<'ctx>> {
+        let arr_ty = self.i64t().array_type(9);
+        let slot = self.builder.build_alloca(arr_ty, "exc_save")?;
+        let p = self.builder.build_pointer_cast(
+            slot,
+            self.i64t().ptr_type(inkwell::AddressSpace::default()),
+            "exc_save_p",
+        )?;
+        let tag = self
+            .builder
+            .build_load(self.i32t(), self.exc_tag_ptr(), "exc_save_tag")?
+            .into_int_value();
+        let tag64 = self
+            .builder
+            .build_int_z_extend(tag, self.i64t(), "exc_save_tag64")?;
+        let tag_slot = unsafe {
+            self.builder.build_gep(
+                self.i64t(),
+                p,
+                &[self.i64t().const_int(8, false).into()],
+                "exc_save_tagp",
+            )
+        }?;
+        self.builder.build_store(tag_slot, tag64)?;
+        for i in 0..8u64 {
+            let src = self.exc_payload_slot(i)?;
+            let v = self
+                .builder
+                .build_load(self.i64t(), src, "exc_save_v")?
+                .into_int_value();
+            let dst = unsafe {
+                self.builder.build_gep(
+                    self.i64t(),
+                    p,
+                    &[self.i64t().const_int(i, false).into()],
+                    "exc_save_p_slot",
+                )
+            }?;
+            self.builder.build_store(dst, v)?;
+        }
+        Ok(slot)
+    }
+    /// Restore a saved exception (see `exc_save_caught`) into the active
+    /// exception globals.
+    fn exc_restore_caught(&mut self, slot: PointerValue<'ctx>) -> LResult<()> {
+        let p = self.builder.build_pointer_cast(
+            slot,
+            self.i64t().ptr_type(inkwell::AddressSpace::default()),
+            "exc_restore_p",
+        )?;
+        for i in 0..8u64 {
+            let src = unsafe {
+                self.builder.build_gep(
+                    self.i64t(),
+                    p,
+                    &[self.i64t().const_int(i, false).into()],
+                    "exc_restore_slot",
+                )
+            }?;
+            let v = self
+                .builder
+                .build_load(self.i64t(), src, "exc_restore_v")?
+                .into_int_value();
+            let dst = self.exc_payload_slot(i)?;
+            self.builder.build_store(dst, v)?;
+        }
+        let tag_slot = unsafe {
+            self.builder.build_gep(
+                self.i64t(),
+                p,
+                &[self.i64t().const_int(8, false).into()],
+                "exc_restore_tagp",
+            )
+        }?;
+        let tag64 = self
+            .builder
+            .build_load(self.i64t(), tag_slot, "exc_restore_tag64")?
+            .into_int_value();
+        let tag = self
+            .builder
+            .build_int_truncate(tag64, self.i32t(), "exc_restore_tag")?;
+        self.builder.build_store(self.exc_tag_ptr(), tag)?;
+        Ok(())
+    }
+    /// Allocate a heap exception record (`[9 x i64]`, slot 8 = tag) and copy
+    /// the active exception into it. The returned i8* is an `exnref` value.
+    fn exc_record_from_globals(&mut self) -> LResult<PointerValue<'ctx>> {
+        let malloc = self.libc("malloc")?;
+        let rec = self.call_ptr(
+            malloc,
+            &[self.i64t().const_int(72, false).into()],
+            "exc_rec",
+        )?;
+        let p = self.builder.build_pointer_cast(
+            rec,
+            self.i64t().ptr_type(inkwell::AddressSpace::default()),
+            "exc_rec_p",
+        )?;
+        let tag = self
+            .builder
+            .build_load(self.i32t(), self.exc_tag_ptr(), "exc_rec_tag")?
+            .into_int_value();
+        let tag64 = self
+            .builder
+            .build_int_z_extend(tag, self.i64t(), "exc_rec_tag64")?;
+        let tag_slot = unsafe {
+            self.builder.build_gep(
+                self.i64t(),
+                p,
+                &[self.i64t().const_int(8, false).into()],
+                "exc_rec_tagp",
+            )
+        }?;
+        self.builder.build_store(tag_slot, tag64)?;
+        for i in 0..8u64 {
+            let src = self.exc_payload_slot(i)?;
+            let v = self
+                .builder
+                .build_load(self.i64t(), src, "exc_rec_v")?
+                .into_int_value();
+            let dst = unsafe {
+                self.builder.build_gep(
+                    self.i64t(),
+                    p,
+                    &[self.i64t().const_int(i, false).into()],
+                    "exc_rec_slot",
+                )
+            }?;
+            self.builder.build_store(dst, v)?;
+        }
+        Ok(rec)
+    }
+    /// Load an exception record (an `exnref` value) back into the active
+    /// exception globals.
+    fn exc_record_load(&mut self, rec: PointerValue<'ctx>) -> LResult<()> {
+        let p = self.builder.build_pointer_cast(
+            rec,
+            self.i64t().ptr_type(inkwell::AddressSpace::default()),
+            "exc_unp",
+        )?;
+        for i in 0..8u64 {
+            let src = unsafe {
+                self.builder.build_gep(
+                    self.i64t(),
+                    p,
+                    &[self.i64t().const_int(i, false).into()],
+                    "exc_unp_slot",
+                )
+            }?;
+            let v = self
+                .builder
+                .build_load(self.i64t(), src, "exc_unp_v")?
+                .into_int_value();
+            let dst = self.exc_payload_slot(i)?;
+            self.builder.build_store(dst, v)?;
+        }
+        let tag_slot = unsafe {
+            self.builder.build_gep(
+                self.i64t(),
+                p,
+                &[self.i64t().const_int(8, false).into()],
+                "exc_unp_tagp",
+            )
+        }?;
+        let tag64 = self
+            .builder
+            .build_load(self.i64t(), tag_slot, "exc_unp_tag64")?
+            .into_int_value();
+        let tag = self
+            .builder
+            .build_int_truncate(tag64, self.i32t(), "exc_unp_tag")?;
+        self.builder.build_store(self.exc_tag_ptr(), tag)?;
+        Ok(())
+    }
+    /// After a call: if an exception is in flight, unwind to the nearest
+    /// catch dispatcher (or propagate out of the function).
+    fn check_exception_propagate(&mut self, st: &mut FnState<'ctx>) -> LResult<()> {
+        if self.info.tags.is_empty() {
+            return Ok(());
+        }
+        let tag = self
+            .builder
+            .build_load(self.i32t(), self.exc_tag_ptr(), "exc_flag")?
+            .into_int_value();
+        let thrown = self.builder.build_int_compare(
+            IntPredicate::NE,
+            tag,
+            self.i32t().const_int(u32::MAX as u64, false),
+            "exc_set",
+        )?;
+        let target = self.exc_target_bb(st);
+        let cont_bb = st.new_bb(self.ctx, "exc_cont");
+        self.builder
+            .build_conditional_branch(thrown, target, cont_bb)?;
+        st.terminated = true;
+        self.pos(st, cont_bb);
+        Ok(())
+    }
+
     fn finalize_phis(
         &self,
         phis: &[PhiValue<'ctx>],
@@ -4373,7 +5467,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         use wasmparser::BlockType;
         match bt {
             BlockType::Empty => Ok((Vec::new(), Vec::new())),
-            BlockType::Type(t) => Ok((Vec::new(), vec![val_ty_of(t)])),
+            BlockType::Type(t) => Ok((Vec::new(), vec![val_ty_with(t, &self.info.types)])),
             BlockType::FuncType(idx) => {
                 let s = self.sig_of(idx)?;
                 Ok((s.params.clone(), s.results.clone()))
@@ -4419,6 +5513,12 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                     else_block: None,
                     entry_block: pred,
                     start_values,
+                    handler_bb: None,
+            delegate_bb: None,
+                    catches: Vec::new(),
+                    in_catch: false,
+                    caught_save: None,
+                    tt_catches: Vec::new(),
                 });
                 for v in header_vals {
                     st.stack.push(v);
@@ -4461,6 +5561,12 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                     else_block: None,
                     entry_block: pred,
                     start_values,
+                    handler_bb: None,
+            delegate_bb: None,
+                    catches: Vec::new(),
+                    in_catch: false,
+                    caught_save: None,
+                    tt_catches: Vec::new(),
                 });
                 for v in header_vals {
                     st.stack.push(v);
@@ -4527,11 +5633,293 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             else_block: Some(else_bb),
             entry_block: pred,
             start_values,
+            handler_bb: None,
+            delegate_bb: None,
+            catches: Vec::new(),
+            in_catch: false,
+            caught_save: None,
+            tt_catches: Vec::new(),
         });
         for v in then_vals {
             st.stack.push(v);
         }
         Ok(())
+    }
+
+    fn enter_try(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        params: Vec<WTy>,
+        results: Vec<WTy>,
+    ) -> LResult<()> {
+        let pred = self.ensure_block(st);
+        let start_values = self.pop_n(st, &params);
+        let base = st.stack.len();
+        let header = st.new_bb(self.ctx, "try");
+        let merge = st.new_bb(self.ctx, "trymerge");
+        let handler_bb = st.new_bb(self.ctx, "tryhandler");
+        self.builder.build_unconditional_branch(header)?;
+        st.terminated = true;
+        self.pos(st, merge);
+        let mut merge_phis = Vec::new();
+        for (i, t) in results.iter().enumerate() {
+            merge_phis.push(
+                self.builder
+                    .build_phi(llvm_ty(self.ctx, *t), &format!("tmerge{i}"))?,
+            );
+        }
+        self.pos(st, header);
+        let mut param_phis = Vec::new();
+        for (i, t) in params.iter().enumerate() {
+            let phi = self
+                .builder
+                .build_phi(llvm_ty(self.ctx, *t), &format!("tp{i}"))?;
+            phi.add_incoming(&[(&start_values[i] as &dyn BasicValue<'ctx>, pred)]);
+            param_phis.push(phi);
+        }
+        let header_vals: Vec<BasicValueEnum<'ctx>> =
+            param_phis.iter().map(|p| p.as_basic_value()).collect();
+        st.frames.push(Frame {
+            kind: FrameKind::Try,
+            params,
+            results,
+            base,
+            label_block: merge,
+            label_phis: merge_phis,
+            label_edges: Vec::new(),
+            header_block: header,
+            else_block: None,
+            entry_block: pred,
+            start_values,
+            handler_bb: Some(handler_bb),
+            delegate_bb: None,
+            catches: Vec::new(),
+            in_catch: false,
+            caught_save: None,
+            tt_catches: Vec::new(),
+        });
+        for v in header_vals {
+            st.stack.push(v);
+        }
+        Ok(())
+    }
+
+    /// Finish the current try/catch arm and start a catch arm (`tag == None`
+    /// is catch_all). The catch body receives the tag params on the stack.
+    fn do_catch(&mut self, st: &mut FnState<'ctx>, tag: Option<u32>) -> LResult<()> {
+        let frame_idx = st.frames.len() - 1;
+        if st.frames[frame_idx].kind != FrameKind::Try {
+            return type_err("validate", "catch without a matching try");
+        }
+        let (results, base, merge) = {
+            let fr = &st.frames[frame_idx];
+            (fr.results.clone(), fr.base, fr.label_block)
+        };
+        if !st.dead() {
+            let pred = self.ensure_block(st);
+            let vals = self.pop_n(st, &results);
+            st.frames[frame_idx].label_edges.push((vals, pred));
+            self.builder.build_unconditional_branch(merge)?;
+            st.terminated = true;
+        }
+        let catch_bb = st.new_bb(self.ctx, "catch");
+        st.frames[frame_idx].catches.push((tag, catch_bb));
+        st.frames[frame_idx].in_catch = true;
+        if st.dead_until == Some(frame_idx) {
+            st.dead_until = None;
+        }
+        self.pos(st, catch_bb);
+        st.stack.truncate(base);
+        if let Some(t) = tag {
+            let args = self.exc_load_args(t)?;
+            for a in args {
+                st.stack.push(a);
+            }
+        }
+        // Keep the caught exception for a later `rethrow` in this arm.
+        let saved = self.exc_save_caught()?;
+        st.frames[frame_idx].caught_save = Some(saved);
+        self.exc_clear()?;
+        Ok(())
+    }
+
+    /// `try_table bt (catch ...)`: a block whose body is inside an exception
+    /// handler. Exceptions that reach the frame are matched against the
+    /// catch clauses at close time and branch to the target label (located
+    /// outside this frame, per the validator).
+    fn enter_try_table(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        params: Vec<WTy>,
+        results: Vec<WTy>,
+        catches: Vec<TtCatch>,
+    ) -> LResult<()> {
+        let pred = self.ensure_block(st);
+        let start_values = self.pop_n(st, &params);
+        let base = st.stack.len();
+        let header = st.new_bb(self.ctx, "ttbody");
+        let merge = st.new_bb(self.ctx, "ttmerge");
+        let handler_bb = st.new_bb(self.ctx, "tthandler");
+        self.builder.build_unconditional_branch(header)?;
+        st.terminated = true;
+        self.pos(st, merge);
+        let mut merge_phis = Vec::new();
+        for (i, t) in results.iter().enumerate() {
+            merge_phis.push(
+                self.builder
+                    .build_phi(llvm_ty(self.ctx, *t), &format!("ttm{i}"))?,
+            );
+        }
+        self.pos(st, header);
+        let mut param_phis = Vec::new();
+        for (i, t) in params.iter().enumerate() {
+            let phi = self
+                .builder
+                .build_phi(llvm_ty(self.ctx, *t), &format!("ttp{i}"))?;
+            phi.add_incoming(&[(&start_values[i] as &dyn BasicValue<'ctx>, pred)]);
+            param_phis.push(phi);
+        }
+        let header_vals: Vec<BasicValueEnum<'ctx>> =
+            param_phis.iter().map(|p| p.as_basic_value()).collect();
+        st.frames.push(Frame {
+            kind: FrameKind::TryTable,
+            params,
+            results,
+            base,
+            label_block: merge,
+            label_phis: merge_phis,
+            label_edges: Vec::new(),
+            header_block: header,
+            else_block: None,
+            entry_block: pred,
+            start_values,
+            handler_bb: Some(handler_bb),
+            delegate_bb: None,
+            catches: Vec::new(),
+            in_catch: false,
+            caught_save: None,
+            tt_catches: catches,
+        });
+        for v in header_vals {
+            st.stack.push(v);
+        }
+        Ok(())
+    }
+
+    /// Emit the catch dispatch of a try_table frame. Runs after the frame
+    /// has been popped so catch labels resolve in the outer frame stack.
+    fn emit_try_table_handler(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        handler_bb: BasicBlock<'ctx>,
+        catches: &[TtCatch],
+    ) -> LResult<()> {
+        let mut cur_bb = handler_bb;
+        let mut dispatch_done = false;
+        for c in catches {
+            if dispatch_done {
+                break;
+            }
+            if c.label as usize >= st.frames.len() {
+                return type_err(
+                    "validate",
+                    format!("try_table catch label {} out of range", c.label),
+                );
+            }
+            let tf = st.frames.len() - 1 - c.label as usize;
+            let target_block = st.frames[tf].label_block;
+            let expected = st.frames[tf].label_tys().to_vec();
+            let match_bb = st.new_bb(self.ctx, "ttmatch");
+            self.pos(st, cur_bb);
+            let mut next_bb = None;
+            match c.tag {
+                Some(t) => {
+                    let cur = self
+                        .builder
+                        .build_load(self.i32t(), self.exc_tag_ptr(), "tt_tag")?
+                        .into_int_value();
+                    let is_t = self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        cur,
+                        self.i32t().const_int(t as u64, false),
+                        "tt_cmp",
+                    )?;
+                    let nb = st.new_bb(self.ctx, "ttnext");
+                    self.builder.build_conditional_branch(is_t, match_bb, nb)?;
+                    next_bb = Some(nb);
+                }
+                None => {
+                    self.builder.build_unconditional_branch(match_bb)?;
+                    dispatch_done = true;
+                }
+            }
+            // Build the caught values and branch to the target label.
+            self.pos(st, match_bb);
+            let mut vals: Vec<BasicValueEnum<'ctx>> = Vec::new();
+            if let Some(t) = c.tag {
+                let args = self.exc_load_args(t)?;
+                vals.extend(args);
+            }
+            if c.is_ref {
+                let rec = self.exc_record_from_globals()?;
+                vals.push(rec.into());
+            }
+            if vals.len() != expected.len() {
+                return type_err(
+                    "lower",
+                    format!(
+                        "try_table catch produces {} values but label {} expects {}",
+                        vals.len(),
+                        c.label,
+                        expected.len()
+                    ),
+                );
+            }
+            let pred = st.cur_bb;
+            st.frames[tf].label_edges.push((vals, pred));
+            self.exc_clear()?;
+            self.builder.build_unconditional_branch(target_block)?;
+            st.terminated = true;
+            if let Some(nb) = next_bb {
+                cur_bb = nb;
+            }
+        }
+        if !dispatch_done {
+            let outer = self.exc_target_below(st, st.frames.len());
+            self.pos(st, cur_bb);
+            self.builder.build_unconditional_branch(outer)?;
+            st.terminated = true;
+        }
+        Ok(())
+    }
+
+    /// Legacy EH `delegate l`: finish this try like `end`, but exceptions in
+    /// its body go to the handler of the enclosing frame at relative depth `l`
+    /// (per the legacy spec, `l` is relative to the try's parent frame). If
+    /// that frame is not a try, continue outward to the nearest try or the
+    /// function propagate block.
+    fn do_delegate(&mut self, st: &mut FnState<'ctx>, relative_depth: u32) -> LResult<()> {
+        let frame_idx = st.frames.len() - 1;
+        if st.frames[frame_idx].kind != FrameKind::Try {
+            return type_err("validate", "delegate without a matching try");
+        }
+        let parent_len = frame_idx;
+        let depth = relative_depth as usize;
+        let mut target = st.prop_bb;
+        if parent_len > 0 && depth < parent_len {
+            let start = parent_len - 1 - depth;
+            for i in (0..=start).rev() {
+                let fr = &st.frames[i];
+                if fr.kind == FrameKind::Try && !fr.in_catch {
+                    if let Some(h) = fr.handler_bb {
+                        target = h;
+                        break;
+                    }
+                }
+            }
+        }
+        st.frames[frame_idx].delegate_bb = Some(target);
+        self.close_frame(st)
     }
 
     fn do_else(&mut self, st: &mut FnState<'ctx>) -> LResult<()> {
@@ -4555,6 +5943,10 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             let vals = self.pop_n(st, &results);
             st.frames[frame_idx].label_edges.push((vals, pred));
             self.builder.build_unconditional_branch(merge)?;
+            st.terminated = true;
+        }
+        if st.dead() && !st.terminated {
+            self.builder.build_unreachable()?;
             st.terminated = true;
         }
         self.pos(st, else_bb);
@@ -4587,9 +5979,9 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             return type_err("validate", format!("br depth {depth} out of range"));
         }
         let tf = len - 1 - depth as usize;
-        let (label_block, arity_tys, base) = {
+        let (label_block, arity_tys) = {
             let fr = &st.frames[tf];
-            (fr.label_block, fr.label_tys().to_vec(), fr.base)
+            (fr.label_block, fr.label_tys().to_vec())
         };
         let pred = self.ensure_block(st);
         let vals = if st.dead() {
@@ -4605,7 +5997,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 st.frames[tf].label_edges.push((vals, pred));
                 self.builder.build_unconditional_branch(label_block)?;
                 st.terminated = true;
-                st.stack.truncate(base);
                 self.mark_dead(st, len - 1);
             }
             Some(c) => {
@@ -4657,13 +6048,16 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                     st.stack.push(v);
                 }
             }
-            FrameKind::Block | FrameKind::Else | FrameKind::If => {
+            FrameKind::Block | FrameKind::Else | FrameKind::If | FrameKind::Try | FrameKind::TryTable => {
                 let mut edges = frame.label_edges.clone();
                 if !dead_at_close {
                     let pred = self.ensure_block(st);
                     let vals = self.pop_n(st, &frame.results);
                     edges.push((vals, pred));
                     self.builder.build_unconditional_branch(frame.label_block)?;
+                    st.terminated = true;
+                } else if !st.terminated {
+                    self.builder.build_unreachable()?;
                     st.terminated = true;
                 }
                 if frame.kind == FrameKind::If {
@@ -4685,6 +6079,58 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                     edges.push((vals, else_bb));
                     self.builder.build_unconditional_branch(frame.label_block)?;
                     st.terminated = true;
+                }
+                if frame.kind == FrameKind::Try {
+                    // Emit the catch dispatcher: compare the in-flight tag
+                    // against each catch clause, else continue unwinding
+                    // through the enclosing frames / function exit.
+                    let handler_bb = frame.handler_bb.expect("try handler bb");
+                    let outer = frame
+                        .delegate_bb
+                        .unwrap_or_else(|| self.exc_target_bb(st));
+                    st.cur_bb = handler_bb;
+                    st.terminated = false;
+                    self.builder.position_at_end(handler_bb);
+                    let mut dispatch_done = frame.delegate_bb.is_some();
+                    for (tag, catch_bb) in &frame.catches {
+                        if dispatch_done {
+                            break;
+                        }
+                        match tag {
+                            Some(t) => {
+                                let cur = self
+                                    .builder
+                                    .build_load(self.i32t(), self.exc_tag_ptr(), "eh_tag")?
+                                    .into_int_value();
+                                let is_t = self.builder.build_int_compare(
+                                    IntPredicate::EQ,
+                                    cur,
+                                    self.i32t().const_int(*t as u64, false),
+                                    "eh_cmp",
+                                )?;
+                                let next_bb = st.new_bb(self.ctx, "eh_next");
+                                self.builder
+                                    .build_conditional_branch(is_t, *catch_bb, next_bb)?;
+                                self.builder.position_at_end(next_bb);
+                            }
+                            None => {
+                                self.builder.build_unconditional_branch(*catch_bb)?;
+                                dispatch_done = true;
+                            }
+                        }
+                    }
+                    if !dispatch_done {
+                        self.builder.build_unconditional_branch(outer)?;
+                    } else if frame.delegate_bb.is_some() {
+                        self.builder.build_unconditional_branch(outer)?;
+                    }
+                }
+                if frame.kind == FrameKind::TryTable {
+                    // Exceptions reaching this frame branch to the catch
+                    // table; the frame itself is already popped, so catch
+                    // labels resolve in the outer frame stack.
+                    let handler_bb = frame.handler_bb.expect("try_table handler bb");
+                    self.emit_try_table_handler(st, handler_bb, &frame.tt_catches)?;
                 }
                 if edges.is_empty() {
                     let bb = st.new_bb(self.ctx, "deadedge");
@@ -4775,25 +6221,32 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             _ => self.i32t(),
         }
     }
-    fn check_memarg(&self, memarg: &wasmparser::MemArg) -> LResult<u64> {
+    fn memarg_index(&self, memarg: &wasmparser::MemArg) -> LResult<u32> {
         match memarg.target {
-            wasmparser::MemArgTarget::Memory(0) => Ok(memarg.offset),
-            _ => type_err(
-                "lower",
-                "non-zero memory index in memarg (multi-memory unsupported)",
+            wasmparser::MemArgTarget::Memory(i) if (i as usize) < self.mem_bases.len() => Ok(i),
+            wasmparser::MemArgTarget::Memory(i) => type_err(
+                "validate",
+                format!("memory access references unknown memory {i}"),
             ),
+            _ => type_err("validate", "memory64 memarg is unsupported in the wasm-aot lane"),
         }
+    }
+    fn check_memarg(&self, memarg: &wasmparser::MemArg) -> LResult<u64> {
+        self.memarg_index(memarg)?;
+        Ok(memarg.offset)
     }
     /// Effective pointer for an access, with bounds trap branch when on.
     fn mem_ptr(
         &mut self,
         st: &mut FnState<'ctx>,
+        mem: u32,
         addr: IntValue<'ctx>,
         offset: u64,
         width: u64,
     ) -> LResult<PointerValue<'ctx>> {
-        let base_g = self
-            .mem_base
+        let base_g = *self
+            .mem_bases
+            .get(mem as usize)
             .ok_or_else(|| LowerError::validate("memory access in a module with no memory"))?;
         let addr64 = self
             .builder
@@ -4802,13 +6255,10 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             self.builder
                 .build_int_add(addr64, self.i64t().const_int(offset, false), "eff")?;
         if self.opts.bounds_check {
-            let pages = self.load_global_i32(self.mem_pages.unwrap())?;
-            let p64 = self
-                .builder
-                .build_int_z_extend_or_bit_cast(pages, self.i64t(), "mp64")?;
+            let pages = self.load_global_i64(self.mem_pages[mem as usize])?;
             let limit =
                 self.builder
-                    .build_int_mul(p64, self.i64t().const_int(PAGE, false), "limit")?;
+                    .build_int_mul(pages, self.i64t().const_int(PAGE, false), "limit")?;
             let end =
                 self.builder
                     .build_int_add(eff, self.i64t().const_int(width, false), "end")?;
@@ -4823,6 +6273,423 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 .build_gep(self.i8t(), base, &[eff.into()], "mem_p")
         }?)
     }
+    fn to_i64(&self, v: IntValue<'ctx>) -> LResult<IntValue<'ctx>> {
+        if v.get_type().get_bit_width() < 64 {
+            Ok(self.builder.build_int_z_extend(v, self.i64t(), "to64")?)
+        } else {
+            Ok(v)
+        }
+    }
+    fn atomic_load_ty(&self, bytes: u64) -> inkwell::types::IntType<'ctx> {
+        match bytes {
+            1 => self.i8t(),
+            2 => self.ctx.i16_type(),
+            4 => self.i32t(),
+            _ => self.i64t(),
+        }
+    }
+    fn atomic_old_extended(&self, old: IntValue<'ctx>, result_ty: WTy) -> LResult<IntValue<'ctx>> {
+        let dst = self.int_ty_of(result_ty);
+        if old.get_type().get_bit_width() < dst.get_bit_width() {
+            Ok(self.builder.build_int_z_extend(old, dst, "atom_ze")?)
+        } else {
+            Ok(old)
+        }
+    }
+    fn mark_atomic_instruction(
+        &self,
+        inst: inkwell::values::InstructionValue<'ctx>,
+        bytes: u64,
+    ) -> LResult<()> {
+        inst.set_atomic_ordering(AtomicOrdering::SequentiallyConsistent)
+            .map_err(|e| LowerError::lower(format!("atomic ordering failed: {e}")))?;
+        inst.set_alignment(bytes as u32)
+            .map_err(|e| LowerError::lower(format!("atomic alignment failed: {e}")))?;
+        Ok(())
+    }
+    /// Emit hidden futex-backed wait/notify helpers on Linux targets where
+    /// the kernel futex syscall number is known. Other targets keep the
+    /// deterministic sequential fallback in `do_atomic_wait/notify`.
+    fn gen_atomic_helpers(&mut self) -> LResult<()> {
+        let Some(sysno) = linux_futex_syscall() else {
+            return Ok(());
+        };
+        let syscall_fn = self.libc("syscall")?;
+        let errno_fn = self.libc("__errno_location")?;
+        let p = self.prefix().to_string();
+        let i8pt = self.i8pt();
+        let i64t = self.i64t();
+        let i32t = self.i32t();
+        for is64 in [false, true] {
+            let name = format!("{}$atomic_wait{}", p, if is64 { 64 } else { 32 });
+            let fty = i32t.fn_type(&[i8pt.into(), i64t.into(), i64t.into()], false);
+            let f = self.hidden_fn(&name, fty);
+            let entry = self.ctx.append_basic_block(f, "entry");
+            let do_wait = self.ctx.append_basic_block(f, "do_wait");
+            let prep_fin = self.ctx.append_basic_block(f, "prep_fin");
+            let call_inf = self.ctx.append_basic_block(f, "call_inf");
+            let call_fin = self.ctx.append_basic_block(f, "call_fin");
+            let exit = self.ctx.append_basic_block(f, "exit");
+            let params = f.get_params();
+            let ptr = params[0].into_pointer_value();
+            let expected = params[1].into_int_value();
+            let timeout = params[2].into_int_value();
+            let ts_ty = self
+                .ctx
+                .struct_type(&[i64t.into(), i64t.into()], false);
+            self.builder.position_at_end(entry);
+            let ts = self.builder.build_alloca(ts_ty, "ts")?;
+            let res_slot = self.builder.build_alloca(i32t, "wait_res")?;
+            let ts_int = self.builder.build_ptr_to_int(ts, i64t, "ts_int")?;
+            let ptr_int = self.builder.build_ptr_to_int(ptr, i64t, "wait_ptr")?;
+            let exp32 = self
+                .builder
+                .build_int_truncate(expected, i32t, "wait_exp32")?;
+            let exp_arg = self
+                .builder
+                .build_int_z_extend(exp32, i64t, "wait_exp64")?;
+            let zero = i64t.const_int(0, false);
+            let sysno_v = i64t.const_int(sysno, false);
+            if is64 {
+                let cur = self
+                    .builder
+                    .build_load(i64t, ptr, "wait_cur")?
+                    .into_int_value();
+                let inst = cur
+                    .as_instruction_value()
+                    .ok_or_else(|| LowerError::lower("atomic wait load did not yield an instruction"))?;
+                self.mark_atomic_instruction(inst, 8)?;
+                let ne = self
+                    .builder
+                    .build_int_compare(IntPredicate::NE, cur, expected, "wait_ne")?;
+                let early = self.ctx.append_basic_block(f, "not_equal");
+                self.builder.build_conditional_branch(ne, early, do_wait)?;
+                self.builder.position_at_end(early);
+                self.builder
+                    .build_return(Some(&i32t.const_int(1, false)))?;
+                self.builder.position_at_end(do_wait);
+            } else {
+                self.builder.build_unconditional_branch(do_wait)?;
+                self.builder.position_at_end(do_wait);
+            }
+            let neg = self.builder.build_int_compare(
+                IntPredicate::SLT,
+                timeout,
+                i64t.const_int(0, false),
+                "wait_neg",
+            )?;
+            self.builder
+                .build_conditional_branch(neg, call_inf, prep_fin)?;
+            self.builder.position_at_end(prep_fin);
+            let billion = i64t.const_int(1_000_000_000, false);
+            let sec = self
+                .builder
+                .build_int_unsigned_div(timeout, billion, "ts_sec")?;
+            let nsec = self
+                .builder
+                .build_int_unsigned_rem(timeout, billion, "ts_nsec")?;
+            let sp = self.builder.build_struct_gep(ts_ty, ts, 0, "ts_sec_p")?;
+            self.builder.build_store(sp, sec)?;
+            let np = self.builder.build_struct_gep(ts_ty, ts, 1, "ts_nsec_p")?;
+            self.builder.build_store(np, nsec)?;
+            self.builder.build_unconditional_branch(call_fin)?;
+            let futex_wait = i64t.const_int(0, false);
+            for (bb, ts_arg) in [(call_inf, zero), (call_fin, ts_int)] {
+                self.builder.position_at_end(bb);
+                let ret = self.call_i64(
+                    syscall_fn,
+                    &[
+                        sysno_v.into(),
+                        ptr_int.into(),
+                        futex_wait.into(),
+                        exp_arg.into(),
+                        ts_arg.into(),
+                        zero.into(),
+                        zero.into(),
+                    ],
+                    "futex_wait",
+                )?;
+                let woken = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, ret, zero, "wait_woken")?;
+                let errno_ptr = self.call_ptr(errno_fn, &[], "errno_p")?;
+                let errno = self
+                    .builder
+                    .build_load(i32t, errno_ptr, "errno")?
+                    .into_int_value();
+                let is_timeout = self.builder.build_int_compare(
+                    IntPredicate::EQ,
+                    errno,
+                    i32t.const_int(110, false),
+                    "is_timeout",
+                )?;
+                let is_again = self.builder.build_int_compare(
+                    IntPredicate::EQ,
+                    errno,
+                    i32t.const_int(11, false),
+                    "is_again",
+                )?;
+                let other = self
+                    .builder
+                    .build_select(
+                        is_timeout,
+                        i32t.const_int(2, false),
+                        i32t.const_int(1, false),
+                        "wait_timeout_sel",
+                    )?
+                    .into_int_value();
+                let err_res = self
+                    .builder
+                    .build_select(
+                        is_again,
+                        i32t.const_int(1, false),
+                        other,
+                        "wait_again_sel",
+                    )?
+                    .into_int_value();
+                let res = self
+                    .builder
+                    .build_select(
+                        woken,
+                        i32t.const_int(0, false),
+                        err_res,
+                        "wait_res",
+                    )?
+                    .into_int_value();
+                self.builder.build_store(res_slot, res)?;
+                self.builder.build_unconditional_branch(exit)?;
+            }
+            self.builder.position_at_end(exit);
+            let out = self
+                .builder
+                .build_load(i32t, res_slot, "wait_out")?
+                .into_int_value();
+            self.builder.build_return(Some(&out))?;
+        }
+        // notify helper: futex WAKE with count, returning woken count.
+        let nty = i32t.fn_type(&[i8pt.into(), i32t.into()], false);
+        let nf = self.hidden_fn(&format!("{}$atomic_notify", p), nty);
+        let entry = self.ctx.append_basic_block(nf, "entry");
+        self.builder.position_at_end(entry);
+        let params = nf.get_params();
+        let ptr = params[0].into_pointer_value();
+        let count = params[1].into_int_value();
+        let ptr_int = self.builder.build_ptr_to_int(ptr, i64t, "notify_ptr")?;
+        let count64 = self
+            .builder
+            .build_int_z_extend(count, i64t, "notify_count")?;
+        let zero = i64t.const_int(0, false);
+        let ret = self.call_i64(
+            syscall_fn,
+            &[
+                i64t.const_int(sysno, false).into(),
+                ptr_int.into(),
+                i64t.const_int(1, false).into(), // FUTEX_WAKE
+                count64.into(),
+                zero.into(),
+                zero.into(),
+                zero.into(),
+            ],
+            "futex_wake",
+        )?;
+        let is_neg = self.builder.build_int_compare(
+            IntPredicate::SLT,
+            ret,
+            zero,
+            "notify_neg",
+        )?;
+        let ret32 = self.builder.build_int_truncate(ret, i32t, "notify_ret32")?;
+        let out = self
+            .builder
+            .build_select(
+                is_neg,
+                i32t.const_int(0, false),
+                ret32,
+                "notify_out",
+            )?
+            .into_int_value();
+        self.builder.build_return(Some(&out))?;
+        Ok(())
+    }
+    fn do_atomic_notify(&mut self, st: &mut FnState<'ctx>, memarg: &wasmparser::MemArg) -> LResult<()> {
+        let mem = self.memarg_index(memarg)?;
+        let count = self.pop_ty(st, WTy::I32);
+        let addr = self.mem_addr_pop(st, mem);
+        let ptr = self.mem_ptr(st, mem, addr, memarg.offset, 4)?;
+        let helper_name = format!("{}$atomic_notify", self.prefix());
+        if let Some(helper) = self.module.get_function(&helper_name) {
+            let res = self.call_i32(helper, &[ptr.into(), count.into()], "notify_call")?;
+            self.push(st, res.into());
+        } else {
+            // Non-Linux/unsupported target fallback: deterministic sequential
+            // semantics with no sleepers to wake.
+            self.push(st, self.i32t().const_int(0, false).into());
+        }
+        Ok(())
+    }
+    fn do_atomic_wait(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        memarg: &wasmparser::MemArg,
+        is64: bool,
+    ) -> LResult<()> {
+        let mem = self.memarg_index(memarg)?;
+        let timeout = self.pop_ty(st, WTy::I64);
+        let expected = as_int(self.pop_ty(st, if is64 { WTy::I64 } else { WTy::I32 }));
+        let addr = self.mem_addr_pop(st, mem);
+        let width = if is64 { 8 } else { 4 };
+        let ptr = self.mem_ptr(st, mem, addr, memarg.offset, width)?;
+        let helper_name = format!(
+            "{}$atomic_wait{}",
+            self.prefix(),
+            if is64 { 64 } else { 32 }
+        );
+        if let Some(helper) = self.module.get_function(&helper_name) {
+            let expected64 = if is64 {
+                expected
+            } else {
+                self.builder
+                    .build_int_z_extend(expected, self.i64t(), "wait_exp64")?
+            };
+            let res = self.call_i32(
+                helper,
+                &[ptr.into(), expected64.into(), timeout.into()],
+                "wait_call",
+            )?;
+            self.push(st, res.into());
+            return Ok(());
+        }
+        // Fallback for targets without the futex helper: atomic load, then
+        // deterministic not-equal/timed-out result without sleeping.
+        let load_ty = if is64 { self.i64t() } else { self.i32t() };
+        let cur = self.builder.build_load(load_ty, ptr, "wait_cur")?.into_int_value();
+        let inst = cur
+            .as_instruction_value()
+            .ok_or_else(|| LowerError::lower("atomic wait load did not yield an instruction"))?;
+        self.mark_atomic_instruction(inst, width)?;
+        let ne = self
+            .builder
+            .build_int_compare(IntPredicate::NE, cur, expected, "wait_ne")?;
+        let res = self.builder.build_select(
+            ne,
+            self.i32t().const_int(1, false),
+            self.i32t().const_int(2, false),
+            "wait_res",
+        )?;
+        self.push(st, res.into_int_value().into());
+        Ok(())
+    }
+    fn do_atomic_load(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        memarg: &wasmparser::MemArg,
+        result_ty: WTy,
+        bytes: u64,
+    ) -> LResult<()> {
+        let mem = self.memarg_index(memarg)?;
+        let addr = self.mem_addr_pop(st, mem);
+        let ptr = self.mem_ptr(st, mem, addr, memarg.offset, bytes)?;
+        let lt = self.atomic_load_ty(bytes);
+        let old = self.builder.build_load(lt, ptr, "aload")?.into_int_value();
+        let inst = old
+            .as_instruction_value()
+            .ok_or_else(|| LowerError::lower("atomic load did not yield an instruction"))?;
+        self.mark_atomic_instruction(inst, bytes)?;
+        let out = self.atomic_old_extended(old, result_ty)?;
+        self.push(st, out.into());
+        Ok(())
+    }
+    fn do_atomic_store(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        memarg: &wasmparser::MemArg,
+        val_ty: WTy,
+        bytes: u64,
+    ) -> LResult<()> {
+        let mem = self.memarg_index(memarg)?;
+        let v = as_int(self.pop_ty(st, val_ty));
+        let addr = self.mem_addr_pop(st, mem);
+        let ptr = self.mem_ptr(st, mem, addr, memarg.offset, bytes)?;
+        let lt = self.atomic_load_ty(bytes);
+        let stored = if v.get_type().get_bit_width() > lt.get_bit_width() {
+            self.builder.build_int_truncate(v, lt, "astore_tr")?
+        } else {
+            v
+        };
+        let inst = self.builder.build_store(ptr, stored)?;
+        self.mark_atomic_instruction(inst, bytes)?;
+        Ok(())
+    }
+    fn do_atomic_rmw(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        memarg: &wasmparser::MemArg,
+        result_ty: WTy,
+        bytes: u64,
+        op: AtomicRmw,
+    ) -> LResult<()> {
+        let mem = self.memarg_index(memarg)?;
+        let val = as_int(self.pop_ty(st, result_ty));
+        let addr = self.mem_addr_pop(st, mem);
+        let ptr = self.mem_ptr(st, mem, addr, memarg.offset, bytes)?;
+        let lt = self.atomic_load_ty(bytes);
+        let v = if val.get_type().get_bit_width() > lt.get_bit_width() {
+            self.builder.build_int_truncate(val, lt, "armw_v")?
+        } else {
+            val
+        };
+        let binop = match op {
+            AtomicRmw::Add => AtomicRMWBinOp::Add,
+            AtomicRmw::Sub => AtomicRMWBinOp::Sub,
+            AtomicRmw::And => AtomicRMWBinOp::And,
+            AtomicRmw::Or => AtomicRMWBinOp::Or,
+            AtomicRmw::Xor => AtomicRMWBinOp::Xor,
+            AtomicRmw::Xchg => AtomicRMWBinOp::Xchg,
+        };
+        let old = self
+            .builder
+            .build_atomicrmw(binop, ptr, v, AtomicOrdering::SequentiallyConsistent)?;
+        let out = self.atomic_old_extended(old, result_ty)?;
+        self.push(st, out.into());
+        Ok(())
+    }
+    fn do_atomic_cmpxchg(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        memarg: &wasmparser::MemArg,
+        result_ty: WTy,
+        bytes: u64,
+    ) -> LResult<()> {
+        let mem = self.memarg_index(memarg)?;
+        let replacement = as_int(self.pop_ty(st, result_ty));
+        let expected = as_int(self.pop_ty(st, result_ty));
+        let addr = self.mem_addr_pop(st, mem);
+        let ptr = self.mem_ptr(st, mem, addr, memarg.offset, bytes)?;
+        let lt = self.atomic_load_ty(bytes);
+        let trunc = |b: &Self, v: IntValue<'ctx>, name: &str| -> LResult<IntValue<'ctx>> {
+            if v.get_type().get_bit_width() > lt.get_bit_width() {
+                Ok(b.builder.build_int_truncate(v, lt, name)?)
+            } else {
+                Ok(v)
+            }
+        };
+        let exp_t = trunc(self, expected, "acmp_exp")?;
+        let rep_t = trunc(self, replacement, "acmp_rep")?;
+        let res = self.builder.build_cmpxchg(
+            ptr,
+            exp_t,
+            rep_t,
+            AtomicOrdering::SequentiallyConsistent,
+            AtomicOrdering::SequentiallyConsistent,
+        )?;
+        let old = self
+            .builder
+            .build_extract_value(res, 0, "acmp_old")?
+            .into_int_value();
+        let old_z = self.atomic_old_extended(old, result_ty)?;
+        self.push(st, old_z.into());
+        Ok(())
+    }
     fn do_load(
         &mut self,
         st: &mut FnState<'ctx>,
@@ -4832,9 +6699,10 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         bytes: u64,
         extend_signed: Option<bool>,
     ) -> LResult<()> {
-        let offset = self.check_memarg(memarg)?;
-        let addr = as_int(self.pop_ty(st, WTy::I32));
-        let ptr = self.mem_ptr(st, addr, offset, bytes)?;
+        let mem = self.memarg_index(memarg)?;
+        let offset = memarg.offset;
+        let addr = self.mem_addr_pop(st, mem);
+        let ptr = self.mem_ptr(st, mem, addr, offset, bytes)?;
         let loaded = self.builder.build_load(load_ty, ptr, "load")?;
         let v = match extend_signed {
             None => loaded,
@@ -4858,10 +6726,11 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         val_ty: WTy,
         bytes: u64,
     ) -> LResult<()> {
-        let offset = self.check_memarg(memarg)?;
+        let mem = self.memarg_index(memarg)?;
+        let offset = memarg.offset;
         let v = self.pop_ty(st, val_ty);
-        let addr = as_int(self.pop_ty(st, WTy::I32));
-        let ptr = self.mem_ptr(st, addr, offset, bytes)?;
+        let addr = self.mem_addr_pop(st, mem);
+        let ptr = self.mem_ptr(st, mem, addr, offset, bytes)?;
         let stored = match val_ty {
             WTy::I32 | WTy::I64 => {
                 let iv = as_int(v);
@@ -4892,12 +6761,8 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         limit: IntValue<'ctx>,
         code: i32,
     ) -> LResult<()> {
-        let s64 = self
-            .builder
-            .build_int_z_extend_or_bit_cast(start, self.i64t(), "rc_s")?;
-        let l64 = self
-            .builder
-            .build_int_z_extend_or_bit_cast(len, self.i64t(), "rc_l")?;
+        let s64 = self.to_i64(start)?;
+        let l64 = self.to_i64(len)?;
         let end = self.builder.build_int_add(s64, l64, "rc_end")?;
         let ok = self
             .builder
@@ -4929,6 +6794,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         let n_imp = self.info.imports.len() as u32;
         if funcidx >= n_imp {
             self.check_trap_propagate(st)?;
+            self.check_exception_propagate(st)?;
         }
         let mut out = Vec::new();
         if !sig.results.is_empty() {
@@ -4993,7 +6859,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                     let (count, ty) = lr
                         .read()
                         .map_err(|e| LowerError::validate(format!("locals: {e}")))?;
-                    let wt = val_ty_of(ty);
+                    let wt = val_ty_with(ty, &self.info.types);
                     if wt == WTy::Unsupported {
                         return type_err(
                             "lower",
@@ -5033,6 +6899,12 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                     else_block: None,
                     entry_block: entry,
                     start_values: Vec::new(),
+                    handler_bb: None,
+            delegate_bb: None,
+                    catches: Vec::new(),
+                    in_catch: false,
+                    caught_save: None,
+                    tt_catches: Vec::new(),
                 }],
                 locals,
                 locals_tys,
@@ -5083,6 +6955,41 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 let (p, r) = self.resolve_blockty(*blockty)?;
                 return self.enter_if(st, p, r);
             }
+            Op::Try { blockty } => {
+                let (p, r) = self.resolve_blockty(*blockty)?;
+                return self.enter_try(st, p, r);
+            }
+            Op::TryTable { try_table } => {
+                let (p, r) = self.resolve_blockty(try_table.ty)?;
+                let mut catches = Vec::with_capacity(try_table.catches.len());
+                for c in &try_table.catches {
+                    catches.push(match *c {
+                        wasmparser::Catch::One { tag, label } => TtCatch {
+                            tag: Some(tag),
+                            label,
+                            is_ref: false,
+                        },
+                        wasmparser::Catch::OneRef { tag, label } => TtCatch {
+                            tag: Some(tag),
+                            label,
+                            is_ref: true,
+                        },
+                        wasmparser::Catch::All { label } => TtCatch {
+                            tag: None,
+                            label,
+                            is_ref: false,
+                        },
+                        wasmparser::Catch::AllRef { label } => TtCatch {
+                            tag: None,
+                            label,
+                            is_ref: true,
+                        },
+                    });
+                }
+                return self.enter_try_table(st, p, r, catches);
+            }
+            Op::Catch { tag_index } => return self.do_catch(st, Some(*tag_index)),
+            Op::CatchAll => return self.do_catch(st, None),
             Op::Else => return self.do_else(st),
             Op::End => return self.close_frame(st),
             Op::Br { relative_depth } => return self.do_br(st, *relative_depth, None),
@@ -5109,6 +7016,60 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         }
         self.ensure_block(st);
         match op {
+            Op::Throw { tag_index } => {
+                let sig_idx = *self.info.tags.get(tag_index as usize).ok_or_else(|| {
+                    LowerError::validate(format!("throw of unknown tag {tag_index}"))
+                })?;
+                let sig = self.sig_of(sig_idx)?.clone();
+                if !sig.results.is_empty() {
+                    return type_err("lower", "exception tag with results is invalid");
+                }
+                let args = self.pop_n(st, &sig.params);
+                self.exc_store(tag_index, &args)?;
+                let target = self.exc_target_bb(st);
+                self.builder.build_unconditional_branch(target)?;
+                st.terminated = true;
+                let top = st.frames.len() - 1;
+                self.mark_dead(st, top);
+                Ok(())
+            }
+            Op::Rethrow { relative_depth } => {
+                let len = st.frames.len();
+                let depth = relative_depth as usize;
+                if depth >= len {
+                    return type_err(
+                        "validate",
+                        format!("rethrow depth {relative_depth} out of range"),
+                    );
+                }
+                let tf = len - 1 - depth;
+                let saved = st.frames[tf].caught_save.ok_or_else(|| {
+                    LowerError::validate(format!(
+                        "rethrow depth {relative_depth} does not target a catch block"
+                    ))
+                })?;
+                self.exc_restore_caught(saved)?;
+                let target = self.exc_target_below(st, tf);
+                self.builder.build_unconditional_branch(target)?;
+                st.terminated = true;
+                let top = st.frames.len() - 1;
+                self.mark_dead(st, top);
+                Ok(())
+            }
+            Op::Delegate { relative_depth } => return self.do_delegate(st, relative_depth),
+            Op::ThrowRef => {
+                let rec = self.pop_ty(st, WTy::ExnRef).into_pointer_value();
+                let is_null = self.builder.build_is_null(rec, "exn_is_null")?;
+                let not_null = self.builder.build_not(is_null, "exn_not_null")?;
+                self.branch_or_trap(st, not_null, TRAP_NULL_EXN)?;
+                self.exc_record_load(rec)?;
+                let target = self.exc_target_bb(st);
+                self.builder.build_unconditional_branch(target)?;
+                st.terminated = true;
+                let top = st.frames.len() - 1;
+                self.mark_dead(st, top);
+                Ok(())
+            }
             Op::Nop => Ok(()),
             Op::Drop => {
                 let _ = st.stack.pop();
@@ -5192,25 +7153,760 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 }
                 Ok(())
             }
+            Op::ReturnCall { function_index } => {
+                // Tail call: call, push results, then branch to the function
+                // result frame. Semantics are those of a normal call + return.
+                let sig = self.func_sig_of(function_index)?;
+                let args = self.pop_n(st, &sig.params);
+                let outs = self.call_guest(st, function_index, args, &sig)?;
+                for v in outs {
+                    self.push(st, v);
+                }
+                let depth = (st.frames.len() - 1) as u32;
+                self.do_br(st, depth, None)
+            }
+            Op::ReturnCallIndirect {
+                type_index,
+                table_index,
+            } => {
+                self.do_call_indirect(st, type_index, table_index)?;
+                let depth = (st.frames.len() - 1) as u32;
+                self.do_br(st, depth, None)
+            }
             Op::CallIndirect {
                 type_index,
                 table_index,
             } => self.do_call_indirect(st, type_index, table_index),
-            Op::RefNull { hty } => {
-                if hty != wasmparser::HeapType::FUNC {
-                    return type_err("lower", "ref.null of a non-funcref heap type");
+            Op::CallRef { type_index } => self.do_call_ref(st, type_index),
+            Op::ReturnCallRef { type_index } => {
+                self.do_call_ref(st, type_index)?;
+                let depth = (st.frames.len() - 1) as u32;
+                self.do_br(st, depth, None)
+            }
+            Op::RefAsNonNull => {
+                let v = st
+                    .stack
+                    .pop()
+                    .ok_or_else(|| LowerError::lower("ref.as_non_null on empty stack"))?;
+                let is_null = self.build_ref_is_null(v)?;
+                let not_null = self.builder.build_not(is_null, "nonnull")?;
+                self.branch_or_trap(st, not_null, TRAP_NULL_REF)?;
+                self.push(st, v);
+                Ok(())
+            }
+            Op::BrOnNull { relative_depth } => {
+                let v = st
+                    .stack
+                    .pop()
+                    .ok_or_else(|| LowerError::lower("br_on_null on empty stack"))?;
+                let len = st.frames.len();
+                let depth = relative_depth as usize;
+                if depth >= len {
+                    return type_err("validate", format!("br_on_null depth {relative_depth} out of range"));
                 }
-                self.push(st, self.i32t().const_int(u32::MAX as u64, false).into());
+                let tf = len - 1 - depth;
+                let label_tys = st.frames[tf].label_tys().to_vec();
+                let label_block = st.frames[tf].label_block;
+                let vals = self.peek_n(st, &label_tys);
+                let is_null = self.build_ref_is_null(v)?;
+                let fall = st.new_bb(self.ctx, "bronnull_fall");
+                let pred = st.cur_bb;
+                st.frames[tf].label_edges.push((vals, pred));
+                self.builder
+                    .build_conditional_branch(is_null, label_block, fall)?;
+                st.terminated = true;
+                self.pos(st, fall);
+                self.push(st, v);
+                Ok(())
+            }
+            Op::BrOnNonNull { relative_depth } => {
+                let v = st
+                    .stack
+                    .pop()
+                    .ok_or_else(|| LowerError::lower("br_on_non_null on empty stack"))?;
+                let len = st.frames.len();
+                let depth = relative_depth as usize;
+                if depth >= len {
+                    return type_err(
+                        "validate",
+                        format!("br_on_non_null depth {relative_depth} out of range"),
+                    );
+                }
+                let tf = len - 1 - depth;
+                let label_tys = st.frames[tf].label_tys().to_vec();
+                if label_tys.is_empty() {
+                    return type_err("validate", "br_on_non_null target has no label types");
+                }
+                let label_block = st.frames[tf].label_block;
+                let below = self.peek_n(st, &label_tys[..label_tys.len() - 1]);
+                let mut vals = below;
+                vals.push(v);
+                let is_null = self.build_ref_is_null(v)?;
+                let not_null = self.builder.build_not(is_null, "nonnull_br")?;
+                let fall = st.new_bb(self.ctx, "bronnonnull_fall");
+                let pred = st.cur_bb;
+                st.frames[tf].label_edges.push((vals, pred));
+                self.builder
+                    .build_conditional_branch(not_null, label_block, fall)?;
+                st.terminated = true;
+                self.pos(st, fall);
+                Ok(())
+            }
+            Op::RefEq => {
+                let b = self.pop_ty(st, WTy::GcRef).into_pointer_value();
+                let a = self.pop_ty(st, WTy::GcRef).into_pointer_value();
+                let eq = self.builder.build_int_compare(
+                    IntPredicate::EQ,
+                    self.builder.build_ptr_to_int(a, self.i64t(), "req_a")?,
+                    self.builder.build_ptr_to_int(b, self.i64t(), "req_b")?,
+                    "req_eq",
+                )?;
+                let out = self.i1_to_i32(eq)?;
+                self.push(st, out.into());
+                Ok(())
+            }
+            Op::AnyConvertExtern | Op::ExternConvertAny => Ok(()),
+            Op::RefI31 => {
+                let v = as_int(self.pop_ty(st, WTy::I32));
+                let masked = self.builder.build_and(
+                    v,
+                    self.i32t().const_int(0x7fff_ffff, false),
+                    "i31_mask",
+                )?;
+                let wide = self
+                    .builder
+                    .build_int_z_extend(masked, self.i64t(), "i31_wide")?;
+                let sh = self.builder.build_left_shift(
+                    wide,
+                    self.i64t().const_int(1, false),
+                    "i31_sh",
+                )?;
+                let tagged = self.builder.build_or(
+                    sh,
+                    self.i64t().const_int(1, false),
+                    "i31_tag",
+                )?;
+                let p = self
+                    .builder
+                    .build_int_to_ptr(tagged, self.i8pt(), "i31_ptr")?;
+                self.push(st, p.into());
+                Ok(())
+            }
+            Op::I31GetS | Op::I31GetU => {
+                let signed = matches!(op, Op::I31GetS);
+                let p = self.pop_ty(st, WTy::GcRef).into_pointer_value();
+                let bits = self.builder.build_ptr_to_int(p, self.i64t(), "i31_bits")?;
+                let val64 = self.builder.build_right_shift(
+                    bits,
+                    self.i64t().const_int(1, false),
+                    false,
+                    "i31_val64",
+                )?;
+                let v = self
+                    .builder
+                    .build_int_truncate(val64, self.i32t(), "i31_v")?;
+                let out = if signed {
+                    let sh = self.builder.build_left_shift(
+                        v,
+                        self.i32t().const_int(1, false),
+                        "i31_sl",
+                    )?;
+                    self.builder.build_right_shift(
+                        sh,
+                        self.i32t().const_int(1, false),
+                        true,
+                        "i31_sar",
+                    )?
+                } else {
+                    v
+                };
+                self.push(st, out.into());
+                Ok(())
+            }
+            Op::StructNew { struct_type_index } => {
+                let s = self.struct_def(struct_type_index)?;
+                let tys: Vec<WTy> = s.fields.iter().map(|f| f.ty).collect();
+                let vals = self.pop_n(st, &tys);
+                let obj = self.gc_alloc(
+                    st,
+                    self.i64t().const_int(s.size as u64, false),
+                )?;
+                self.gc_store_header(obj, struct_type_index, None)?;
+                for (i, f) in s.fields.iter().enumerate() {
+                    let fp = self.gc_gep_const(obj, f.offset)?;
+                    self.gc_store_field(fp, f, vals[i])?;
+                }
+                self.push(st, obj.into());
+                Ok(())
+            }
+            Op::StructNewDefault { struct_type_index } => {
+                let s = self.struct_def(struct_type_index)?;
+                let obj = self.gc_alloc(
+                    st,
+                    self.i64t().const_int(s.size as u64, false),
+                )?;
+                self.gc_store_header(obj, struct_type_index, None)?;
+                for f in s.fields.iter() {
+                    let fp = self.gc_gep_const(obj, f.offset)?;
+                    let z = zero_val(self.ctx, f.ty);
+                    self.gc_store_field(fp, f, z)?;
+                }
+                self.push(st, obj.into());
+                Ok(())
+            }
+            Op::StructGet { struct_type_index, field_index }
+            | Op::StructGetS { struct_type_index, field_index }
+            | Op::StructGetU { struct_type_index, field_index } => {
+                let signed = match op {
+                    Op::StructGetS { .. } => Some(true),
+                    Op::StructGetU { .. } => Some(false),
+                    _ => None,
+                };
+                let s = self.struct_def(struct_type_index)?;
+                let f = s
+                    .fields
+                    .get(field_index as usize)
+                    .cloned()
+                    .ok_or_else(|| LowerError::validate("struct field index out of range"))?;
+                let obj = self.pop_ty(st, WTy::GcRef).into_pointer_value();
+                self.gc_check_non_null(st, obj)?;
+                let fp = self.gc_gep_const(obj, f.offset)?;
+                let v = self.gc_load_field(fp, &f, signed)?;
+                self.push(st, v);
+                Ok(())
+            }
+            Op::StructSet { struct_type_index, field_index } => {
+                let s = self.struct_def(struct_type_index)?;
+                let f = s
+                    .fields
+                    .get(field_index as usize)
+                    .cloned()
+                    .ok_or_else(|| LowerError::validate("struct field index out of range"))?;
+                let v = self.pop_ty(st, f.ty);
+                let obj = self.pop_ty(st, WTy::GcRef).into_pointer_value();
+                self.gc_check_non_null(st, obj)?;
+                let fp = self.gc_gep_const(obj, f.offset)?;
+                self.gc_store_field(fp, &f, v)?;
+                Ok(())
+            }
+            Op::ArrayNew { array_type_index } => {
+                let a = self.array_def(array_type_index)?;
+                let len = as_int(self.pop_ty(st, WTy::I32));
+                let val = self.pop_ty(st, a.elem.ty);
+                let len64 = self.to_i64(len)?;
+                let bytes = self.builder.build_int_mul(
+                    len64,
+                    self.i64t().const_int(a.elem.size as u64, false),
+                    "an_bytes",
+                )?;
+                let total = self.builder.build_int_add(
+                    bytes,
+                    self.i64t().const_int(a.data_off as u64, false),
+                    "an_total",
+                )?;
+                let obj = self.gc_alloc(st, total)?;
+                self.gc_store_header(obj, array_type_index, Some(len))?;
+                let i_slot = self.builder.build_alloca(self.i32t(), "an_i")?;
+                self.builder.build_store(i_slot, self.i32t().const_int(0, false))?;
+                let loop_bb = st.new_bb(self.ctx, "an_loop");
+                let body_bb = st.new_bb(self.ctx, "an_body");
+                let exit_bb = st.new_bb(self.ctx, "an_exit");
+                self.builder.build_unconditional_branch(loop_bb)?;
+                st.terminated = true;
+                self.pos(st, loop_bb);
+                let i = self
+                    .builder
+                    .build_load(self.i32t(), i_slot, "an_iv")?
+                    .into_int_value();
+                let cond = self.builder.build_int_compare(
+                    IntPredicate::ULT,
+                    i,
+                    len,
+                    "an_cond",
+                )?;
+                self.builder.build_conditional_branch(cond, body_bb, exit_bb)?;
+                st.terminated = true;
+                self.pos(st, body_bb);
+                let ep = self.gc_elem_ptr(obj, &a, i)?;
+                self.gc_store_field(ep, &a.elem, val)?;
+                let next = self.builder.build_int_add(
+                    i,
+                    self.i32t().const_int(1, false),
+                    "an_next",
+                )?;
+                self.builder.build_store(i_slot, next)?;
+                self.builder.build_unconditional_branch(loop_bb)?;
+                st.terminated = true;
+                self.pos(st, exit_bb);
+                self.push(st, obj.into());
+                Ok(())
+            }
+            Op::ArrayNewDefault { array_type_index } => {
+                let a = self.array_def(array_type_index)?;
+                let len = as_int(self.pop_ty(st, WTy::I32));
+                let len64 = self.to_i64(len)?;
+                let bytes = self.builder.build_int_mul(
+                    len64,
+                    self.i64t().const_int(a.elem.size as u64, false),
+                    "and_bytes",
+                )?;
+                let total = self.builder.build_int_add(
+                    bytes,
+                    self.i64t().const_int(a.data_off as u64, false),
+                    "and_total",
+                )?;
+                let obj = self.gc_alloc(st, total)?;
+                self.gc_store_header(obj, array_type_index, Some(len))?;
+                let dp = self.gc_gep_const(obj, a.data_off)?;
+                let memset = self.libc("memset")?;
+                self.call_ptr(
+                    memset,
+                    &[
+                        dp.into(),
+                        self.i32t().const_int(0, false).into(),
+                        bytes.into(),
+                    ],
+                    "and_zero",
+                )?;
+                self.push(st, obj.into());
+                Ok(())
+            }
+            Op::ArrayNewFixed { array_type_index, array_size } => {
+                let a = self.array_def(array_type_index)?;
+                let tys: Vec<WTy> = (0..array_size).map(|_| a.elem.ty).collect();
+                let vals = self.pop_n(st, &tys);
+                let size = a.data_off + array_size * a.elem.size;
+                let obj = self.gc_alloc(st, self.i64t().const_int(size as u64, false))?;
+                self.gc_store_header(
+                    obj,
+                    array_type_index,
+                    Some(self.i32t().const_int(array_size as u64, false)),
+                )?;
+                for (i, v) in vals.iter().enumerate() {
+                    let idx = self.i32t().const_int(i as u64, false);
+                    let ep = self.gc_elem_ptr(obj, &a, idx)?;
+                    self.gc_store_field(ep, &a.elem, *v)?;
+                }
+                self.push(st, obj.into());
+                Ok(())
+            }
+            Op::ArrayLen => {
+                let p = self.pop_ty(st, WTy::GcRef).into_pointer_value();
+                self.gc_check_non_null(st, p)?;
+                let lp = self.gc_gep_const(p, 4)?;
+                let len = self.builder.build_load(self.i32t(), lp, "alen")?;
+                self.push(st, len);
+                Ok(())
+            }
+            Op::ArrayGet { array_type_index }
+            | Op::ArrayGetS { array_type_index }
+            | Op::ArrayGetU { array_type_index } => {
+                let signed = match op {
+                    Op::ArrayGetS { .. } => Some(true),
+                    Op::ArrayGetU { .. } => Some(false),
+                    _ => None,
+                };
+                let a = self.array_def(array_type_index)?;
+                let idx = as_int(self.pop_ty(st, WTy::I32));
+                let obj = self.pop_ty(st, WTy::GcRef).into_pointer_value();
+                self.gc_check_non_null(st, obj)?;
+                let lp = self.gc_gep_const(obj, 4)?;
+                let len = self
+                    .builder
+                    .build_load(self.i32t(), lp, "ag_len")?
+                    .into_int_value();
+                let ok = self
+                    .builder
+                    .build_int_compare(IntPredicate::ULT, idx, len, "ag_ok")?;
+                self.branch_or_trap(st, ok, TRAP_OOB)?;
+                let ep = self.gc_elem_ptr(obj, &a, idx)?;
+                let v = self.gc_load_field(ep, &a.elem, signed)?;
+                self.push(st, v);
+                Ok(())
+            }
+            Op::ArraySet { array_type_index } => {
+                let a = self.array_def(array_type_index)?;
+                let val = self.pop_ty(st, a.elem.ty);
+                let idx = as_int(self.pop_ty(st, WTy::I32));
+                let obj = self.pop_ty(st, WTy::GcRef).into_pointer_value();
+                self.gc_check_non_null(st, obj)?;
+                let lp = self.gc_gep_const(obj, 4)?;
+                let len = self
+                    .builder
+                    .build_load(self.i32t(), lp, "as_len")?
+                    .into_int_value();
+                let ok = self
+                    .builder
+                    .build_int_compare(IntPredicate::ULT, idx, len, "as_ok")?;
+                self.branch_or_trap(st, ok, TRAP_OOB)?;
+                let ep = self.gc_elem_ptr(obj, &a, idx)?;
+                self.gc_store_field(ep, &a.elem, val)?;
+                Ok(())
+            }
+            Op::ArrayFill { array_type_index } => {
+                let a = self.array_def(array_type_index)?;
+                let n = as_int(self.pop_ty(st, WTy::I32));
+                let val = self.pop_ty(st, a.elem.ty);
+                let d = as_int(self.pop_ty(st, WTy::I32));
+                let obj = self.pop_ty(st, WTy::GcRef).into_pointer_value();
+                self.gc_check_non_null(st, obj)?;
+                let lp = self.gc_gep_const(obj, 4)?;
+                let len = self
+                    .builder
+                    .build_load(self.i32t(), lp, "af_len")?
+                    .into_int_value();
+                let lim = self.to_i64(len)?;
+                self.range_check_i64(st, d, n, lim, TRAP_OOB)?;
+                let end = self.builder.build_int_add(d, n, "af_end")?;
+                let i_slot = self.builder.build_alloca(self.i32t(), "af_i")?;
+                self.builder.build_store(i_slot, d)?;
+                let loop_bb = st.new_bb(self.ctx, "af_loop");
+                let body_bb = st.new_bb(self.ctx, "af_body");
+                let exit_bb = st.new_bb(self.ctx, "af_exit");
+                self.builder.build_unconditional_branch(loop_bb)?;
+                st.terminated = true;
+                self.pos(st, loop_bb);
+                let i = self
+                    .builder
+                    .build_load(self.i32t(), i_slot, "af_iv")?
+                    .into_int_value();
+                let cond = self.builder.build_int_compare(
+                    IntPredicate::ULT,
+                    i,
+                    end,
+                    "af_cond",
+                )?;
+                self.builder.build_conditional_branch(cond, body_bb, exit_bb)?;
+                st.terminated = true;
+                self.pos(st, body_bb);
+                let ep = self.gc_elem_ptr(obj, &a, i)?;
+                self.gc_store_field(ep, &a.elem, val)?;
+                let next = self.builder.build_int_add(
+                    i,
+                    self.i32t().const_int(1, false),
+                    "af_next",
+                )?;
+                self.builder.build_store(i_slot, next)?;
+                self.builder.build_unconditional_branch(loop_bb)?;
+                st.terminated = true;
+                self.pos(st, exit_bb);
+                Ok(())
+            }
+            Op::ArrayCopy { array_type_index_dst, array_type_index_src } => {
+                let ad = self.array_def(array_type_index_dst)?;
+                let asrc = self.array_def(array_type_index_src)?;
+                let n = as_int(self.pop_ty(st, WTy::I32));
+                let si = as_int(self.pop_ty(st, WTy::I32));
+                let src = self.pop_ty(st, WTy::GcRef).into_pointer_value();
+                let di = as_int(self.pop_ty(st, WTy::I32));
+                let dst = self.pop_ty(st, WTy::GcRef).into_pointer_value();
+                self.gc_check_non_null(st, dst)?;
+                self.gc_check_non_null(st, src)?;
+                let dlp = self.gc_gep_const(dst, 4)?;
+                let dlen = self
+                    .builder
+                    .build_load(self.i32t(), dlp, "ac_dlen")?
+                    .into_int_value();
+                let slp = self.gc_gep_const(src, 4)?;
+                let slen = self
+                    .builder
+                    .build_load(self.i32t(), slp, "ac_slen")?
+                    .into_int_value();
+                let dlim = self.to_i64(dlen)?;
+                let slim = self.to_i64(slen)?;
+                self.range_check_i64(st, di, n, dlim, TRAP_OOB)?;
+                self.range_check_i64(st, si, n, slim, TRAP_OOB)?;
+                let i_slot = self.builder.build_alloca(self.i32t(), "ac_i")?;
+                self.builder.build_store(i_slot, self.i32t().const_int(0, false))?;
+                let loop_bb = st.new_bb(self.ctx, "ac_loop");
+                let body_bb = st.new_bb(self.ctx, "ac_body");
+                let exit_bb = st.new_bb(self.ctx, "ac_exit");
+                self.builder.build_unconditional_branch(loop_bb)?;
+                st.terminated = true;
+                self.pos(st, loop_bb);
+                let k = self
+                    .builder
+                    .build_load(self.i32t(), i_slot, "ac_kv")?
+                    .into_int_value();
+                let cond = self.builder.build_int_compare(
+                    IntPredicate::ULT,
+                    k,
+                    n,
+                    "ac_cond",
+                )?;
+                self.builder.build_conditional_branch(cond, body_bb, exit_bb)?;
+                st.terminated = true;
+                self.pos(st, body_bb);
+                let sp = self
+                    .builder
+                    .build_int_add(si, k, "ac_sidx")?;
+                let dp = self
+                    .builder
+                    .build_int_add(di, k, "ac_didx")?;
+                let sep = self.gc_elem_ptr(src, &asrc, sp)?;
+                let v = self.gc_load_field(sep, &asrc.elem, None)?;
+                let dep = self.gc_elem_ptr(dst, &ad, dp)?;
+                self.gc_store_field(dep, &ad.elem, v)?;
+                let next = self.builder.build_int_add(
+                    k,
+                    self.i32t().const_int(1, false),
+                    "ac_next",
+                )?;
+                self.builder.build_store(i_slot, next)?;
+                self.builder.build_unconditional_branch(loop_bb)?;
+                st.terminated = true;
+                self.pos(st, exit_bb);
+                Ok(())
+            }
+            Op::ArrayNewData { array_type_index, array_data_index } => {
+                let a = self.array_def(array_type_index)?;
+                let len = as_int(self.pop_ty(st, WTy::I32));
+                let off = as_int(self.pop_ty(st, WTy::I32));
+                let seglen = self.data_seg_len(st, array_data_index as usize)?;
+                let seglim = self.to_i64(seglen)?;
+                let len64 = self.to_i64(len)?;
+                let bytes = self.builder.build_int_mul(
+                    len64,
+                    self.i64t().const_int(a.elem.size as u64, false),
+                    "and_bytes",
+                )?;
+                let off64 = self.to_i64(off)?;
+                let end = self.builder.build_int_add(off64, bytes, "and_end")?;
+                let ok = self
+                    .builder
+                    .build_int_compare(IntPredicate::ULE, end, seglim, "and_ok")?;
+                self.branch_or_trap(st, ok, TRAP_OOB)?;
+                let total = self.builder.build_int_add(
+                    bytes,
+                    self.i64t().const_int(a.data_off as u64, false),
+                    "and_tot",
+                )?;
+                let obj = self.gc_alloc(st, total)?;
+                self.gc_store_header(obj, array_type_index, Some(len))?;
+                let dp = self.gc_gep_const(obj, a.data_off)?;
+                let sb = self.data_globals[array_data_index as usize].as_pointer_value();
+                let sp = self.gc_gep_dyn(sb, off64)?;
+                let cp = self.libc("memcpy")?;
+                self.call_ptr(cp, &[dp.into(), sp.into(), bytes.into()], "and_copy")?;
+                self.push(st, obj.into());
+                Ok(())
+            }
+            Op::ArrayInitData { array_type_index, array_data_index } => {
+                let a = self.array_def(array_type_index)?;
+                let n = as_int(self.pop_ty(st, WTy::I32));
+                let so = as_int(self.pop_ty(st, WTy::I32));
+                let d = as_int(self.pop_ty(st, WTy::I32));
+                let obj = self.pop_ty(st, WTy::GcRef).into_pointer_value();
+                self.gc_check_non_null(st, obj)?;
+                let lp = self.gc_gep_const(obj, 4)?;
+                let len = self
+                    .builder
+                    .build_load(self.i32t(), lp, "aid_len")?
+                    .into_int_value();
+                let dlim = self.to_i64(len)?;
+                self.range_check_i64(st, d, n, dlim, TRAP_OOB)?;
+                let seglen = self.data_seg_len(st, array_data_index as usize)?;
+                let seglim = self.to_i64(seglen)?;
+                let n64 = self.to_i64(n)?;
+                let bytes = self.builder.build_int_mul(
+                    n64,
+                    self.i64t().const_int(a.elem.size as u64, false),
+                    "aid_bytes",
+                )?;
+                let so64 = self.to_i64(so)?;
+                let end = self.builder.build_int_add(so64, bytes, "aid_end")?;
+                let ok = self
+                    .builder
+                    .build_int_compare(IntPredicate::ULE, end, seglim, "aid_ok")?;
+                self.branch_or_trap(st, ok, TRAP_OOB)?;
+                let dp = self.gc_elem_ptr(obj, &a, d)?;
+                let sb = self.data_globals[array_data_index as usize].as_pointer_value();
+                let sp = self.gc_gep_dyn(sb, so64)?;
+                let cp = self.libc("memcpy")?;
+                self.call_ptr(cp, &[dp.into(), sp.into(), bytes.into()], "aid_copy")?;
+                Ok(())
+            }
+            Op::ArrayNewElem { array_type_index, array_elem_index } => {
+                let a = self.array_def(array_type_index)?;
+                let seg = self
+                    .info
+                    .elems
+                    .get(array_elem_index as usize)
+                    .cloned()
+                    .ok_or_else(|| LowerError::validate("array.new_elem of unknown segment"))?;
+                if seg.elem_ty != WTy::FuncRef || a.elem.ty != WTy::FuncRef {
+                    return type_err("lower", "array.new_elem supports funcref segments only");
+                }
+                let len = as_int(self.pop_ty(st, WTy::I32));
+                let off = as_int(self.pop_ty(st, WTy::I32));
+                let seglen = self.table_seg_len(st, array_elem_index as usize)?;
+                let seglim = self.to_i64(seglen)?;
+                self.range_check_i64(st, off, len, seglim, TRAP_OOB)?;
+                let len64 = self.to_i64(len)?;
+                let bytes = self.builder.build_int_mul(
+                    len64,
+                    self.i64t().const_int(4, false),
+                    "ane_bytes",
+                )?;
+                let total = self.builder.build_int_add(
+                    bytes,
+                    self.i64t().const_int(a.data_off as u64, false),
+                    "ane_tot",
+                )?;
+                let obj = self.gc_alloc(st, total)?;
+                self.gc_store_header(obj, array_type_index, Some(len))?;
+                let dp = self.gc_gep_const(obj, a.data_off)?;
+                let sb = self.elem_globals[array_elem_index as usize].0.as_pointer_value();
+                let off64 = self.to_i64(off)?;
+                let eff = self.builder.build_int_mul(
+                    off64,
+                    self.i64t().const_int(4, false),
+                    "ane_off",
+                )?;
+                let sp = self.gc_gep_dyn(sb, eff)?;
+                let cp = self.libc("memcpy")?;
+                self.call_ptr(cp, &[dp.into(), sp.into(), bytes.into()], "ane_copy")?;
+                self.push(st, obj.into());
+                Ok(())
+            }
+            Op::ArrayInitElem { array_type_index, array_elem_index } => {
+                let a = self.array_def(array_type_index)?;
+                let seg = self
+                    .info
+                    .elems
+                    .get(array_elem_index as usize)
+                    .cloned()
+                    .ok_or_else(|| LowerError::validate("array.init_elem of unknown segment"))?;
+                if seg.elem_ty != WTy::FuncRef || a.elem.ty != WTy::FuncRef {
+                    return type_err("lower", "array.init_elem supports funcref segments only");
+                }
+                let n = as_int(self.pop_ty(st, WTy::I32));
+                let so = as_int(self.pop_ty(st, WTy::I32));
+                let d = as_int(self.pop_ty(st, WTy::I32));
+                let obj = self.pop_ty(st, WTy::GcRef).into_pointer_value();
+                self.gc_check_non_null(st, obj)?;
+                let lp = self.gc_gep_const(obj, 4)?;
+                let len = self
+                    .builder
+                    .build_load(self.i32t(), lp, "aie_len")?
+                    .into_int_value();
+                let dlim = self.to_i64(len)?;
+                self.range_check_i64(st, d, n, dlim, TRAP_OOB)?;
+                let seglen = self.table_seg_len(st, array_elem_index as usize)?;
+                let seglim = self.to_i64(seglen)?;
+                self.range_check_i64(st, so, n, seglim, TRAP_OOB)?;
+                let n64 = self.to_i64(n)?;
+                let bytes = self.builder.build_int_mul(
+                    n64,
+                    self.i64t().const_int(4, false),
+                    "aie_bytes",
+                )?;
+                let dp = self.gc_elem_ptr(obj, &a, d)?;
+                let sb = self.elem_globals[array_elem_index as usize].0.as_pointer_value();
+                let so64 = self.to_i64(so)?;
+                let eff = self.builder.build_int_mul(
+                    so64,
+                    self.i64t().const_int(4, false),
+                    "aie_off",
+                )?;
+                let sp = self.gc_gep_dyn(sb, eff)?;
+                let cp = self.libc("memcpy")?;
+                self.call_ptr(cp, &[dp.into(), sp.into(), bytes.into()], "aie_copy")?;
+                Ok(())
+            }
+            Op::RefTestNonNull { hty } | Op::RefTestNullable { hty } => {
+                let nullable = matches!(op, Op::RefTestNullable { .. });
+                let v = st
+                    .stack
+                    .pop()
+                    .ok_or_else(|| LowerError::lower("ref.test on empty stack"))?;
+                let m = self.gc_ref_matches(v, hty, nullable)?;
+                let out = self.i1_to_i32(m)?;
+                self.push(st, out.into());
+                Ok(())
+            }
+            Op::RefCastNonNull { hty } | Op::RefCastNullable { hty } => {
+                let nullable = matches!(op, Op::RefCastNullable { .. });
+                let v = st
+                    .stack
+                    .pop()
+                    .ok_or_else(|| LowerError::lower("ref.cast on empty stack"))?;
+                let m = self.gc_ref_matches(v, hty, nullable)?;
+                self.branch_or_trap(st, m, TRAP_CAST)?;
+                self.push(st, v);
+                Ok(())
+            }
+            Op::BrOnCast { relative_depth, to_ref_type, .. }
+            | Op::BrOnCastFail { relative_depth, to_ref_type, .. } => {
+                let fail = matches!(op, Op::BrOnCastFail { .. });
+                let v = st
+                    .stack
+                    .pop()
+                    .ok_or_else(|| LowerError::lower("br_on_cast on empty stack"))?;
+                let len = st.frames.len();
+                let depth = relative_depth as usize;
+                if depth >= len {
+                    return type_err("validate", "br_on_cast depth out of range");
+                }
+                let tf = len - 1 - depth;
+                let label_tys = st.frames[tf].label_tys().to_vec();
+                if label_tys.is_empty() {
+                    return type_err("validate", "br_on_cast target has no label types");
+                }
+                let label_block = st.frames[tf].label_block;
+                let below = self.peek_n(st, &label_tys[..label_tys.len() - 1]);
+                let mut vals = below;
+                vals.push(v);
+                let m = self
+                    .gc_ref_matches(v, to_ref_type.heap_type(), to_ref_type.is_nullable())?;
+                let cond = if fail {
+                    self.builder.build_not(m, "bcf_not")?
+                } else {
+                    m
+                };
+                let fall = st.new_bb(self.ctx, "broncast_fall");
+                let pred = st.cur_bb;
+                st.frames[tf].label_edges.push((vals, pred));
+                self.builder
+                    .build_conditional_branch(cond, label_block, fall)?;
+                st.terminated = true;
+                self.pos(st, fall);
+                self.push(st, v);
+                Ok(())
+            }
+            Op::RefNull { hty } => {
+                let tags = tags_of(&self.info.types);
+                let wty = heap_wty_from_tags(hty, 0, &tags)?;
+                match wty {
+                    WTy::FuncRef => self.push(
+                        st,
+                        self.i32t().const_int(u32::MAX as u64, false).into(),
+                    ),
+                    WTy::GcRef | WTy::ExnRef => {
+                        self.push(st, self.i8pt().const_null().into())
+                    }
+                    _ => return type_err("lower", "ref.null of an unsupported heap type"),
+                }
                 Ok(())
             }
             Op::RefIsNull => {
-                let v = as_int(self.pop_ty(st, WTy::FuncRef));
-                let is_null = self.builder.build_int_compare(
-                    IntPredicate::EQ,
-                    v,
-                    self.i32t().const_int(u32::MAX as u64, false),
-                    "refnull",
-                )?;
+                // The stack value type is not known from the opcode alone;
+                // check the LLVM type to pick scalar vs pointer null.
+                let top = 
+                    *st.stack.last().ok_or_else(|| LowerError::lower("ref.is_null on empty stack"))?;
+                let is_null = match top {
+                    BasicValueEnum::IntValue(v) => self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        v,
+                        self.i32t().const_int(u32::MAX as u64, false),
+                        "refnull",
+                    )?,
+                    BasicValueEnum::PointerValue(v) => {
+                        self.builder.build_is_null(v, "refnullp")?
+                    }
+                    _ => return type_err("lower", "ref.is_null on a non-reference value"),
+                };
+                st.stack.pop();
                 let out = self
                     .builder
                     .build_int_z_extend(is_null, self.i32t(), "refnull32")?;
@@ -5224,31 +7920,114 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 );
                 Ok(())
             }
-            Op::MemorySize { mem } => {
-                if mem != 0 {
-                    return type_err(
-                        "validate",
-                        "multi-memory is unsupported in the wasm-aot lane",
-                    );
-                }
-                let v = self.load_global_i32(
-                    self.mem_pages
-                        .ok_or_else(|| LowerError::validate("memory.size with no memory"))?,
+            Op::AtomicFence { .. } => {
+                self.builder.build_fence(
+                    AtomicOrdering::SequentiallyConsistent,
+                    false,
+                    "atomic_fence",
                 )?;
+                Ok(())
+            }
+            Op::MemoryAtomicNotify { memarg } => self.do_atomic_notify(st, &memarg),
+            Op::MemoryAtomicWait32 { memarg } => self.do_atomic_wait(st, &memarg, false),
+            Op::MemoryAtomicWait64 { memarg } => self.do_atomic_wait(st, &memarg, true),
+            Op::I32AtomicLoad { memarg } => self.do_atomic_load(st, &memarg, WTy::I32, 4),
+            Op::I32AtomicLoad8U { memarg } => self.do_atomic_load(st, &memarg, WTy::I32, 1),
+            Op::I32AtomicLoad16U { memarg } => self.do_atomic_load(st, &memarg, WTy::I32, 2),
+            Op::I64AtomicLoad { memarg } => self.do_atomic_load(st, &memarg, WTy::I64, 8),
+            Op::I64AtomicLoad8U { memarg } => self.do_atomic_load(st, &memarg, WTy::I64, 1),
+            Op::I64AtomicLoad16U { memarg } => self.do_atomic_load(st, &memarg, WTy::I64, 2),
+            Op::I64AtomicLoad32U { memarg } => self.do_atomic_load(st, &memarg, WTy::I64, 4),
+            Op::I32AtomicStore { memarg } => self.do_atomic_store(st, &memarg, WTy::I32, 4),
+            Op::I32AtomicStore8 { memarg } => self.do_atomic_store(st, &memarg, WTy::I32, 1),
+            Op::I32AtomicStore16 { memarg } => self.do_atomic_store(st, &memarg, WTy::I32, 2),
+            Op::I64AtomicStore { memarg } => self.do_atomic_store(st, &memarg, WTy::I64, 8),
+            Op::I64AtomicStore8 { memarg } => self.do_atomic_store(st, &memarg, WTy::I64, 1),
+            Op::I64AtomicStore16 { memarg } => self.do_atomic_store(st, &memarg, WTy::I64, 2),
+            Op::I64AtomicStore32 { memarg } => self.do_atomic_store(st, &memarg, WTy::I64, 4),
+            Op::I32AtomicRmwAdd { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 4, AtomicRmw::Add),
+            Op::I64AtomicRmwAdd { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 8, AtomicRmw::Add),
+            Op::I32AtomicRmw8AddU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 1, AtomicRmw::Add),
+            Op::I32AtomicRmw16AddU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 2, AtomicRmw::Add),
+            Op::I64AtomicRmw8AddU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 1, AtomicRmw::Add),
+            Op::I64AtomicRmw16AddU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 2, AtomicRmw::Add),
+            Op::I64AtomicRmw32AddU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 4, AtomicRmw::Add),
+            Op::I32AtomicRmwSub { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 4, AtomicRmw::Sub),
+            Op::I64AtomicRmwSub { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 8, AtomicRmw::Sub),
+            Op::I32AtomicRmw8SubU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 1, AtomicRmw::Sub),
+            Op::I32AtomicRmw16SubU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 2, AtomicRmw::Sub),
+            Op::I64AtomicRmw8SubU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 1, AtomicRmw::Sub),
+            Op::I64AtomicRmw16SubU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 2, AtomicRmw::Sub),
+            Op::I64AtomicRmw32SubU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 4, AtomicRmw::Sub),
+            Op::I32AtomicRmwAnd { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 4, AtomicRmw::And),
+            Op::I64AtomicRmwAnd { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 8, AtomicRmw::And),
+            Op::I32AtomicRmw8AndU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 1, AtomicRmw::And),
+            Op::I32AtomicRmw16AndU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 2, AtomicRmw::And),
+            Op::I64AtomicRmw8AndU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 1, AtomicRmw::And),
+            Op::I64AtomicRmw16AndU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 2, AtomicRmw::And),
+            Op::I64AtomicRmw32AndU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 4, AtomicRmw::And),
+            Op::I32AtomicRmwOr { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 4, AtomicRmw::Or),
+            Op::I64AtomicRmwOr { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 8, AtomicRmw::Or),
+            Op::I32AtomicRmw8OrU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 1, AtomicRmw::Or),
+            Op::I32AtomicRmw16OrU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 2, AtomicRmw::Or),
+            Op::I64AtomicRmw8OrU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 1, AtomicRmw::Or),
+            Op::I64AtomicRmw16OrU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 2, AtomicRmw::Or),
+            Op::I64AtomicRmw32OrU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 4, AtomicRmw::Or),
+            Op::I32AtomicRmwXor { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 4, AtomicRmw::Xor),
+            Op::I64AtomicRmwXor { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 8, AtomicRmw::Xor),
+            Op::I32AtomicRmw8XorU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 1, AtomicRmw::Xor),
+            Op::I32AtomicRmw16XorU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 2, AtomicRmw::Xor),
+            Op::I64AtomicRmw8XorU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 1, AtomicRmw::Xor),
+            Op::I64AtomicRmw16XorU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 2, AtomicRmw::Xor),
+            Op::I64AtomicRmw32XorU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 4, AtomicRmw::Xor),
+            Op::I32AtomicRmwXchg { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 4, AtomicRmw::Xchg),
+            Op::I64AtomicRmwXchg { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 8, AtomicRmw::Xchg),
+            Op::I32AtomicRmw8XchgU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 1, AtomicRmw::Xchg),
+            Op::I32AtomicRmw16XchgU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I32, 2, AtomicRmw::Xchg),
+            Op::I64AtomicRmw8XchgU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 1, AtomicRmw::Xchg),
+            Op::I64AtomicRmw16XchgU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 2, AtomicRmw::Xchg),
+            Op::I64AtomicRmw32XchgU { memarg } => self.do_atomic_rmw(st, &memarg, WTy::I64, 4, AtomicRmw::Xchg),
+            Op::I32AtomicRmwCmpxchg { memarg } => self.do_atomic_cmpxchg(st, &memarg, WTy::I32, 4),
+            Op::I32AtomicRmw8CmpxchgU { memarg } => self.do_atomic_cmpxchg(st, &memarg, WTy::I32, 1),
+            Op::I32AtomicRmw16CmpxchgU { memarg } => self.do_atomic_cmpxchg(st, &memarg, WTy::I32, 2),
+            Op::I64AtomicRmwCmpxchg { memarg } => self.do_atomic_cmpxchg(st, &memarg, WTy::I64, 8),
+            Op::I64AtomicRmw8CmpxchgU { memarg } => self.do_atomic_cmpxchg(st, &memarg, WTy::I64, 1),
+            Op::I64AtomicRmw16CmpxchgU { memarg } => self.do_atomic_cmpxchg(st, &memarg, WTy::I64, 2),
+            Op::I64AtomicRmw32CmpxchgU { memarg } => self.do_atomic_cmpxchg(st, &memarg, WTy::I64, 4),
+            Op::MemorySize { mem } => {
+                let pg = *self
+                    .mem_pages
+                    .get(mem as usize)
+                    .ok_or_else(|| LowerError::validate("memory.size with no memory"))?;
+                let pages64 = self.load_global_i64(pg)?;
+                let v = if self.mem_is64(mem) {
+                    pages64
+                } else {
+                    self.builder.build_int_truncate(pages64, self.i32t(), "msize32")?
+                };
                 self.push(st, v.into());
                 Ok(())
             }
             Op::MemoryGrow { mem } => {
-                if mem != 0 {
-                    return type_err(
-                        "validate",
-                        "multi-memory is unsupported in the wasm-aot lane",
-                    );
+                if mem as usize >= self.mem_pages.len() {
+                    return type_err("validate", "memory.grow references unknown memory");
                 }
-                let delta = as_int(self.pop_ty(st, WTy::I32));
-                let f = self.mem_grow()?;
-                let old = self.call_i32(f, &[delta.into()], "mem_grow")?;
-                self.push(st, old.into());
+                let is64 = self.mem_is64(mem);
+                let delta = if is64 {
+                    as_int(self.pop_ty(st, WTy::I64))
+                } else {
+                    let d32 = as_int(self.pop_ty(st, WTy::I32));
+                    self.builder
+                        .build_int_z_extend(d32, self.i64t(), "grow_d64")?
+                };
+                let f = self.mem_grow(mem)?;
+                let old = self.call_i64(f, &[delta.into()], "mem_grow")?;
+                let out = if is64 {
+                    old
+                } else {
+                    self.builder.build_int_truncate(old, self.i32t(), "grow_old32")?
+                };
+                self.push(st, out.into());
                 Ok(())
             }
             Op::MemoryInit { data_index, mem } => self.do_memory_init(st, data_index, mem),
@@ -5359,6 +8138,731 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         Ok(())
     }
 
+    fn build_ref_is_null(&mut self, v: BasicValueEnum<'ctx>) -> LResult<IntValue<'ctx>> {
+        match v {
+            BasicValueEnum::IntValue(i) => Ok(self.builder.build_int_compare(
+                IntPredicate::EQ,
+                i,
+                self.i32t().const_int(u32::MAX as u64, false),
+                "isnull",
+            )?),
+            BasicValueEnum::PointerValue(p) => {
+                Ok(self.builder.build_is_null(p, "isnullp")?)
+            }
+            _ => type_err("lower", "null check on a non-reference value"),
+        }
+    }
+
+    // --- GC helpers -------------------------------------------------------
+
+    fn gc_dummy_ptr(&self) -> PointerValue<'ctx> {
+        self.gc_dummy
+            .expect("gc dummy global created in setup")
+            .as_pointer_value()
+    }
+    fn gc_gep_const(&self, base: PointerValue<'ctx>, off: u32) -> LResult<PointerValue<'ctx>> {
+        Ok(unsafe {
+            self.builder.build_gep(
+                self.i8t(),
+                base,
+                &[self.i64t().const_int(off as u64, false).into()],
+                "gc_off",
+            )
+        }?)
+    }
+    fn gc_gep_dyn(&self, base: PointerValue<'ctx>, off: IntValue<'ctx>) -> LResult<PointerValue<'ctx>> {
+        Ok(unsafe {
+            self.builder
+                .build_gep(self.i8t(), base, &[off.into()], "gc_doff")
+        }?)
+    }
+    fn gc_alloc(&mut self, st: &mut FnState<'ctx>, size64: IntValue<'ctx>) -> LResult<PointerValue<'ctx>> {
+        let malloc = self.libc("malloc")?;
+        let alloc_size = self.builder.build_int_add(
+            size64,
+            self.i64t().const_int(16, false),
+            "gc_alloc_size",
+        )?;
+        let raw = self.call_ptr(malloc, &[alloc_size.into()], "gc_alloc")?;
+        let is_null = self.builder.build_is_null(raw, "gc_alloc_null")?;
+        let ok = self.builder.build_not(is_null, "gc_alloc_ok")?;
+        self.branch_or_trap(st, ok, TRAP_OOM)?;
+        // 16-byte hidden prefix: [0] next, [8] mark byte. Return raw+16 so
+        // the wasm-visible object header still starts at offset 0.
+        let obj = self.gc_gep_const(raw, 16)?;
+        let mark_p = self.gc_gep_const(raw, 8)?;
+        self.builder
+            .build_store(mark_p, self.i8t().const_int(0, false))?;
+        let head_g = self
+            .gc_head
+            .ok_or_else(|| LowerError::lower("gc head global missing"))?;
+        let old_head = self.load_global_ptr(head_g)?;
+        self.builder.build_store(raw, old_head)?;
+        self.store_global(head_g, obj.into())?;
+        Ok(obj)
+    }
+    fn gc_gep_signed(&self, base: PointerValue<'ctx>, off: i64) -> LResult<PointerValue<'ctx>> {
+        Ok(unsafe {
+            self.builder.build_gep(
+                self.i8t(),
+                base,
+                &[self.i64t().const_int(off as u64, false).into()],
+                "gc_soff",
+            )
+        }?)
+    }
+    fn gc_type_is_traceable(kind: &TypeKind) -> bool {
+        match kind {
+            TypeKind::Struct(s) => s
+                .fields
+                .iter()
+                .any(|f| f.packed == 0 && f.ty == WTy::GcRef),
+            TypeKind::Array(a) => a.elem.packed == 0 && a.elem.ty == WTy::GcRef,
+            TypeKind::Func(_) => false,
+        }
+    }
+    /// Create the GC mark/sweep/free-all helpers. Mark/sweep runs at export
+    /// boundaries when no GC reference crosses the host ABI (so module GC
+    /// globals are the complete persistent root set) and memory is not
+    /// shared; free-all always runs in shim_fini.
+    fn gen_gc_helpers(&mut self) -> LResult<()> {
+        let types = self.info.types.clone();
+        if !types
+            .iter()
+            .any(|t| matches!(t.kind, TypeKind::Struct(_) | TypeKind::Array(_)))
+        {
+            return Ok(());
+        }
+        let mut sweep_ok = !self.mem_shared.iter().any(|s| *s);
+        if sweep_ok {
+            for (_, kind, idx) in self.info.exports.clone() {
+                if matches!(
+                    kind,
+                    wasmparser::ExternalKind::Func | wasmparser::ExternalKind::FuncExact
+                ) {
+                    let sig = self.func_sig_of(idx)?;
+                    if sig
+                        .params
+                        .iter()
+                        .chain(sig.results.iter())
+                        .any(|t| *t == WTy::GcRef)
+                    {
+                        sweep_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if sweep_ok {
+            for imp in self.info.imports.clone() {
+                let sig = self.sig_of(imp.type_idx)?.clone();
+                if sig
+                    .params
+                    .iter()
+                    .chain(sig.results.iter())
+                    .any(|t| *t == WTy::GcRef)
+                {
+                    sweep_ok = false;
+                    break;
+                }
+            }
+        }
+        let i8p = self.i8pt();
+        let i8t = self.i8t();
+        let i32t = self.i32t();
+        let i64t = self.i64t();
+        let void_ty = self.ctx.void_type();
+        if sweep_ok {
+            let mark_name = format!("{}$gc_mark", self.prefix());
+            let mark_ty = void_ty.fn_type(&[i8p.into()], false);
+            let mark_f = self.hidden_fn(&mark_name, mark_ty);
+            self.gc_mark_fn = Some(mark_f);
+            let entry = self.ctx.append_basic_block(mark_f, "entry");
+            let check = self.ctx.append_basic_block(mark_f, "check");
+            let domark = self.ctx.append_basic_block(mark_f, "domark");
+            let ret = self.ctx.append_basic_block(mark_f, "ret");
+            self.builder.position_at_end(entry);
+            let p = mark_f.get_params()[0].into_pointer_value();
+            let bits = self.builder.build_ptr_to_int(p, i64t, "gm_bits")?;
+            let low = self.builder.build_and(bits, i64t.const_int(1, false), "gm_low")?;
+            let is_i31 =
+                self.builder
+                    .build_int_compare(IntPredicate::NE, low, i64t.const_int(0, false), "gm_i31")?;
+            let is_null = self.builder.build_is_null(p, "gm_null")?;
+            let skip = self.builder.build_or(is_null, is_i31, "gm_skip")?;
+            self.builder.build_conditional_branch(skip, ret, check)?;
+            self.builder.position_at_end(check);
+            let mark_p = self.gc_gep_signed(p, -8)?;
+            let mark = self.builder.build_load(i8t, mark_p, "gm_mark")?;
+            let marked = self.builder.build_int_compare(
+                IntPredicate::NE,
+                mark.into_int_value(),
+                i8t.const_int(0, false),
+                "gm_marked",
+            )?;
+            self.builder.build_conditional_branch(marked, ret, domark)?;
+            self.builder.position_at_end(domark);
+            self.builder.build_store(mark_p, i8t.const_int(1, false))?;
+            let id = self
+                .builder
+                .build_load(i32t, p, "gm_type")?
+                .into_int_value();
+            let mut case_blocks: Vec<(u32, BasicBlock<'ctx>)> = Vec::new();
+            let mut cases: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = Vec::new();
+            for (idx, td) in types.iter().enumerate() {
+                if Self::gc_type_is_traceable(&td.kind) {
+                    let bb = self.ctx.append_basic_block(mark_f, "gm_case");
+                    cases.push((i32t.const_int(idx as u64, false), bb));
+                    case_blocks.push((idx as u32, bb));
+                }
+            }
+            self.builder.build_switch(id, ret, &cases)?;
+            for (idx, bb) in case_blocks {
+                self.builder.position_at_end(bb);
+                match &types[idx as usize].kind {
+                    TypeKind::Struct(s) => {
+                        for f in s.fields.iter().filter(|f| f.packed == 0 && f.ty == WTy::GcRef) {
+                            let fp = self.gc_gep_const(p, f.offset)?;
+                            let child = self
+                                .builder
+                                .build_load(i8p, fp, "gm_child")?
+                                .into_pointer_value();
+                            self.builder.build_call(mark_f, &[child.into()], "gm_call")?;
+                        }
+                        self.builder.build_unconditional_branch(ret)?;
+                    }
+                    TypeKind::Array(a) => {
+                        let lenp = self.gc_gep_const(p, 4)?;
+                        let len = self
+                            .builder
+                            .build_load(i32t, lenp, "gm_len")?
+                            .into_int_value();
+                        let i_slot = self.builder.build_alloca(i32t, "gm_i")?;
+                        self.builder.build_store(i_slot, i32t.const_int(0, false))?;
+                        let loop_bb = self.ctx.append_basic_block(mark_f, "gm_loop");
+                        let elem_bb = self.ctx.append_basic_block(mark_f, "gm_elem");
+                        self.builder.build_unconditional_branch(loop_bb)?;
+                        self.builder.position_at_end(loop_bb);
+                        let i = self
+                            .builder
+                            .build_load(i32t, i_slot, "gm_iv")?
+                            .into_int_value();
+                        let more =
+                            self.builder
+                                .build_int_compare(IntPredicate::ULT, i, len, "gm_more")?;
+                        self.builder.build_conditional_branch(more, elem_bb, ret)?;
+                        self.builder.position_at_end(elem_bb);
+                        let i64v = self.builder.build_int_z_extend(i, i64t, "gm_i64")?;
+                        let off = self.builder.build_int_mul(
+                            i64v,
+                            i64t.const_int(a.elem.size as u64, false),
+                            "gm_off",
+                        )?;
+                        let off2 = self.builder.build_int_add(
+                            off,
+                            i64t.const_int(a.data_off as u64, false),
+                            "gm_off2",
+                        )?;
+                        let ep = self.gc_gep_dyn(p, off2)?;
+                        let child = self
+                            .builder
+                            .build_load(i8p, ep, "gm_echild")?
+                            .into_pointer_value();
+                        self.builder.build_call(mark_f, &[child.into()], "gm_ecall")?;
+                        let next = self.builder.build_int_add(
+                            i,
+                            i32t.const_int(1, false),
+                            "gm_next",
+                        )?;
+                        self.builder.build_store(i_slot, next)?;
+                        self.builder.build_unconditional_branch(loop_bb)?;
+                    }
+                    TypeKind::Func(_) => {
+                        self.builder.build_unconditional_branch(ret)?;
+                    }
+                }
+            }
+            self.builder.position_at_end(ret);
+            self.builder.build_return(None)?;
+            // sweep function
+            let sweep_name = format!("{}$gc_sweep", self.prefix());
+            let sweep_ty = void_ty.fn_type(&[], false);
+            let sweep_f = self.hidden_fn(&sweep_name, sweep_ty);
+            self.gc_sweep_fn = Some(sweep_f);
+            let entry = self.ctx.append_basic_block(sweep_f, "entry");
+            let loop_bb = self.ctx.append_basic_block(sweep_f, "loop");
+            let body_bb = self.ctx.append_basic_block(sweep_f, "body");
+            let keep_bb = self.ctx.append_basic_block(sweep_f, "keep");
+            let drop_bb = self.ctx.append_basic_block(sweep_f, "drop");
+            let done_bb = self.ctx.append_basic_block(sweep_f, "done");
+            self.builder.position_at_end(entry);
+            for (i, g) in self.info.globals.clone().iter().enumerate() {
+                if g.ty == WTy::GcRef {
+                    let root = self.load_global_ptr(self.global_values[i])?;
+                    self.builder.build_call(mark_f, &[root.into()], "gc_root")?;
+                }
+            }
+            let head_g = self
+                .gc_head
+                .ok_or_else(|| LowerError::lower("gc head global missing"))?;
+            // link_slot holds the address of the pointer slot that currently
+            // contains the object being visited (initially &gc_head; after a
+            // kept object it becomes the address of that object's next field).
+            let link_slot = self.builder.build_alloca(i8p, "gc_link")?;
+            let head_addr = head_g.as_pointer_value();
+            self.builder.build_store(link_slot, head_addr)?;
+            self.builder.build_unconditional_branch(loop_bb)?;
+            self.builder.position_at_end(loop_bb);
+            let link_addr = self
+                .builder
+                .build_load(i8p, link_slot, "gc_linkv")?
+                .into_pointer_value();
+            let cur = self
+                .builder
+                .build_load(i8p, link_addr, "gc_cur")?
+                .into_pointer_value();
+            let is_null = self.builder.build_is_null(cur, "gc_cur_null")?;
+            self.builder.build_conditional_branch(is_null, done_bb, body_bb)?;
+            self.builder.position_at_end(body_bb);
+            let raw = self.gc_gep_signed(cur, -16)?;
+            let mark_p = self.gc_gep_signed(cur, -8)?;
+            let next = self
+                .builder
+                .build_load(i8p, raw, "gc_next")?
+                .into_pointer_value();
+            let mark = self.builder.build_load(i8t, mark_p, "gc_markv")?;
+            let marked = self.builder.build_int_compare(
+                IntPredicate::NE,
+                mark.into_int_value(),
+                i8t.const_int(0, false),
+                "gc_markedv",
+            )?;
+            self.builder.build_conditional_branch(marked, keep_bb, drop_bb)?;
+            self.builder.position_at_end(keep_bb);
+            self.builder.build_store(mark_p, i8t.const_int(0, false))?;
+            self.builder.build_store(link_slot, raw)?;
+            self.builder.build_unconditional_branch(loop_bb)?;
+            self.builder.position_at_end(drop_bb);
+            self.builder.build_store(link_addr, next)?;
+            let free_fn = self.libc("free")?;
+            self.call_void(free_fn, &[raw.into()], "gc_free")?;
+            self.builder.build_unconditional_branch(loop_bb)?;
+            self.builder.position_at_end(done_bb);
+            self.builder.build_return(None)?;
+        }
+        // free-all helper: release any objects still rooted in globals/host
+        // at instance teardown.
+        let free_all_name = format!("{}$gc_free_all", self.prefix());
+        let free_all_ty = void_ty.fn_type(&[], false);
+        let free_all = self.hidden_fn(&free_all_name, free_all_ty);
+        self.gc_free_all_fn = Some(free_all);
+        let entry = self.ctx.append_basic_block(free_all, "entry");
+        let loop_bb = self.ctx.append_basic_block(free_all, "loop");
+        let body_bb = self.ctx.append_basic_block(free_all, "body");
+        let done_bb = self.ctx.append_basic_block(free_all, "done");
+        self.builder.position_at_end(entry);
+        self.builder.build_unconditional_branch(loop_bb)?;
+        self.builder.position_at_end(loop_bb);
+        let head_g = self
+            .gc_head
+            .ok_or_else(|| LowerError::lower("gc head global missing"))?;
+        let head_addr = head_g.as_pointer_value();
+        let cur = self
+            .builder
+            .build_load(i8p, head_addr, "gcf_cur")?
+            .into_pointer_value();
+        let is_null = self.builder.build_is_null(cur, "gcf_null")?;
+        self.builder.build_conditional_branch(is_null, done_bb, body_bb)?;
+        self.builder.position_at_end(body_bb);
+        let raw = self.gc_gep_signed(cur, -16)?;
+        let next = self
+            .builder
+            .build_load(i8p, raw, "gcf_next")?
+            .into_pointer_value();
+        self.builder.build_store(head_addr, next)?;
+        let free_fn = self.libc("free")?;
+        self.call_void(free_fn, &[raw.into()], "gcf_free")?;
+        self.builder.build_unconditional_branch(loop_bb)?;
+        self.builder.position_at_end(done_bb);
+        self.builder.build_return(None)?;
+        Ok(())
+    }
+    fn gc_store_header(
+        &self,
+        obj: PointerValue<'ctx>,
+        type_idx: u32,
+        len: Option<IntValue<'ctx>>,
+    ) -> LResult<()> {
+        let p0 = self.gc_gep_const(obj, 0)?;
+        self.builder.build_store(
+            p0,
+            self.i32t().const_int(type_idx as u64, false),
+        )?;
+        if let Some(l) = len {
+            let p4 = self.gc_gep_const(obj, 4)?;
+            self.builder.build_store(p4, l)?;
+        }
+        Ok(())
+    }
+    fn gc_check_non_null(&mut self, st: &mut FnState<'ctx>, p: PointerValue<'ctx>) -> LResult<()> {
+        let is_null = self.builder.build_is_null(p, "gc_isnull")?;
+        let ok = self.builder.build_not(is_null, "gc_notnull")?;
+        self.branch_or_trap(st, ok, TRAP_NULL_GC)
+    }
+    fn struct_def(&self, idx: u32) -> LResult<StructDef> {
+        match self.info.types.get(idx as usize).map(|t| &t.kind) {
+            Some(TypeKind::Struct(s)) => Ok(s.clone()),
+            _ => type_err("validate", format!("type index {idx} is not a struct type")),
+        }
+    }
+    fn array_def(&self, idx: u32) -> LResult<ArrayDef> {
+        match self.info.types.get(idx as usize).map(|t| &t.kind) {
+            Some(TypeKind::Array(a)) => Ok(a.clone()),
+            _ => type_err("validate", format!("type index {idx} is not an array type")),
+        }
+    }
+    fn gc_load_field(
+        &self,
+        ptr: PointerValue<'ctx>,
+        f: &FieldDef,
+        signed: Option<bool>,
+    ) -> LResult<BasicValueEnum<'ctx>> {
+        if f.packed != 0 {
+            let raw = if f.packed == 8 {
+                self.builder.build_load(self.i8t(), ptr, "gc_p8")?
+            } else {
+                self.builder.build_load(self.ctx.i16_type(), ptr, "gc_p16")?
+            }
+            .into_int_value();
+            let ext = if signed == Some(true) {
+                self.builder.build_int_s_extend(raw, self.i32t(), "gc_sext")?
+            } else {
+                self.builder.build_int_z_extend(raw, self.i32t(), "gc_zext")?
+            };
+            Ok(ext.into())
+        } else {
+            Ok(self.builder.build_load(llvm_ty(self.ctx, f.ty), ptr, "gc_ld")?)
+        }
+    }
+    fn gc_store_field(
+        &self,
+        ptr: PointerValue<'ctx>,
+        f: &FieldDef,
+        v: BasicValueEnum<'ctx>,
+    ) -> LResult<()> {
+        if f.packed != 0 {
+            let iv = as_int(v);
+            if f.packed == 8 {
+                let t = self.builder.build_int_truncate(iv, self.i8t(), "gc_t8")?;
+                self.builder.build_store(ptr, t)?;
+            } else {
+                let t = self.builder.build_int_truncate(iv, self.ctx.i16_type(), "gc_t16")?;
+                self.builder.build_store(ptr, t)?;
+            }
+        } else {
+            self.builder.build_store(ptr, v)?;
+        }
+        Ok(())
+    }
+    fn gc_elem_ptr(
+        &self,
+        obj: PointerValue<'ctx>,
+        a: &ArrayDef,
+        idx: IntValue<'ctx>,
+    ) -> LResult<PointerValue<'ctx>> {
+        let idx64 = self.to_i64(idx)?;
+        let off = self.builder.build_int_mul(
+            idx64,
+            self.i64t().const_int(a.elem.size as u64, false),
+            "gc_eoff",
+        )?;
+        let off2 = self.builder.build_int_add(
+            off,
+            self.i64t().const_int(a.data_off as u64, false),
+            "gc_eoff2",
+        )?;
+        self.gc_gep_dyn(obj, off2)
+    }
+    fn func_type_index(&self, funcidx: u32) -> Option<u32> {
+        let n_imp = self.info.imports.len() as u32;
+        if funcidx < n_imp {
+            self.info
+                .imports
+                .get(funcidx as usize)
+                .map(|i| i.type_idx)
+        } else {
+            self.info
+                .func_type_idxs
+                .get((funcidx - n_imp) as usize)
+                .copied()
+        }
+    }
+    fn type_is_subtype(&self, sub: u32, sup: u32) -> bool {
+        let mut cur = Some(sub);
+        let mut guard = 0usize;
+        while let Some(c) = cur {
+            if c == sup {
+                return true;
+            }
+            guard += 1;
+            if guard > self.info.types.len() + 1 {
+                return false;
+            }
+            cur = self
+                .info
+                .types
+                .get(c as usize)
+                .and_then(|t| t.supertype);
+        }
+        false
+    }
+    fn heap_type_index(&self, hty: wasmparser::HeapType) -> LResult<u32> {
+        match hty {
+            wasmparser::HeapType::Concrete(i) | wasmparser::HeapType::Exact(i) => heap_index(i, 0)
+                .ok_or_else(|| LowerError::validate("unresolved concrete heap type index")),
+            _ => type_err("validate", "expected a concrete heap type"),
+        }
+    }
+    /// Runtime cast/test predicate: returns i1 = the reference `v` matches
+    /// heap type `hty` (with null allowed when `nullable`).
+    fn gc_ref_matches(
+        &self,
+        v: BasicValueEnum<'ctx>,
+        hty: wasmparser::HeapType,
+        nullable: bool,
+    ) -> LResult<IntValue<'ctx>> {
+        use wasmparser::{AbstractHeapType as A, HeapType as H};
+        let i1t = self.ctx.bool_type();
+        let false_v = i1t.const_int(0, false);
+        let true_v = i1t.const_int(1, false);
+        let (is_null, matched) = match v {
+            BasicValueEnum::IntValue(iv) => {
+                let is_null = self.builder.build_int_compare(
+                    IntPredicate::EQ,
+                    iv,
+                    self.i32t().const_int(u32::MAX as u64, false),
+                    "gc_fnull",
+                )?;
+                let mut acc = false_v;
+                match hty {
+                    H::Abstract { ty: A::Func, .. } => {
+                        acc = self.builder.build_not(is_null, "gc_func_nn")?;
+                    }
+                    H::Abstract {
+                        ty: A::NoFunc | A::None,
+                        ..
+                    } => {}
+                    H::Concrete(idx) | H::Exact(idx) => {
+                        let target = heap_index(idx, 0)
+                            .ok_or_else(|| LowerError::validate("unresolved cast target"))?;
+                        let exact = matches!(hty, H::Exact(_));
+                        let n_imp = self.info.imports.len() as u32;
+                        let total = n_imp + self.info.func_type_idxs.len() as u32;
+                        for f in 0..total {
+                            if let Some(ft) = self.func_type_index(f) {
+                                let ok = if exact {
+                                    ft == target
+                                } else {
+                                    self.type_is_subtype(ft, target)
+                                };
+                                if ok {
+                                    let eq = self.builder.build_int_compare(
+                                        IntPredicate::EQ,
+                                        iv,
+                                        self.i32t().const_int(f as u64, false),
+                                        "gc_feq",
+                                    )?;
+                                    acc = self.builder.build_or(acc, eq, "gc_for")?;
+                                }
+                            }
+                        }
+                    }
+                    H::Abstract { ty: A::Exn | A::NoExn, .. } => {}
+                    _ => {
+                        return type_err(
+                            "lower",
+                            "ref test/cast of a function reference against a GC heap type",
+                        )
+                    }
+                }
+                (is_null, acc)
+            }
+            BasicValueEnum::PointerValue(p) => {
+                let is_null = self.builder.build_is_null(p, "gc_pnull")?;
+                let not_null = self.builder.build_not(is_null, "gc_pnn")?;
+                let bits = self.builder.build_ptr_to_int(p, self.i64t(), "gc_bits")?;
+                let tag = self.builder.build_and(
+                    bits,
+                    self.i64t().const_int(1, false),
+                    "gc_tag",
+                )?;
+                let is_i31 = self.builder.build_int_compare(
+                    IntPredicate::NE,
+                    tag,
+                    self.i64t().const_int(0, false),
+                    "gc_isi31",
+                )?;
+                let dummy = self.gc_dummy_ptr();
+                let safe_cond = self.builder.build_or(is_null, is_i31, "gc_safecond")?;
+                let safe = self.builder.build_select(safe_cond, dummy, p, "gc_safe")?;
+                let safe_p = safe.into_pointer_value();
+                let hp = self.gc_gep_const(safe_p, 0)?;
+                let id = self
+                    .builder
+                    .build_load(self.i32t(), hp, "gc_id")?
+                    .into_int_value();
+                let cmp_id = |id_val: IntValue<'ctx>, tid: u32| -> LResult<IntValue<'ctx>> {
+                    Ok(self.builder.build_int_compare(
+                        IntPredicate::EQ,
+                        id_val,
+                        self.i32t().const_int(tid as u64, false),
+                        "gc_ideq",
+                    )?)
+                };
+                let mut acc = false_v;
+                match hty {
+                    H::Abstract { ty: A::Any, .. } | H::Abstract { ty: A::Extern, .. } => {
+                        acc = not_null;
+                    }
+                    H::Abstract {
+                        ty: A::None | A::NoExtern | A::NoFunc | A::NoExn,
+                        ..
+                    } => {}
+                    H::Abstract { ty: A::I31, .. } => acc = is_i31,
+                    H::Abstract { ty: A::Eq, .. } => {
+                        acc = is_i31;
+                        for (t, td) in self.info.types.iter().enumerate() {
+                            if matches!(td.kind, TypeKind::Struct(_) | TypeKind::Array(_)) {
+                                let eq = cmp_id(id, t as u32)?;
+                                acc = self.builder.build_or(acc, eq, "gc_eqor")?;
+                            }
+                        }
+                    }
+                    H::Abstract { ty: A::Struct, .. } => {
+                        for (t, td) in self.info.types.iter().enumerate() {
+                            if matches!(td.kind, TypeKind::Struct(_)) {
+                                let eq = cmp_id(id, t as u32)?;
+                                acc = self.builder.build_or(acc, eq, "gc_stror")?;
+                            }
+                        }
+                    }
+                    H::Abstract { ty: A::Array, .. } => {
+                        for (t, td) in self.info.types.iter().enumerate() {
+                            if matches!(td.kind, TypeKind::Array(_)) {
+                                let eq = cmp_id(id, t as u32)?;
+                                acc = self.builder.build_or(acc, eq, "gc_arror")?;
+                            }
+                        }
+                    }
+                    H::Abstract { ty: A::Func | A::NoFunc, .. } => {}
+                    H::Concrete(idx) | H::Exact(idx) => {
+                        let target = heap_index(idx, 0)
+                            .ok_or_else(|| LowerError::validate("unresolved cast target"))?;
+                        let exact = matches!(hty, H::Exact(_));
+                        for (t, td) in self.info.types.iter().enumerate() {
+                            if !matches!(td.kind, TypeKind::Struct(_) | TypeKind::Array(_)) {
+                                continue;
+                            }
+                            let ok = if exact {
+                                t as u32 == target
+                            } else {
+                                self.type_is_subtype(t as u32, target)
+                            };
+                            if ok {
+                                let eq = cmp_id(id, t as u32)?;
+                                acc = self.builder.build_or(acc, eq, "gc_conor")?;
+                            }
+                        }
+                    }
+                    H::Abstract { ty: A::Exn | A::NoExn, .. } => {
+                        acc = not_null;
+                    }
+                    _ => {
+                        return type_err("lower", "unsupported heap type in ref test/cast")
+                    }
+                }
+                (is_null, acc)
+            }
+            _ => return type_err("lower", "ref test/cast on a non-reference value"),
+        };
+        if nullable {
+            Ok(self.builder.build_or(is_null, matched, "gc_nullok")?)
+        } else {
+            Ok(matched)
+        }
+    }
+    fn i1_to_i32(&self, b: IntValue<'ctx>) -> LResult<IntValue<'ctx>> {
+        Ok(self
+            .builder
+            .build_int_z_extend(b, self.i32t(), "b32")?)
+    }
+
+    /// `call_ref ti`: the function reference value (i32 func index, -1 =
+    /// null) is on the stack below the arguments. Null or signature mismatch
+    /// traps like `call_indirect`.
+    fn do_call_ref(&mut self, st: &mut FnState<'ctx>, type_index: u32) -> LResult<()> {
+        let sig = self.sig_of(type_index)?.clone();
+        if sig.params.iter().any(|t| *t == WTy::Unsupported)
+            || sig.results.iter().any(|t| *t == WTy::Unsupported)
+        {
+            return type_err("lower", "call_ref signature uses an unsupported type");
+        }
+        let idx = as_int(self.pop_ty(st, WTy::FuncRef));
+        let args = self.pop_n(st, &sig.params);
+        let nonneg = self.builder.build_int_compare(
+            IntPredicate::SGE,
+            idx,
+            self.i32t().const_int(0, false),
+            "cr_nonneg",
+        )?;
+        self.branch_or_trap(st, nonneg, TRAP_NULL_REF)?;
+        let got_ptr_b = self.resolve_funcref(
+            self.func_ptrs.unwrap().as_pointer_value(),
+            self.func_sigs.unwrap().as_pointer_value(),
+            idx,
+        )?;
+        let got_ptr = got_ptr_b.0.into_pointer_value();
+        let got_sig = got_ptr_b.1.into_int_value();
+        let want_sig = self.type_id_of(type_index)?;
+        let sig_ok = self.builder.build_int_compare(
+            IntPredicate::EQ,
+            got_sig,
+            self.i32t().const_int(want_sig as u64, false),
+            "cr_sigok",
+        )?;
+        self.branch_or_trap(st, sig_ok, TRAP_CALL_INDIRECT)?;
+        let fty = self.trap_fn_type(&sig);
+        let mut margs: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> = Vec::new();
+        margs.push(st.trap_ptr.into());
+        for a in &args {
+            margs.push((*a).into());
+        }
+        let results_ptr: PointerValue<'ctx> = if sig.results.is_empty() {
+            self.i8pt().const_null()
+        } else {
+            let sty = self.results_struct_ty(&sig).expect("results struct");
+            self.builder.build_alloca(sty, "cr_results")?
+        };
+        margs.push(results_ptr.into());
+        self.builder
+            .build_indirect_call(fty, got_ptr, &margs, "call_ref")?;
+        self.check_trap_propagate(st)?;
+        self.check_exception_propagate(st)?;
+        if !sig.results.is_empty() {
+            let sty = self.results_struct_ty(&sig).expect("results struct");
+            for (i, t) in sig.results.iter().enumerate() {
+                let field = self
+                    .builder
+                    .build_struct_gep(sty, results_ptr, i as u32, "cr_res")?;
+                let v = self
+                    .builder
+                    .build_load(llvm_ty(self.ctx, *t), field, "cr_resv")?;
+                self.push(st, v);
+            }
+        }
+        Ok(())
+    }
+
     fn do_call_indirect(
         &mut self,
         st: &mut FnState<'ctx>,
@@ -5432,6 +8936,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         self.builder
             .build_indirect_call(fty, got_ptr, &margs, "call_ind")?;
         self.check_trap_propagate(st)?;
+        self.check_exception_propagate(st)?;
         if !sig.results.is_empty() {
             let sty = self.results_struct_ty(&sig).expect("results struct");
             for (i, t) in sig.results.iter().enumerate() {
@@ -5679,36 +9184,25 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         Ok(len.into_int_value())
     }
     fn do_memory_init(&mut self, st: &mut FnState<'ctx>, data_index: u32, mem: u32) -> LResult<()> {
-        if mem != 0 {
-            return type_err(
-                "validate",
-                "multi-memory is unsupported in the wasm-aot lane",
-            );
+        if mem as usize >= self.mem_pages.len() {
+            return type_err("validate", "memory.init references unknown memory");
         }
-        let n = as_int(self.pop_ty(st, WTy::I32));
-        let src = as_int(self.pop_ty(st, WTy::I32));
-        let dst = as_int(self.pop_ty(st, WTy::I32));
+        let ity = self.mem_addr_ty(mem);
+        let n = as_int(self.pop_ty(st, ity));
+        let src = as_int(self.pop_ty(st, ity));
+        let dst = as_int(self.pop_ty(st, ity));
         let seglen = self.data_seg_len(st, data_index as usize)?;
-        let sl64 = self
-            .builder
-            .build_int_z_extend_or_bit_cast(seglen, self.i64t(), "dsl")?;
+        let sl64 = self.to_i64(seglen)?;
         self.range_check_i64(st, src, n, sl64, TRAP_OOB)?;
-        let limit = self.mem_limit_i64()?;
+        let limit = self.mem_limit_i64_idx(mem)?;
         self.range_check_i64(st, dst, n, limit, TRAP_OOB)?;
-        let base = self.load_global_ptr(
-            self.mem_base
-                .ok_or_else(|| LowerError::validate("memory.init with no memory"))?,
-        )?;
-        let dst64 = self
-            .builder
-            .build_int_z_extend_or_bit_cast(dst, self.i64t(), "mdst")?;
+        let base = self.load_global_ptr(self.mem_bases[mem as usize])?;
+        let dst64 = self.to_i64(dst)?;
         let dstp = unsafe {
             self.builder
                 .build_gep(self.i8t(), base, &[dst64.into()], "mi_dst")
         }?;
-        let src64 = self
-            .builder
-            .build_int_z_extend_or_bit_cast(src, self.i64t(), "msrc")?;
+        let src64 = self.to_i64(src)?;
         let segp = unsafe {
             self.builder.build_gep(
                 self.i8t(),
@@ -5717,9 +9211,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 "mi_src",
             )
         }?;
-        let n64 = self
-            .builder
-            .build_int_z_extend_or_bit_cast(n, self.i64t(), "mn")?;
+        let n64 = self.to_i64(n)?;
         let cp = self.libc("memcpy")?;
         self.call_ptr(cp, &[dstp.into(), segp.into(), n64.into()], "mem_init")?;
         Ok(())
@@ -5730,76 +9222,67 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         dst_mem: u32,
         src_mem: u32,
     ) -> LResult<()> {
-        if dst_mem != 0 || src_mem != 0 {
-            return type_err(
-                "validate",
-                "multi-memory is unsupported in the wasm-aot lane",
-            );
+        if dst_mem as usize >= self.mem_pages.len() || src_mem as usize >= self.mem_pages.len() {
+            return type_err("validate", "memory.copy references unknown memory");
         }
-        let n = as_int(self.pop_ty(st, WTy::I32));
-        let src = as_int(self.pop_ty(st, WTy::I32));
-        let dst = as_int(self.pop_ty(st, WTy::I32));
-        let limit = self.mem_limit_i64()?;
+        let dst_ty = self.mem_addr_ty(dst_mem);
+        let src_ty = self.mem_addr_ty(src_mem);
+        let n = as_int(self.pop_ty(st, dst_ty));
+        let src = as_int(self.pop_ty(st, src_ty));
+        let dst = as_int(self.pop_ty(st, dst_ty));
+        let limit = self.mem_limit_i64_idx(dst_mem)?;
         self.range_check_i64(st, dst, n, limit, TRAP_OOB)?;
-        let limit2 = self.mem_limit_i64()?;
+        let limit2 = self.mem_limit_i64_idx(src_mem)?;
         self.range_check_i64(st, src, n, limit2, TRAP_OOB)?;
-        let base = self.load_global_ptr(
-            self.mem_base
-                .ok_or_else(|| LowerError::validate("memory.copy with no memory"))?,
-        )?;
-        let dst64 = self
-            .builder
-            .build_int_z_extend_or_bit_cast(dst, self.i64t(), "cdst")?;
+        let dst_base = self.load_global_ptr(self.mem_bases[dst_mem as usize])?;
+        let src_base = self.load_global_ptr(self.mem_bases[src_mem as usize])?;
+        let dst64 = self.to_i64(dst)?;
         let dstp = unsafe {
             self.builder
-                .build_gep(self.i8t(), base, &[dst64.into()], "mc_dst")
+                .build_gep(self.i8t(), dst_base, &[dst64.into()], "mc_dst")
         }?;
-        let src64 = self
-            .builder
-            .build_int_z_extend_or_bit_cast(src, self.i64t(), "csrc")?;
+        let src64 = self.to_i64(src)?;
         let srcp = unsafe {
             self.builder
-                .build_gep(self.i8t(), base, &[src64.into()], "mc_src")
+                .build_gep(self.i8t(), src_base, &[src64.into()], "mc_src")
         }?;
-        let n64 = self
-            .builder
-            .build_int_z_extend_or_bit_cast(n, self.i64t(), "cn")?;
+        let n64 = self.to_i64(n)?;
         let mv = self.libc("memmove")?;
         self.call_ptr(mv, &[dstp.into(), srcp.into(), n64.into()], "mem_copy")?;
         Ok(())
     }
     fn do_memory_fill(&mut self, st: &mut FnState<'ctx>, mem: u32) -> LResult<()> {
-        if mem != 0 {
-            return type_err(
-                "validate",
-                "multi-memory is unsupported in the wasm-aot lane",
-            );
+        if mem as usize >= self.mem_pages.len() {
+            return type_err("validate", "memory.fill references unknown memory");
         }
-        let n = as_int(self.pop_ty(st, WTy::I32));
+        let ity = self.mem_addr_ty(mem);
+        let n = as_int(self.pop_ty(st, ity));
         let val = as_int(self.pop_ty(st, WTy::I32));
-        let dst = as_int(self.pop_ty(st, WTy::I32));
-        let limit = self.mem_limit_i64()?;
+        let dst = as_int(self.pop_ty(st, ity));
+        let limit = self.mem_limit_i64_idx(mem)?;
         self.range_check_i64(st, dst, n, limit, TRAP_OOB)?;
-        let base = self.load_global_ptr(
-            self.mem_base
-                .ok_or_else(|| LowerError::validate("memory.fill with no memory"))?,
-        )?;
-        let dst64 = self
-            .builder
-            .build_int_z_extend_or_bit_cast(dst, self.i64t(), "fdst")?;
+        let base = self.load_global_ptr(self.mem_bases[mem as usize])?;
+        let dst64 = self.to_i64(dst)?;
         let dstp = unsafe {
             self.builder
                 .build_gep(self.i8t(), base, &[dst64.into()], "mf_dst")
         }?;
-        let n64 = self
-            .builder
-            .build_int_z_extend_or_bit_cast(n, self.i64t(), "fn")?;
+        let n64 = self.to_i64(n)?;
         let ms = self.libc("memset")?;
         self.call_ptr(ms, &[dstp.into(), val.into(), n64.into()], "mem_fill")?;
         Ok(())
     }
 }
 
+#[derive(Clone, Copy)]
+enum AtomicRmw {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Xchg,
+}
 #[derive(Clone, Copy)]
 enum IntBin {
     Add,
@@ -6306,17 +9789,21 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             Op::I64Shl => self.op_int_bin(st, IntBin::Shl),
             Op::I64ShrS => self.op_int_bin(st, IntBin::ShrS),
             Op::I64ShrU => self.op_int_bin(st, IntBin::ShrU),
+            Op::I64Add128 => self.op_wide_add128(st, true),
+            Op::I64Sub128 => self.op_wide_add128(st, false),
+            Op::I64MulWideS => self.op_wide_mul(st, true),
+            Op::I64MulWideU => self.op_wide_mul(st, false),
             Op::I64Rotl => self.op_int_bin(st, IntBin::Rotl),
             Op::I64Rotr => self.op_int_bin(st, IntBin::Rotr),
             // ---- floats ----
             Op::F32Eq => self.op_float_cmp(st, FloatPredicate::OEQ),
-            Op::F32Ne => self.op_float_cmp(st, FloatPredicate::ONE),
+            Op::F32Ne => self.op_float_cmp(st, FloatPredicate::UNE),
             Op::F32Lt => self.op_float_cmp(st, FloatPredicate::OLT),
             Op::F32Gt => self.op_float_cmp(st, FloatPredicate::OGT),
             Op::F32Le => self.op_float_cmp(st, FloatPredicate::OLE),
             Op::F32Ge => self.op_float_cmp(st, FloatPredicate::OGE),
             Op::F64Eq => self.op_float_cmp(st, FloatPredicate::OEQ),
-            Op::F64Ne => self.op_float_cmp(st, FloatPredicate::ONE),
+            Op::F64Ne => self.op_float_cmp(st, FloatPredicate::UNE),
             Op::F64Lt => self.op_float_cmp(st, FloatPredicate::OLT),
             Op::F64Gt => self.op_float_cmp(st, FloatPredicate::OGT),
             Op::F64Le => self.op_float_cmp(st, FloatPredicate::OLE),
@@ -6648,18 +10135,18 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 Ok(())
             }
             Op::V128Load { memarg } => {
-                let offset = self.check_memarg(&memarg)?;
-                let addr = as_int(self.pop_ty(st, WTy::I32));
-                let ptr = self.mem_ptr(st, addr, offset, 16)?;
+                let mem = self.memarg_index(&memarg)?;
+                let addr = self.mem_addr_pop(st, mem);
+                let ptr = self.mem_ptr(st, mem, addr, memarg.offset, 16)?;
                 let v = self.builder.build_load(self.v128_ty(), ptr, "vload")?;
                 self.push(st, v);
                 Ok(())
             }
             Op::V128Store { memarg } => {
-                let offset = self.check_memarg(&memarg)?;
+                let mem = self.memarg_index(&memarg)?;
                 let v = self.pop_ty(st, WTy::V128);
-                let addr = as_int(self.pop_ty(st, WTy::I32));
-                let ptr = self.mem_ptr(st, addr, offset, 16)?;
+                let addr = self.mem_addr_pop(st, mem);
+                let ptr = self.mem_ptr(st, mem, addr, memarg.offset, 16)?;
                 self.builder.build_store(ptr, v)?;
                 Ok(())
             }
@@ -7221,11 +10708,207 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             Op::F64x2ConvertLowI32x4U => self.simd_convert_low_i32_to_f64(st, false),
             Op::F32x4DemoteF64x2Zero => self.simd_demote_zero(st),
             Op::F64x2PromoteLowF32x4 => self.simd_promote_low(st),
+            // relaxed SIMD: every operator lowers to one of its permitted
+            // deterministic results (non-fused madd, min/max, bitselect,
+            // saturating truncation).
+            Op::I8x16RelaxedSwizzle => {
+                self.lower_simd_op(st, wasmparser::Operator::I8x16Swizzle)
+            }
+            Op::I32x4RelaxedTruncF32x4S => self.simd_trunc_sat_vec(st, true),
+            Op::I32x4RelaxedTruncF32x4U => self.simd_trunc_sat_vec(st, false),
+            Op::I32x4RelaxedTruncF64x2SZero => self.simd_trunc_sat_f64_zero(st, true),
+            Op::I32x4RelaxedTruncF64x2UZero => self.simd_trunc_sat_f64_zero(st, false),
+            Op::F32x4RelaxedMadd => self.simd_relaxed_madd(st, f32v, false),
+            Op::F32x4RelaxedNmadd => self.simd_relaxed_madd(st, f32v, true),
+            Op::F64x2RelaxedMadd => self.simd_relaxed_madd(st, f64v, false),
+            Op::F64x2RelaxedNmadd => self.simd_relaxed_madd(st, f64v, true),
+            Op::I8x16RelaxedLaneselect
+            | Op::I16x8RelaxedLaneselect
+            | Op::I32x4RelaxedLaneselect
+            | Op::I64x2RelaxedLaneselect => {
+                self.lower_simd_op(st, wasmparser::Operator::V128Bitselect)
+            }
+            Op::F32x4RelaxedMin => self.simd_float_minmax(st, f32v, "llvm.minimum"),
+            Op::F32x4RelaxedMax => self.simd_float_minmax(st, f32v, "llvm.maximum"),
+            Op::F64x2RelaxedMin => self.simd_float_minmax(st, f64v, "llvm.minimum"),
+            Op::F64x2RelaxedMax => self.simd_float_minmax(st, f64v, "llvm.maximum"),
+            Op::I16x8RelaxedQ15mulrS => self.simd_q15mulr(st),
+            Op::I16x8RelaxedDotI8x16I7x16S => self.simd_relaxed_dot(st, false),
+            Op::I32x4RelaxedDotI8x16I7x16AddS => self.simd_relaxed_dot(st, true),
             other => type_err(
                 "lower",
                 format!("unsupported SIMD operator in the wasm-aot lane: {other:?}"),
             ),
         }
+    }
+    fn simd_relaxed_madd(
+        &mut self,
+        st: &mut FnState<'ctx>,
+        view: VectorType<'ctx>,
+        nmadd: bool,
+    ) -> LResult<()> {
+        let args = self.pop_n(st, &[WTy::V128, WTy::V128, WTy::V128]);
+        let av = self.vec_of(args[0], view, "rm_a")?;
+        let bv = self.vec_of(args[1], view, "rm_b")?;
+        let cv = self.vec_of(args[2], view, "rm_c")?;
+        let mul = self.builder.build_float_mul(av, bv, "rm_mul")?;
+        let term = if nmadd {
+            self.builder.build_float_neg(mul, "rm_neg")?
+        } else {
+            mul
+        };
+        let r = self.builder.build_float_add(term, cv, "rm_add")?;
+        let out = self.back_to_v128(r)?;
+        self.push(st, out);
+        Ok(())
+    }
+    fn simd_relaxed_dot(&mut self, st: &mut FnState<'ctx>, accumulate: bool) -> LResult<()> {
+        let i8v = self.ctx.i8_type().vec_type(16);
+        if accumulate {
+            let args = self.pop_n(st, &[WTy::V128, WTy::V128, WTy::V128]);
+            let av = self.vec_of(args[0], i8v, "rd_a")?;
+            let bv = self.vec_of(args[1], i8v, "rd_b")?;
+            let dst = self.i32t().vec_type(4);
+            let cv = self.vec_of(args[2], dst, "rd_c")?;
+            let mut out = dst.const_zero();
+            for i in 0..4u32 {
+                let mut sum = self.i32t().const_int(0, false);
+                for j in 0..4u32 {
+                    let lane = self.i32t().const_int((4 * i + j) as u64, false);
+                    let a = self
+                        .builder
+                        .build_int_s_extend(
+                            self.builder.build_extract_element(av, lane, "rd_ax")?.into_int_value(),
+                            self.i32t(),
+                            "rd_as",
+                        )?;
+                    let b = self
+                        .builder
+                        .build_int_s_extend(
+                            self.builder.build_extract_element(bv, lane, "rd_bx")?.into_int_value(),
+                            self.i32t(),
+                            "rd_bs",
+                        )?;
+                    let prod = self.builder.build_int_mul(a, b, "rd_p")?;
+                    sum = self.builder.build_int_add(sum, prod, "rd_sum")?;
+                }
+                let c = self
+                    .builder
+                    .build_extract_element(cv, self.i32t().const_int(i as u64, false), "rd_cx")?
+                    .into_int_value();
+                let total = self.builder.build_int_add(c, sum, "rd_tot")?;
+                out = self.builder.build_insert_element(
+                    out,
+                    total,
+                    self.i32t().const_int(i as u64, false),
+                    "rd_out",
+                )?;
+            }
+            let outv = self.back_to_v128(out)?;
+            self.push(st, outv);
+        } else {
+            let (b, a) = (self.pop_ty(st, WTy::V128), self.pop_ty(st, WTy::V128));
+            let av = self.vec_of(a, i8v, "rd_a")?;
+            let bv = self.vec_of(b, i8v, "rd_b")?;
+            let dst = self.ctx.i16_type().vec_type(8);
+            let mut out = dst.const_zero();
+            for i in 0..8u32 {
+                let mut sum = self.i32t().const_int(0, false);
+                for k in 0..2u32 {
+                    let lane = self.i32t().const_int((2 * i + k) as u64, false);
+                    let x = self
+                        .builder
+                        .build_int_s_extend(
+                            self.builder.build_extract_element(av, lane, "rd_ax")?.into_int_value(),
+                            self.i32t(),
+                            "rd_as",
+                        )?;
+                    let y = self
+                        .builder
+                        .build_int_s_extend(
+                            self.builder.build_extract_element(bv, lane, "rd_bx")?.into_int_value(),
+                            self.i32t(),
+                            "rd_bs",
+                        )?;
+                    let prod = self.builder.build_int_mul(x, y, "rd_p")?;
+                    sum = self.builder.build_int_add(sum, prod, "rd_sum")?;
+                }
+                let lane16 = self.builder.build_int_truncate(
+                    sum,
+                    self.ctx.i16_type(),
+                    "rd_16",
+                )?;
+                out = self.builder.build_insert_element(
+                    out,
+                    lane16,
+                    self.i32t().const_int(i as u64, false),
+                    "rd_out",
+                )?;
+            }
+            let outv = self.back_to_v128(out)?;
+            self.push(st, outv);
+        }
+        Ok(())
+    }
+    fn op_wide_add128(&mut self, st: &mut FnState<'ctx>, add: bool) -> LResult<()> {
+        let args = self.pop_n(st, &[WTy::I64, WTy::I64, WTy::I64, WTy::I64]);
+        let i128t = self.ctx.i128_type();
+        let to128 = |this: &mut Self, v: BasicValueEnum<'ctx>| -> LResult<IntValue<'ctx>> {
+            Ok(this.builder.build_int_z_extend(v.into_int_value(), i128t, "w_z")?)
+        };
+        let pack = |this: &mut Self, lo: BasicValueEnum<'ctx>, hi: BasicValueEnum<'ctx>| -> LResult<IntValue<'ctx>> {
+            let lo = to128(this, lo)?;
+            let hi = to128(this, hi)?;
+            let sh = this.builder.build_left_shift(
+                hi,
+                i128t.const_int(64, false),
+                "w_sh",
+            )?;
+            Ok(this.builder.build_or(sh, lo, "w_pack")?)
+        };
+        let a = pack(self, args[0], args[1])?;
+        let b = pack(self, args[2], args[3])?;
+        let r = if add {
+            self.builder.build_int_add(a, b, "w_add")?
+        } else {
+            self.builder.build_int_sub(a, b, "w_sub")?
+        };
+        let lo = self.builder.build_int_truncate(r, self.i64t(), "w_lo")?;
+        let hi128 = self.builder.build_right_shift(
+            r,
+            i128t.const_int(64, false),
+            false,
+            "w_hi128",
+        )?;
+        let hi = self.builder.build_int_truncate(hi128, self.i64t(), "w_hi")?;
+        self.push(st, lo.into());
+        self.push(st, hi.into());
+        Ok(())
+    }
+    fn op_wide_mul(&mut self, st: &mut FnState<'ctx>, signed: bool) -> LResult<()> {
+        let args = self.pop_n(st, &[WTy::I64, WTy::I64]);
+        let i128t = self.ctx.i128_type();
+        let ext = |this: &mut Self, v: BasicValueEnum<'ctx>| -> LResult<IntValue<'ctx>> {
+            if signed {
+                Ok(this.builder.build_int_s_extend(v.into_int_value(), i128t, "wm_s")?)
+            } else {
+                Ok(this.builder.build_int_z_extend(v.into_int_value(), i128t, "wm_z")?)
+            }
+        };
+        let a = ext(self, args[0])?;
+        let b = ext(self, args[1])?;
+        let r = self.builder.build_int_mul(a, b, "wm_mul")?;
+        let lo = self.builder.build_int_truncate(r, self.i64t(), "wm_lo")?;
+        let hi128 = self.builder.build_right_shift(
+            r,
+            i128t.const_int(64, false),
+            false,
+            "wm_hi128",
+        )?;
+        let hi = self.builder.build_int_truncate(hi128, self.i64t(), "wm_hi")?;
+        self.push(st, lo.into());
+        self.push(st, hi.into());
+        Ok(())
     }
     fn simd_load_extend(
         &mut self,
@@ -7236,9 +10919,10 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         bytes: u64,
         signed: bool,
     ) -> LResult<()> {
-        let offset = self.check_memarg(memarg)?;
-        let addr = as_int(self.pop_ty(st, WTy::I32));
-        let ptr = self.mem_ptr(st, addr, offset, bytes)?;
+        let mem = self.memarg_index(memarg)?;
+        let offset = memarg.offset;
+        let addr = self.mem_addr_pop(st, mem);
+        let ptr = self.mem_ptr(st, mem, addr, offset, bytes)?;
         let raw = self.builder.build_load(src_view, ptr, "lx")?.into_vector_value();
         let ext = if signed {
             self.builder.build_int_s_extend_or_bit_cast(raw, dst_view, "lx_s")?
@@ -7258,9 +10942,10 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         bytes: u64,
         lanes: u32,
     ) -> LResult<()> {
-        let offset = self.check_memarg(memarg)?;
-        let addr = as_int(self.pop_ty(st, WTy::I32));
-        let ptr = self.mem_ptr(st, addr, offset, bytes)?;
+        let mem = self.memarg_index(memarg)?;
+        let offset = memarg.offset;
+        let addr = self.mem_addr_pop(st, mem);
+        let ptr = self.mem_ptr(st, mem, addr, offset, bytes)?;
         let raw = self.builder.build_load(lane_ty, ptr, "lsp")?;
         let v = self.splat_lanes(view, raw, lanes)?;
         let out = self.back_to_v128(v)?;
@@ -7275,9 +10960,10 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         view: VectorType<'ctx>,
         bytes: u64,
     ) -> LResult<()> {
-        let offset = self.check_memarg(memarg)?;
-        let addr = as_int(self.pop_ty(st, WTy::I32));
-        let ptr = self.mem_ptr(st, addr, offset, bytes)?;
+        let mem = self.memarg_index(memarg)?;
+        let offset = memarg.offset;
+        let addr = self.mem_addr_pop(st, mem);
+        let ptr = self.mem_ptr(st, mem, addr, offset, bytes)?;
         let raw = self.builder.build_load(lane_ty, ptr, "lz")?.into_int_value();
         let base = view.const_zero();
         let inserted = self.builder.build_insert_element(
@@ -7299,10 +10985,11 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         view: VectorType<'ctx>,
         bytes: u64,
     ) -> LResult<()> {
-        let offset = self.check_memarg(memarg)?;
+        let mem = self.memarg_index(memarg)?;
+        let offset = memarg.offset;
         let v = self.pop_ty(st, WTy::V128);
-        let addr = as_int(self.pop_ty(st, WTy::I32));
-        let ptr = self.mem_ptr(st, addr, offset, bytes)?;
+        let addr = self.mem_addr_pop(st, mem);
+        let ptr = self.mem_ptr(st, mem, addr, offset, bytes)?;
         let raw = self.builder.build_load(lane_ty, ptr, "ll")?;
         let av = self.vec_of(v, view, "ll_v")?;
         let inserted = self.builder.build_insert_element(
@@ -7323,10 +11010,11 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         view: VectorType<'ctx>,
         bytes: u64,
     ) -> LResult<()> {
-        let offset = self.check_memarg(memarg)?;
+        let mem = self.memarg_index(memarg)?;
+        let offset = memarg.offset;
         let v = self.pop_ty(st, WTy::V128);
-        let addr = as_int(self.pop_ty(st, WTy::I32));
-        let ptr = self.mem_ptr(st, addr, offset, bytes)?;
+        let addr = self.mem_addr_pop(st, mem);
+        let ptr = self.mem_ptr(st, mem, addr, offset, bytes)?;
         let av = self.vec_of(v, view, "sl_v")?;
         let element = self
             .builder
@@ -8167,10 +11855,71 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 .build_load(self.i64t(), gep, "arg_raw")?
                 .into_int_value();
             let converted: BasicValueEnum<'ctx> = match t {
-                WTy::I32 | WTy::FuncRef => self
+                WTy::FuncRef => self
                     .builder
                     .build_int_truncate(raw, self.i32t(), "arg32")?
                     .into(),
+                WTy::I32 => {
+                    // Press numbers cross the ABI as NaN-boxed f64 bits.
+                    // The raw wasm-differential ABI passes plain integers;
+                    // keep that convention working too:
+                    //   i32: high 32 bits all 0 or all 1 means raw integer.
+                    // Numbers from Press arrive as f64 bits and are converted
+                    // to the guest integer type.
+                    let nan_mask = self.i64t().const_int(0x7ff8_0000_0000_0000, false);
+                    let masked = self.builder.build_and(raw, nan_mask, "arg_masked")?;
+                    let is_num = self.builder.build_int_compare(
+                        IntPredicate::NE,
+                        masked,
+                        nan_mask,
+                        "arg_isnum",
+                    )?;
+                    let as_f64_bve: BasicValueEnum<'ctx> =
+                        self.builder
+                            .build_bit_cast(raw, self.ctx.f64_type(), "arg_f64")?;
+                    let as_f64 = as_f64_bve.into_float_value();
+                    {
+                        let raw_i32 = self
+                            .builder
+                            .build_int_truncate(raw, self.i32t(), "arg_raw32")?;
+                        let as_i32 = self
+                            .builder
+                            .build_float_to_signed_int(as_f64, self.i32t(), "arg_num32i")?;
+                        let num_or_raw = self.builder.build_select(
+                            is_num,
+                            BasicValueEnum::IntValue(as_i32),
+                            BasicValueEnum::IntValue(raw_i32),
+                            "arg_i32num",
+                        )?;
+                        let hi = self.builder.build_right_shift(
+                            raw,
+                            self.i64t().const_int(32, false),
+                            false,
+                            "arg_hi",
+                        )?;
+                        let hi_zero = self.builder.build_int_compare(
+                            IntPredicate::EQ,
+                            hi,
+                            self.i64t().const_int(0, false),
+                            "arg_hi0",
+                        )?;
+                        let hi_neg = self.builder.build_int_compare(
+                            IntPredicate::EQ,
+                            hi,
+                            self.i64t().const_int(u32::MAX as u64, false),
+                            "arg_hineg",
+                        )?;
+                        let is_raw = self.builder.build_or(hi_zero, hi_neg, "arg_israw")?;
+                        self.builder
+                            .build_select(
+                                is_raw,
+                                BasicValueEnum::IntValue(raw_i32),
+                                num_or_raw,
+                                "arg_i32",
+                            )?
+                            .into()
+                    }
+                }
                 WTy::I64 => raw.into(),
                 WTy::F32 | WTy::F64 => {
                     let nan_mask = self.i64t().const_int(0x7ff8_0000_0000_0000, false);
@@ -8212,6 +11961,11 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                         }
                     }
                 }
+                WTy::ExnRef | WTy::GcRef => self
+                    .builder
+                    .build_int_to_ptr(raw, self.i8pt(), "arg_ref")
+                    ?
+                    .into(),
                 WTy::V128 | WTy::Unsupported => unreachable!("stubbed above"),
             };
             guest_args.push(converted);
@@ -8234,6 +11988,28 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             .builder
             .build_load(self.i32t(), trap_cell, "flag")?
             .into_int_value();
+        let flag = if !self.info.tags.is_empty() {
+            let tag = self
+                .builder
+                .build_load(self.i32t(), self.exc_tag_ptr(), "entry_exc")?
+                .into_int_value();
+            let exc_set = self.builder.build_int_compare(
+                IntPredicate::NE,
+                tag,
+                self.i32t().const_int(u32::MAX as u64, false),
+                "entry_exc_set",
+            )?;
+            self.builder
+                .build_select(
+                    exc_set,
+                    self.i32t().const_int(TRAP_UNHANDLED_EXCEPTION as u64, false),
+                    flag,
+                    "flag_exc",
+                )?
+                .into_int_value()
+        } else {
+            flag
+        };
         let trapped = self.builder.build_int_compare(
             IntPredicate::NE,
             flag,
@@ -8273,6 +12049,9 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         }
         let v = self.tagged_error_val(msg_val.into_pointer_value())?;
         self.store_out(out_ptr, v)?;
+        if let Some(sweep) = self.gc_sweep_fn {
+            self.builder.build_call(sweep, &[], "gc_sweep_trap")?;
+        }
         self.builder
             .build_return(Some(&self.i32t().const_int(2, false)))?;
         self.builder.position_at_end(done_bb);
@@ -8372,12 +12151,21 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                             )?
                             .into_int_value()
                     }
+                    WTy::ExnRef | WTy::GcRef => {
+                        let iv = self
+                            .builder
+                            .build_ptr_to_int(loaded.into_pointer_value(), self.i64t(), "res_ref")?;
+                        iv
+                    }
                     WTy::V128 | WTy::Unsupported => unreachable!("stubbed above"),
                 }
             }
             _ => unreachable!("stubbed above"),
         };
         self.store_out(out_ptr, out_val)?;
+        if let Some(sweep) = self.gc_sweep_fn {
+            self.builder.build_call(sweep, &[], "gc_sweep_entry")?;
+        }
         self.builder
             .build_return(Some(&self.i32t().const_int(0, false)))?;
         Ok(f)
@@ -8433,22 +12221,25 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 self.builder.build_unconditional_branch(after_bb)?;
                 self.builder.position_at_end(after_bb);
             }
-            if !self.info.memories.is_empty() {
-                if let (Some(base_g), Some(_)) = (self.mem_base, self.mem_pages) {
-                    let base = self.load_global_ptr(base_g)?;
-                    let reserve = self.mem_maximum.map(|m| m * PAGE).unwrap_or(1u64 << 32);
-                    let munmap = self.libc("munmap")?;
-                    self.call_i32(
-                        munmap,
-                        &[base.into(), self.i64t().const_int(reserve, false).into()],
-                        "munmap",
-                    )?;
-                }
+            for i in 0..self.mem_bases.len() {
+                let base = self.load_global_ptr(self.mem_bases[i])?;
+                let reserve = self.mem_maximums[i]
+                    .and_then(|m| m.checked_mul(PAGE))
+                    .unwrap_or(1u64 << 32);
+                let munmap = self.libc("munmap")?;
+                self.call_i32(
+                    munmap,
+                    &[base.into(), self.i64t().const_int(reserve, false).into()],
+                    "munmap",
+                )?;
             }
             for i in 0..self.table_ptrs.len() {
                 let ptr = self.load_global_ptr(self.table_ptrs[i])?;
                 let free = self.libc("free")?;
                 self.call_void(free, &[ptr.into()], "free_table")?;
+            }
+            if let Some(free_all) = self.gc_free_all_fn {
+                self.builder.build_call(free_all, &[], "gc_free_all")?;
             }
             self.builder.build_return(None)?;
         }
@@ -8531,14 +12322,157 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
     }
 }
 
+/// Reject out-of-lane proposals with the lane's stable named validate
+/// errors before the generic feature-disabled validator message can leak.
+/// The parser scan is deliberately best-effort: malformed binaries fall
+/// through to the validator so its normal diagnostics are preserved.
+fn reject_out_of_lane_named(bytes: &[u8]) -> LResult<()> {
+    use wasmparser::{
+        AbstractHeapType, CompositeInnerType, Encoding, HeapType, Payload, Parser, StorageType,
+        ValType,
+    };
+    fn heap_has_cont(h: HeapType) -> bool {
+        matches!(
+            h,
+            HeapType::Abstract {
+                ty: AbstractHeapType::Cont | AbstractHeapType::NoCont,
+                ..
+            }
+        )
+    }
+    fn val_has_cont(v: ValType) -> bool {
+        match v {
+            ValType::Ref(rt) => heap_has_cont(rt.heap_type()),
+            _ => false,
+        }
+    }
+    fn storage_has_cont(s: StorageType) -> bool {
+        match s {
+            StorageType::Val(v) => val_has_cont(v),
+            StorageType::I8 | StorageType::I16 => false,
+        }
+    }
+    for payload in Parser::new(0).parse_all(bytes) {
+        let Ok(payload) = payload else { break };
+        match payload {
+            Payload::Version { encoding, .. } => {
+                if encoding != Encoding::Module {
+                    return type_err(
+                        "validate",
+                        "component model modules are unsupported in the wasm-aot lane",
+                    );
+                }
+            }
+            Payload::TypeSection(reader) => {
+                for group in reader {
+                    let Ok(group) = group else { break };
+                    for sub in group.into_types() {
+                        match &sub.composite_type.inner {
+                            CompositeInnerType::Cont(_) => {
+                                return type_err(
+                                    "validate",
+                                    "continuation types are unsupported in the wasm-aot lane",
+                                )
+                            }
+                            CompositeInnerType::Func(f) => {
+                                if f.params().iter().any(|v| val_has_cont(*v))
+                                    || f.results().iter().any(|v| val_has_cont(*v))
+                                {
+                                    return type_err(
+                                        "validate",
+                                        "continuation types are unsupported in the wasm-aot lane",
+                                    );
+                                }
+                            }
+                            CompositeInnerType::Struct(s) => {
+                                if s.fields.iter().any(|fd| storage_has_cont(fd.element_type)) {
+                                    return type_err(
+                                        "validate",
+                                        "continuation types are unsupported in the wasm-aot lane",
+                                    );
+                                }
+                            }
+                            CompositeInnerType::Array(a) => {
+                                if storage_has_cont(a.0.element_type) {
+                                    return type_err(
+                                        "validate",
+                                        "continuation types are unsupported in the wasm-aot lane",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Payload::GlobalSection(reader) => {
+                for g in reader {
+                    let Ok(g) = g else { break };
+                    if val_has_cont(g.ty.content_type) {
+                        return type_err(
+                            "validate",
+                            "continuation types are unsupported in the wasm-aot lane",
+                        );
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                if let Ok(locals) = body.get_locals_reader() {
+                    for decl in locals {
+                        let Ok((_, vt)) = decl else { break };
+                        if val_has_cont(vt) {
+                            return type_err(
+                                "validate",
+                                "continuation types are unsupported in the wasm-aot lane",
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Validate `bytes` against the lane feature set (plan §18.2 stage 2).
 /// Exposed for the §21.5 fuzz gate so generated modules can be classified
 /// before lowering is attempted.
 pub fn validate_lane(bytes: &[u8]) -> LResult<()> {
+    reject_out_of_lane_named(bytes)?;
     wasmparser::Validator::new_with_features(lane_features())
         .validate_all(bytes)
-        .map_err(|e| LowerError::validate(format!("{e}")))?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("continuation") || msg.contains("stack switching") || msg.contains("contref") {
+                LowerError::validate("continuation types are unsupported in the wasm-aot lane")
+            } else {
+                LowerError::validate(msg)
+            }
+        })?;
     Ok(())
+}
+
+/// Function exports of a validated guest module, in export order. Used by
+/// the build to register only real guest symbols in the aggregate shim
+/// descriptor (no fixed builtin surface for real C/Rust modules).
+pub fn wasm_export_names(bytes: &[u8]) -> LResult<Vec<String>> {
+    let mut out = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        let payload = payload.map_err(|e| LowerError::validate(format!("{e}")))?;
+        if let wasmparser::Payload::ExportSection(reader) = payload {
+            for ex in reader {
+                let ex = ex.map_err(|e| LowerError::validate(format!("{e}")))?;
+                if matches!(
+                    ex.kind,
+                    wasmparser::ExternalKind::Func
+                        | wasmparser::ExternalKind::FuncExact
+                ) {
+                    out.push(ex.name.to_string());
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Emit the per-language aggregate getter object for split library objects.
@@ -8563,6 +12497,7 @@ pub fn emit_aggregate_getter_object(
     let press_fn_ty = i32t.fn_type(&[i8p.into(), i32t.into(), i8p.into()], false);
     let mut wrapper_ptrs: Vec<inkwell::values::PointerValue> = Vec::new();
     let mut name_globals: Vec<GlobalValue> = Vec::new();
+    let mut fn_by_symbol: HashMap<String, FunctionValue> = HashMap::new();
     for (i, (name, symbol)) in entries.iter().enumerate() {
         let mut bytes: Vec<u8> = name.as_bytes().to_vec();
         bytes.push(0);
@@ -8576,7 +12511,13 @@ pub fn emit_aggregate_getter_object(
         g.set_visibility(inkwell::GlobalVisibility::Hidden);
         g.set_linkage(inkwell::module::Linkage::Internal);
         name_globals.push(g);
-        let f = module.add_function(symbol, press_fn_ty, None);
+        let f = if let Some(existing) = fn_by_symbol.get(symbol) {
+            *existing
+        } else {
+            let f = module.add_function(symbol, press_fn_ty, None);
+            fn_by_symbol.insert(symbol.clone(), f);
+            f
+        };
         wrapper_ptrs.push(f.as_global_value().as_pointer_value());
     }
     let entry_ty = ctx.struct_type(&[i8p.into(), i8p.into()], false);
@@ -8696,6 +12637,12 @@ pub fn lower_module<'ctx>(
 ) -> LResult<Module<'ctx>> {
     validate_lane(bytes)?;
     let info = parse_module(bytes)?;
+    if opts.per_thread && info.memories.iter().any(|m| m.shared) {
+        return type_err(
+            "lower",
+            "shared memory cannot be shared across per-thread guest instances in the wasm-aot lane",
+        );
+    }
     let module = ctx.create_module(&opts.module_name);
     let builder = ctx.create_builder();
     // Placeholders replaced by setup() with the real hidden globals.
@@ -8709,6 +12656,23 @@ pub fn lower_module<'ctx>(
     };
     let init_status_ph = {
         let g = module.add_global(ctx.i32_type(), None, "init_status_placeholder");
+        g.set_visibility(inkwell::GlobalVisibility::Hidden);
+        if opts.per_thread {
+            g.set_thread_local(true);
+        }
+        g
+    };
+    let exc_tag_ph = {
+        let g = module.add_global(ctx.i32_type(), None, "exc_tag_placeholder");
+        g.set_visibility(inkwell::GlobalVisibility::Hidden);
+        if opts.per_thread {
+            g.set_thread_local(true);
+        }
+        g
+    };
+    let exc_payload_ph = {
+        let at = ctx.i64_type().array_type(8);
+        let g = module.add_global(at, None, "exc_payload_placeholder");
         g.set_visibility(inkwell::GlobalVisibility::Hidden);
         if opts.per_thread {
             g.set_thread_local(true);
@@ -8732,10 +12696,12 @@ pub fn lower_module<'ctx>(
         func_values: Vec::new(),
         import_values: Vec::new(),
         global_values: Vec::new(),
-        mem_base: None,
-        mem_pages: None,
-        mem_initial: 0,
-        mem_maximum: None,
+        mem_bases: Vec::new(),
+        mem_pages: Vec::new(),
+        mem_initials: Vec::new(),
+        mem_maximums: Vec::new(),
+        mem_is64: Vec::new(),
+        mem_shared: Vec::new(),
         table_ptrs: Vec::new(),
         table_sizes: Vec::new(),
         table_caps: Vec::new(),
@@ -8751,9 +12717,16 @@ pub fn lower_module<'ctx>(
         cached_table_fill: None,
         cached_table_init: None,
         cached_table_grow: None,
-        cached_mem_grow: None,
+        cached_mem_grows: Vec::new(),
         preopen_path: None,
         preopen_fd: None,
+        exc_tag: exc_tag_ph,
+        exc_payload: exc_payload_ph,
+        gc_dummy: None,
+        gc_head: None,
+        gc_mark_fn: None,
+        gc_sweep_fn: None,
+        gc_free_all_fn: None,
     };
     dbg_stage("setup");
     lo.setup()?;
@@ -8763,12 +12736,21 @@ pub fn lower_module<'ctx>(
         lo.table_fill()?;
         lo.table_init()?;
         lo.table_grow()?;
+    } else if !lo.info.elems.is_empty() {
+        // Declared/passive segments need the init helper even with no table.
+        lo.table_init()?;
     }
-    if !lo.info.memories.is_empty() {
-        lo.mem_grow()?;
+    for i in 0..lo.info.memories.len() as u32 {
+        lo.mem_grow(i)?;
     }
+    if lo.info.memories.iter().any(|m| m.shared) {
+        lo.gen_atomic_helpers()?;
+    }
+    lo.gen_gc_helpers()?;
     dbg_stage("wasi");
     lo.gen_wasi()?;
+    dbg_stage("guest abi thunks");
+    lo.gen_guest_abi_thunks()?;
     dbg_stage("import wrappers");
     lo.gen_import_wrappers()?;
     dbg_stage("bodies");
@@ -8843,11 +12825,12 @@ mod tests {
     }
 
     #[test]
-    fn memory64_is_rejected_at_validate_stage() {
+    fn memory64_lowers() {
         // header + memory section: 1 memory, limits flag 0x04 (memory64), min 1
         let bytes = b"\0asm\x01\0\0\0\x05\x03\x01\x04\x01";
         let ctx = Context::create();
-        let err = lower_module(&ctx, bytes, &LowerOptions::default()).unwrap_err();
-        assert_eq!(err.stage, "validate", "got: {err}");
+        let module =
+            lower_module(&ctx, bytes, &LowerOptions::default()).expect("memory64 module lowers");
+        assert!(module.get_function("press_shim_wasm_aot").is_some());
     }
 }

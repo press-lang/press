@@ -1,8 +1,8 @@
 #![cfg(unix)]
 //! Real-runtime build gate plus fallback-frontend refusal.
 //!
-//! Python is used as the native shim proof because its shim needs only
-//! `python3` (no development headers). The fallback WASM frontend is tested
+//! Python is used as the real-runtime proof because its embedded CPython-WASI
+//! guest needs only clang at build time. The fallback WASM frontend is tested
 //! directly: it must refuse a non-empty library instead of pretending to run
 //! it.
 
@@ -114,8 +114,8 @@ fn python_native_shim_supports_spawn() {
 }
 
 #[test]
-fn native_package_uses_the_automatic_host_bridge() {
-    let dir = temp_project("bridge");
+fn native_package_without_source_is_a_named_build_error() {
+    let dir = temp_project("native_no_source");
     let src = dir.join("pressSRC");
     std::fs::write(
         src.join("main.pressl"),
@@ -146,14 +146,19 @@ fn native_package_uses_the_automatic_host_bridge() {
         String::from_utf8_lossy(&build.stdout),
         String::from_utf8_lossy(&build.stderr)
     );
-    assert!(build.status.success(), "bridge build failed: {combined}");
     assert!(
-        combined.contains("using host bridge for python:lib"),
-        "build did not tell the user about the bridge: {combined}"
+        !build.status.success(),
+        "a native file with no source must fail the build: {combined}"
     );
-    let run = Command::new(dir.join("press")).output().expect("run binary");
-    assert!(run.status.success());
-    assert!(String::from_utf8_lossy(&run.stdout).contains('2'));
+    assert!(
+        combined.contains("no real WASM runtime frontend yet") || combined.contains("_speedups.so"),
+        "build error must name the native file/missing runtime: {combined}"
+    );
+    assert!(
+        !combined.contains("using host bridge"),
+        "the host bridge must be gone: {combined}"
+    );
+    assert!(!dir.join("press").exists(), "no binary may be produced");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

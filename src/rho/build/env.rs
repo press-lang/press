@@ -113,9 +113,9 @@ pub(crate) fn install_entry(
         return Ok(());
     }
 
-    // WASM-frontend languages run stolen libraries through the host bridge in
-    // their own runtime, so third-party packages must be installed into the
-    // sandbox just like built-in language modules are available to the host.
+    // WASM-frontend languages compile stolen libraries to WASM at build time,
+    // so third-party packages are installed into the sandbox with the
+    // language's own package manager before the frontend runs.
     if let Some(install_cmd) = automatic_install {
         let status = progress
             .run(
@@ -226,7 +226,7 @@ pub(crate) fn ensure_project_runtimes(
             Ok(def) => def,
             Err(_) => continue,
         };
-        if def.shim_lang.as_deref() == Some("wasm-frontend") {
+        if def.is_wasm_frontend() {
             languages.insert(def.key);
         }
     }
@@ -383,8 +383,6 @@ pub(crate) struct ShimBuild {
     pub entries: Vec<RhoEntry>,
     /// Pinned runtime version from `rho.list` (joins the shim cache key).
     pub runtime_version: String,
-    /// `rho.list` force-bridge list (`language:library`).
-    pub bridge: Vec<String>,
 }
 
 /// Shims needed by the languages present in `rho.list`, deduplicated by
@@ -393,6 +391,9 @@ pub(crate) fn collect_shims(
     progress: &rho_ui::Progress,
     list: &RhoList,
 ) -> Result<Vec<ShimBuild>, String> {
+    if !list.bridge.is_empty() {
+        progress.log("Warning: rho.list `bridge` entries are ignored; every library is compiled through the WASM lane".to_string());
+    }
     let mut seen = HashSet::new();
     let mut shims = Vec::new();
     for (lang, entries) in &list.languages {
@@ -403,7 +404,7 @@ pub(crate) fn collect_shims(
         let Some(getter) = press::abi::shim_symbol_for(file) else {
             continue;
         };
-        let is_frontend = def.shim_lang.as_deref() == Some("wasm-frontend");
+        let is_frontend = def.is_wasm_frontend();
         if def.shim_src.is_none() && !is_frontend {
             progress.log(format!(
                 "Warning: language '{}' declares shim {} but no shim_src; its foreign calls will report an error",
@@ -430,7 +431,6 @@ pub(crate) fn collect_shims(
                 def,
                 entries: entries.clone(),
                 runtime_version,
-                bridge: list.bridge.clone(),
             });
         } else if let Some(existing) = shims.iter_mut().find(|s| s.getter == getter) {
             // Same getter (alias) — merge entries so the frontend sees all libs.

@@ -361,7 +361,7 @@ pub fn crt_objects() -> Result<CrtSet, String> {
     Err("press does not support linking on this host".to_string())
 }
 
-/// Linux: `crt1 crti crtbegin`, `libgcc libgcc_s libc`, `crtend crtn`.
+/// Linux: `crt1 crti crtbegin`, `libgcc libgcc_s libc libm`, `crtend crtn`.
 fn linux_crt_objects() -> Result<CrtSet, String> {
     let find = |names: &[&str]| -> Result<Vec<PathBuf>, String> {
         let mut out = Vec::new();
@@ -373,10 +373,18 @@ fn linux_crt_objects() -> Result<CrtSet, String> {
         }
         Ok(out)
     };
+    let mut libs = find(&["libgcc.a", "libgcc_s.so.1", "libc.so"])?;
+    // libm is optional at the CRT level: lowered WASM modules (QuickJS and
+    // other C-based runtimes) call math intrinsics such as nearbyint that
+    // glibc keeps in libm. Older/minimal systems that fold libm into libc
+    // still link without it.
+    if let Some(libm) = find_in_dirs("libm.so").or_else(|| find_in_dirs("libm.so.6")) {
+        libs.push(libm);
+    }
     Ok(CrtSet {
         head: find(&["crt1.o", "crti.o", "crtbegin.o"])?,
         tail: find(&["crtend.o", "crtn.o"])?,
-        libs: find(&["libgcc.a", "libgcc_s.so.1", "libc.so"])?,
+        libs,
     })
 }
 
@@ -857,7 +865,9 @@ mod tests {
                 let crt = crt_objects().expect("CRT set should be locatable");
                 assert_eq!(crt.head.len(), 3);
                 assert_eq!(crt.tail.len(), 2);
-                assert_eq!(crt.libs.len(), 3);
+                // libgcc/libgcc_s/libc, plus optional libm when the host
+                // keeps math symbols in a separate library.
+                assert!((3..=4).contains(&crt.libs.len()), "{:?}", crt.libs);
                 for p in crt
                     .head
                     .iter()

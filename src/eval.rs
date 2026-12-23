@@ -368,7 +368,7 @@ impl Interp {
                     ))
                 } else if let Some(target) = self.resolve_foreign(n) {
                     // Bare call resolved through the shared module scope to a
-                    // foreign target: load the library through the host bridge.
+                    // foreign target: compiled builds use the WASM lane.
                     self.eval_foreign_call(
                         &target.language,
                         n,
@@ -738,9 +738,9 @@ impl Interp {
         }
     }
 
-    /// Call a foreign function through the host bridge: load the stolen
-    /// library in its own language runtime (python3, node, ruby, ...) and
-    /// return the converted result. `library_hint` comes from the module
+    /// Call a foreign function. In the interpreter foreign calls other than the
+    /// guest builtin `print` report a named error; compiled programs use the
+    /// WASM lane. `library_hint` comes from the module
     /// resolver; without it, the stolen libraries for `language` are tried.
     fn eval_foreign_call(
         &mut self,
@@ -765,89 +765,15 @@ impl Interp {
             println!("{}", parts.join(" "));
             return Ok(Value::Null);
         }
-        let mut json_args = Vec::with_capacity(args.len());
-        for a in args {
-            let v = self.eval(a)?;
-            json_args.push(value_to_json(&v));
-        }
-        let canonical = crate::ecosystem::resolve_language(language)
-            .map(|d| d.key.to_ascii_lowercase())
-            .unwrap_or_else(|_| language.to_ascii_lowercase());
-        let mut libraries: Vec<String> = Vec::new();
-        if let Some(lib) = hint {
-            libraries.push(lib);
-        } else {
-            let key = crate::resolve::language_key(language);
-            for s in self.scope.steals.iter().chain(self.scope.uses.iter()) {
-                if crate::resolve::language_key(&s.language) == key
-                    && !libraries.contains(&s.library)
-                {
-                    libraries.push(s.library.clone());
-                }
-            }
-        }
-        if libraries.is_empty() {
-            return Err(format!(
-                "foreign call `{}()@{}` requires a steal first: add `steal( lib @ {} )` before use",
-                function, language, language
-            ));
-        }
-        let sandbox = crate::environment::EnvironmentStore::from_env().language_dir(&canonical);
-        std::fs::create_dir_all(&sandbox)
-            .map_err(|e| format!("cannot create sandbox {}: {e}", sandbox.display()))?;
-        let bridge_key = format!("{}|{}", canonical, sandbox.display());
-        let mut last_err = String::new();
-        for library in &libraries {
-            let reply = {
-                let mut map = foreign_bridges()
-                    .lock()
-                    .map_err(|_| "bridge lock poisoned".to_string())?;
-                if !map.contains_key(&bridge_key) {
-                    let host = crate::bridge::HostBridge::start(&canonical, &sandbox)?;
-                    map.insert(bridge_key.clone(), host);
-                }
-                let host = map.get_mut(&bridge_key).unwrap();
-                host.call(library, fn_name, &json_args)
-            };
-            match reply {
-                Ok(value) => return Ok(self.json_to_value(&value)),
-                Err(e) => {
-                    last_err = e;
-                    // One library is the common case: report its error.
-                    if libraries.len() == 1 {
-                        break;
-                    }
-                }
-            }
-        }
-        Err(last_err)
-    }
-
-    fn json_to_value(&mut self, value: &serde_json::Value) -> Value {
-        match value {
-            serde_json::Value::Null => Value::Null,
-            serde_json::Value::Bool(b) => Value::Boolean(*b),
-            serde_json::Value::Number(n) => Value::Number(n.as_f64().unwrap_or(0.0)),
-            serde_json::Value::String(s) => Value::String(s.clone()),
-            serde_json::Value::Array(items) => {
-                let cell = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-                self.track_array(&cell);
-                let values: Vec<Value> = items.iter().map(|i| self.json_to_value(i)).collect();
-                *cell.borrow_mut() = values;
-                Value::Array(cell)
-            }
-            serde_json::Value::Object(map) => {
-                let cell =
-                    std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Value)>::new()));
-                self.track_object(&cell);
-                let fields: Vec<(String, Value)> = map
-                    .iter()
-                    .map(|(k, v)| (k.clone(), self.json_to_value(v)))
-                    .collect();
-                *cell.borrow_mut() = fields;
-                Value::Object(cell)
-            }
-        }
+        // The host bridge is removed: compiled programs lower every library
+        // through the WASM lane. The interpreter has no WASM guest instance,
+        // so foreign calls other than the guest builtin `print` report a
+        // named error instead of starting a language process.
+        let _ = (hint, library_hint, args);
+        Err(format!(
+            "foreign call `{}()@{}` needs the WASM lane: build with `rho build` instead of eval/REPL",
+            function, language
+        ))
     }
 
     /// The interpreter has no scheduler, so `spawn` runs the target inline
@@ -941,35 +867,6 @@ impl Interp {
             Value::String(s) => !s.is_empty(),
             Value::Array(a) => !a.borrow().is_empty(),
             Value::Object(o) => !o.borrow().is_empty(),
-        }
-    }
-}
-
-/// Persistent host-bridge processes, one per language and sandbox, shared
-/// across interpreters and closed when the process exits.
-fn foreign_bridges(
-) -> &'static std::sync::Mutex<HashMap<String, crate::bridge::HostBridge>> {
-    static BRIDGES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, crate::bridge::HostBridge>>> =
-        std::sync::OnceLock::new();
-    BRIDGES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-/// Convert an interpreter value to the JSON the host bridge speaks.
-fn value_to_json(v: &Value) -> serde_json::Value {
-    match v {
-        Value::Null => serde_json::Value::Null,
-        Value::Boolean(b) => serde_json::Value::Bool(*b),
-        Value::Number(n) => serde_json::Number::from_f64(*n)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        Value::String(s) => serde_json::Value::String(s.clone()),
-        Value::Array(a) => serde_json::Value::Array(a.borrow().iter().map(value_to_json).collect()),
-        Value::Object(o) => {
-            let mut map = serde_json::Map::new();
-            for (k, v) in o.borrow().iter() {
-                map.insert(k.clone(), value_to_json(v));
-            }
-            serde_json::Value::Object(map)
         }
     }
 }

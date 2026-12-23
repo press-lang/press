@@ -698,6 +698,138 @@ impl<'ctx> Codegen<'ctx> {
         self.arc_wrap_foreign_result(raw, "plugin")
     }
 
+    /// Generate Guest ABI callback trampolines for Press functions.
+    ///
+    /// A callback id is the stable FNV-1a hash of the function name. The
+    /// trampoline adapts the Guest ABI's `(press_val * args, argc)` convention
+    /// to the Press function's numeric or boxed ABI. The runtime checks the
+    /// arity before invoking the trampoline, so it can read exactly the
+    /// declared number of argument slots.
+    pub(super) fn register_guest_callbacks(&mut self) -> Result<(), String> {
+        if !self.owns_runtime {
+            return Ok(());
+        }
+        let register_ty = self.i64.fn_type(
+            &[
+                self.i64.into(),
+                self.i8_ptr.into(),
+                self.i32.into(),
+            ],
+            false,
+        );
+        let register = self
+            .module
+            .get_function("press_guest_register_callback_typed")
+            .unwrap_or_else(|| {
+                self.module
+                    .add_function("press_guest_register_callback_typed", register_ty, None)
+            });
+        let callback_ty = self.i64.fn_type(&[self.i64.ptr_type(AddressSpace::default()).into(), self.i32.into()], false);
+        let names = self.declared_functions.clone();
+        for (index, name) in names.iter().enumerate() {
+            if name == "main" {
+                continue;
+            }
+            let Some(target) = self.functions.get(name).cloned() else {
+                continue;
+            };
+            let arity = self.function_arity.get(name).copied().unwrap_or(0);
+            let numeric = self.numeric_functions.get(name).copied().unwrap_or(false);
+            let sanitized: String = name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                .collect();
+            let wrapper_name = format!("press_guest_callback_{index}_{sanitized}");
+            let wrapper = self.hidden_callback_fn(&wrapper_name, callback_ty);
+            let saved = self.builder.get_insert_block();
+            let entry = self.ctx.append_basic_block(wrapper, "entry");
+            self.builder.position_at_end(entry);
+            let params = wrapper.get_params();
+            let args = params[0].into_pointer_value();
+            let mut call_args: Vec<BasicMetadataValueEnum> = Vec::with_capacity(arity);
+            for arg_index in 0..arity {
+                let slot = unsafe {
+                    self.builder
+                        .build_gep(
+                            self.i64,
+                            args,
+                            &[self.i64.const_int(arg_index as u64, false).into()],
+                            "guest_cb_arg_slot",
+                        )
+                        .map_err(|e| e.to_string())?
+                };
+                let raw = self
+                    .builder
+                    .build_load(self.i64, slot, "guest_cb_arg")
+                    .map_err(|e| e.to_string())?
+                    .into_int_value();
+                if numeric {
+                    let number = self
+                        .builder
+                        .build_bit_cast(raw, self.f64, "guest_cb_number")
+                        .map_err(|e| e.to_string())?
+                        .into_float_value();
+                    call_args.push(number.into());
+                } else {
+                    let copied = self.emit_copy_boxed(raw);
+                    call_args.push(copied.into());
+                }
+            }
+            let call = self
+                .builder
+                .build_call(target, &call_args, "guest_cb_call")
+                .map_err(|e| e.to_string())?;
+            let result = match call.try_as_basic_value() {
+                ValueKind::Basic(BasicValueEnum::FloatValue(v)) => self
+                    .builder
+                    .build_bit_cast(v, self.i64, "guest_cb_result")
+                    .map_err(|e| e.to_string())?
+                    .into_int_value(),
+                ValueKind::Basic(BasicValueEnum::IntValue(v)) => v,
+                _ => return Err("guest callback target did not return a value".into()),
+            };
+            self.builder
+                .build_return(Some(&result.as_basic_value_enum()))
+                .map_err(|e| e.to_string())?;
+            if let Some(block) = saved {
+                self.builder.position_at_end(block);
+            }
+            let fp = self
+                .builder
+                .build_pointer_cast(
+                    wrapper.as_global_value().as_pointer_value(),
+                    self.i8_ptr,
+                    "guest_cb_fp",
+                )
+                .map_err(|e| e.to_string())?;
+            self.builder
+                .build_call(
+                    register,
+                    &[
+                        self.i64
+                            .const_int(crate::guest_abi::callback_id(name), false)
+                            .into(),
+                        fp.into(),
+                        self.i32.const_int(arity as u64, false).into(),
+                    ],
+                    "guest_cb_register",
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn hidden_callback_fn(
+        &self,
+        name: &str,
+        ty: inkwell::types::FunctionType<'ctx>,
+    ) -> FunctionValue<'ctx> {
+        let f = self.module.add_function(name, ty, None);
+        f.as_global_value()
+            .set_visibility(GlobalVisibility::Hidden);
+        f
+    }
+
     /// Every zero-argument function with the uniform `press_val` ABI becomes a
     /// plugin callback target. A separate process cannot `dlsym` a Press
     /// function, so the host needs its own name table; functions with the

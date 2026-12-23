@@ -9,10 +9,14 @@ pkg_dnf = "swift-lang"
 pkg_zypper = "swift"
 pkg_pacman = "swift"
 shim = "libpress_shim_swift.so"
-shim_lang = "wasm-frontend"
-shim_src = ""
+# Real Swift driver: builds the installed Swift package with host Swift >= 6.1
+# and the wasm32-unknown-wasi Swift SDK (`swift build --swift-sdk`); falls back
+# to the source-subset clang path when no Swift toolchain/SDK is available.
 frontend = "press_wasm_frontend swift {lib} {sandbox} {output}"
 frontend_tool = "press_wasm_frontend --version"
 frontend_version = "press_wasm_frontend --version"
-frontend_imports = ["env.press_rt_concat_raw=press_rt_concat_raw", "env.press_rt_put_raw=press_rt_put_raw"]
 threadsafe = "free"
+
+runtime = "swiftwasm"
+wasm_target = "wasm32-wasip1"
+imports = ["press", "wasi_snapshot_preview1"]

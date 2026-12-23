@@ -1,7 +1,6 @@
 pub mod abi;
 pub mod auto_steal;
-pub mod bridge;
-pub mod bridge_scripts;
+pub mod guest_abi;
 pub mod codegen;
 pub mod ecosystem;
 pub mod emit;

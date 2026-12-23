@@ -23,7 +23,7 @@ LLVM_SYS_211_PREFIX=/usr/lib/llvm-21 cargo build --release
 ./press
 ```
 
-`rho build` scans `.pressl` files for `steal()`/`use()` (including `steal(*AUTO*)`), writes `rho.list` and `pressINDEX/`, prepares language environments under `$HOME/.rho` (or `PRESS_RHO_HOME`), installs missing packages, lowers foreign calls through the WASM frontend or host bridge, and links the executable with `ld.lld`. Missing host toolchains are installed into the language sandbox without root when possible; otherwise `rho` asks before using the system package manager.
+`rho build` scans `.pressl` files for `steal()`/`use()` (including `steal(*AUTO*)`), writes `rho.list` and `pressINDEX/`, prepares language environments under `$HOME/.rho` (or `PRESS_RHO_HOME`), installs missing packages, lowers foreign calls through the WASM → LLVM lane (no host bridge), and links the executable with `ld.lld`. Missing host toolchains are installed into the language sandbox without root when possible; otherwise `rho` asks before using the system package manager.
 
 ## Example
 
@@ -44,7 +44,7 @@ update(x = add(1, 2))
 - In-process LLVM 21 optimization and object emission, with direct `ld.lld` linking; no C compiler driver is required.
 - Native arrays and objects, mandatory automatic reference counting (ARC) with cycle collection, `tidy()`/`gc()`, `try`, and `spawn`/`join`.
 - `steal()` and `use()` for libraries from C, C++, C#, Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript and WebAssembly. `steal(*AUTO*)` infers modules from calls.
-- A host bridge for native packages that a script frontend cannot lower to WASM.
+- Compiling each library from any ecosystem to WASM at build time. C and Rust compile through clang and cargo; JavaScript, TypeScript, Lua, Ruby, Python, PHP, Go and Swift run their real language runtimes in the guest; Java and Kotlin compile through TeaVM 0.10.0; C# publishes through .NET 10 WASI/Mono. Native C/C++ extensions compile for wasm32-wasi for Python, PHP, JavaScript, Lua and Ruby. `contref`/component-model binaries are rejected with named validate errors. See `FULL-WASM-LLVM-INTEGRATION-PLAN.md`.
 - Plugins with the `@tag` call form, plus the pressUI UI plugin.
 - A REPL interpreter (`presslang`) and agent tooling (`rho code`, `rho --agent`).
 

@@ -116,6 +116,10 @@ fn wat2wasm(wat: &str, dir: &Path) -> PathBuf {
     let wasm_path = dir.join("fixture.wasm");
     fs::write(&wat_path, wat).expect("write wat");
     let out = Command::new("wat2wasm")
+        .arg("--enable-multi-memory")
+        .arg("--enable-relaxed-simd")
+        .arg("--enable-threads")
+        .arg("--enable-memory64")
         .arg(&wat_path)
         .arg("-o")
         .arg(&wasm_path)
@@ -1056,6 +1060,92 @@ fn fixtures() -> Vec<Fixture> {
             oracle: true,
             capabilities: vec![],
         },
+        Fixture {
+            name: "multi_memory",
+            wat: r#"
+(module
+  (memory $a 1 2)
+  (memory $b 1 2)
+  (data (memory $b) (i32.const 0) "\2a\00\00\00")
+  (func (export "f") (result i32)
+    (i32.store (memory $b) (i32.const 4) (i32.load (memory $b) (i32.const 0)))
+    (memory.copy $b $b (i32.const 8) (i32.const 4) (i32.const 4))
+    (i32.add (i32.load (memory $b) (i32.const 8)) (memory.size $a))))
+"#,
+            calls: vec![call("f", vec![], Res::I32)],
+            oracle: true,
+            capabilities: vec![],
+        },
+        Fixture {
+            name: "memory64",
+            wat: r#"
+(module
+  (memory i64 1 2)
+  (data (i64.const 8) "\2a\00\00\00")
+  (func (export "f") (result i64)
+    (i64.store (i64.const 0) (i64.const 5))
+    (i64.add (i64.load (i64.const 0)) (i64.load (i64.const 8))))
+  (func (export "g") (result i64)
+    (i64.add (memory.grow (i64.const 1)) (memory.size))))
+"#,
+            calls: vec![
+                call("f", vec![], Res::I64),
+                call("g", vec![], Res::I64),
+            ],
+            oracle: true,
+            capabilities: vec![],
+        },
+        Fixture {
+            name: "threads_atomics",
+            wat: r#"
+(module
+  (memory 1 1 shared)
+  (func (export "f") (result i32)
+    (drop (i32.atomic.rmw.add (i32.const 0) (i32.const 5)))
+    (i32.atomic.store (i32.const 4) (i32.const 7))
+    (i32.add (i32.atomic.load (i32.const 0)) (i32.atomic.load (i32.const 4))))
+  (func (export "g") (result i32)
+    (i32.atomic.store (i32.const 8) (i32.const 100))
+    (drop (i32.atomic.rmw.cmpxchg (i32.const 8) (i32.const 100) (i32.const 200)))
+    (drop (i32.atomic.rmw.cmpxchg (i32.const 8) (i32.const 5) (i32.const 300)))
+    (i32.atomic.load (i32.const 8)))
+  (func (export "h") (result i32)
+    (i32.atomic.store (i32.const 12) (i32.const 5))
+    (i32.add
+      (memory.atomic.wait32 (i32.const 12) (i32.const 6) (i64.const -1))
+      (memory.atomic.notify (i32.const 12) (i32.const 1))))
+  (func (export "s") (result i32)
+    (i32.atomic.store8 (i32.const 16) (i32.const 255))
+    (i32.add
+      (i32.atomic.rmw8.add_u (i32.const 16) (i32.const 2))
+      (i32.atomic.load8_u (i32.const 16))))
+  (func (export "m") (result i64)
+    (i64.atomic.store (i32.const 24) (i64.const 4294967296))
+    (i64.atomic.rmw.add (i32.const 24) (i64.const 5))))
+"#,
+            calls: vec![
+                call("f", vec![], Res::I32),
+                call("g", vec![], Res::I32),
+                call("h", vec![], Res::I32),
+                call("s", vec![], Res::I32),
+                call("m", vec![], Res::I64),
+            ],
+            oracle: true,
+            capabilities: vec![],
+        },
+        Fixture {
+            name: "relaxed_simd",
+            wat: r#"
+(module
+  (func (export "f") (param f32) (result f32)
+    (f32x4.extract_lane 0
+      (f32x4.relaxed_madd (f32x4.splat (local.get 0))
+        (v128.const f32x4 2 0 0 0) (v128.const f32x4 1 0 0 0)))))
+"#,
+            calls: vec![call("f", vec![Arg::F32(3.0)], Res::F32)],
+            oracle: true,
+            capabilities: vec![],
+        },
     ]
 }
 
@@ -1266,6 +1356,156 @@ fn wasm_lower_multivalue_export_is_an_abi_stub_not_a_crash() {
     };
     let (lines, _) = run_differential(&fixture);
     assert_eq!(lines, vec!["pair TRAP".to_string(), "one 7".to_string()]);
+}
+
+#[test]
+fn wasm_lower_rejects_component_and_continuation_with_named_validate_errors() {
+    // Component encoding header (layer 1, version 13).
+    let component = b"\0asm\x0d\0\x01\0";
+    let err = press::wasm_lower::validate_lane(component).unwrap_err();
+    assert_eq!(err.stage, "validate", "got: {err}");
+    assert!(
+        err.message.contains("component model"),
+        "expected named component error, got: {}",
+        err.message
+    );
+    // type section: two types, func ()->() and (cont 0)
+    let cont_type = b"\0asm\x01\0\0\0\x01\x06\x02\x60\x00\x00\x5d\x00";
+    let err = press::wasm_lower::validate_lane(cont_type).unwrap_err();
+    assert_eq!(err.stage, "validate", "got: {err}");
+    assert!(
+        err.message.contains("continuation"),
+        "expected named continuation error, got: {}",
+        err.message
+    );
+    // type section: func (param (ref null cont))->()
+    let cont_ref = b"\0asm\x01\0\0\0\x01\x06\x01\x60\x01\x63\x68\x00";
+    let err = press::wasm_lower::validate_lane(cont_ref).unwrap_err();
+    assert_eq!(err.stage, "validate", "got: {err}");
+    assert!(
+        err.message.contains("continuation"),
+        "expected named contref error, got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn wasm_lower_shared_memory_with_per_thread_state_is_rejected() {
+    let bytes = wat::parse_str("(module (memory 1 1 shared))").expect("wat parse");
+    let ctx = inkwell::context::Context::create();
+    let mut opts = press::wasm_lower::LowerOptions::default();
+    opts.per_thread = true;
+    let err = press::wasm_lower::lower_module(&ctx, &bytes, &opts)
+        .err()
+        .expect("shared memory with per-thread guest state must reject");
+    assert_eq!(err.stage, "lower", "got: {err}");
+    assert!(
+        err.message.contains("shared memory"),
+        "expected named shared-memory error, got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn wasm_lower_shared_memory_futex_wait_notify_wakes_host_thread() {
+    if !cfg!(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )) {
+        return;
+    }
+    let Some(rustc) = locate("rustc") else {
+        return;
+    };
+    let wat_src = r#"
+(module
+  (memory 1 1 shared)
+  (func (export "setup") (result i32) (i32.const 0))
+  (func (export "get_marker") (result i32) (i32.atomic.load (i32.const 4)))
+  (func (export "wait") (param i32) (result i32)
+    (i32.atomic.store (i32.const 4) (i32.const 1))
+    (memory.atomic.wait32 (i32.const 0) (local.get 0) (i64.const 2000000000)))
+  (func (export "store_notify") (param i32) (result i32)
+    (i32.atomic.store (i32.const 0) (local.get 0))
+    (memory.atomic.notify (i32.const 0) (i32.const 1))))
+"#;
+    let bytes = wat::parse_str(wat_src).expect("wat parse");
+    let dir = temp_dir("futex");
+    let obj = dir.join("lowered.o");
+    press::wasm_lower::lower_to_object(&bytes, &press::wasm_lower::LowerOptions::default(), &obj)
+        .expect("lower shared memory module");
+    let harness = dir.join("harness.rs");
+    let harness_src = r#"#![allow(non_camel_case_types, dead_code)]
+use std::ffi::{CStr, c_char};
+#[repr(C)]
+struct FnEntry { name: *const c_char, f: usize }
+#[repr(C)]
+struct Shim { language: *const c_char, nfns: u32, _pad: u32, fns: *const FnEntry, _init: usize, _fini: usize }
+type PressFn = unsafe extern "C" fn(*const u64, u32, *mut u64) -> u32;
+extern "C" { fn press_shim_wasm_aot() -> *const Shim; }
+fn call_export(name: &str, args: &[u64]) -> (u32, i64) {
+    unsafe {
+        let shim = press_shim_wasm_aot();
+        let fns = std::slice::from_raw_parts((*shim).fns, (*shim).nfns as usize);
+        for e in fns {
+            if CStr::from_ptr(e.name).to_str().unwrap() == name {
+                let f: PressFn = std::mem::transmute(e.f);
+                let mut out: u64 = 0;
+                let status = f(args.as_ptr(), args.len() as u32, &mut out as *mut u64);
+                return (status, f64::from_bits(out) as i64);
+            }
+        }
+        panic!("export {name} not found");
+    }
+}
+fn main() {
+    assert_eq!(call_export("setup", &[]), (0, 0));
+    assert_eq!(call_export("store_notify", &[0]), (0, 0));
+    let waiter = std::thread::spawn(|| call_export("wait", &[0]));
+    for _ in 0..2000 {
+        let (s, m) = call_export("get_marker", &[]);
+        assert_eq!(s, 0);
+        if m == 1 { break; }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let (ns, woken) = call_export("store_notify", &[42]);
+    let (ws, wait_result) = waiter.join().unwrap();
+    println!("{} {} {} {} {}", ns, woken, ws, wait_result, call_export("get_marker", &[]).1);
+}
+"#;
+    fs::write(&harness, harness_src).expect("write harness");
+    let exe = dir.join("harness");
+    let compiled = Command::new(rustc)
+        .args(["--edition", "2021", "-O", "-C", "relocation-model=static"])
+        .arg(&harness)
+        .arg("-o")
+        .arg(&exe)
+        .arg("-C")
+        .arg(format!("link-arg={}", obj.display()))
+        .output()
+        .expect("run rustc");
+    assert!(
+        compiled.status.success(),
+        "harness compile failed:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let out = Command::new(&exe).output().expect("run harness");
+    assert!(
+        out.status.success(),
+        "harness failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let vals: Vec<i64> = stdout
+        .split_whitespace()
+        .map(|s| s.parse().expect("harness integer"))
+        .collect();
+    assert_eq!(vals, vec![0, 1, 0, 0, 1], "stdout: {stdout}");
 }
 
 /// §21.5 fuzz gate: `wasm-smith` modules must validate-or-reject cleanly

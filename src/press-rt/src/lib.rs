@@ -31,9 +31,7 @@ use std::ptr;
 /// ARC block allocation + retain/release (plan §20). Linked into every
 /// `ARC` program; the plugin-host code below is unaffected.
 pub mod arc;
-mod bridge;
-#[path = "../../bridge_scripts.rs"]
-mod bridge_scripts;
+mod guest_abi;
 mod plugin;
 mod plugin_server;
 mod sys;

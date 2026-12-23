@@ -32,14 +32,12 @@ pub(crate) fn build_plugin_host(
         crate_dir.join("build.rs"),
         crate_dir.join("src/lib.rs"),
         crate_dir.join("src/arc.rs"),
-        crate_dir.join("src/bridge.rs"),
+        crate_dir.join("src/guest_abi.rs"),
         crate_dir.join("src/plugin.rs"),
         crate_dir.join("src/plugin_server.rs"),
         crate_dir.join("src/sys.rs"),
         crate_dir.join("src/value.rs"),
         crate_dir.join("src/wire.rs"),
-        crate_dir.join("../bridge_scripts.rs"),
-        crate_dir.join("../bridge_loaders/PressBridge.java"),
         crate_dir.join("empty_plugins_gen.rs"),
     ];
     let mut digest_input = Vec::new();

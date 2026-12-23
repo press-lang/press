@@ -369,14 +369,10 @@ pub(crate) fn build_with_llvm(
     let mut runtime_objects: std::collections::BTreeSet<Option<String>> =
         std::collections::BTreeSet::new();
     for shim in shims {
-        match shim.def.shim_lang.as_deref() {
-            Some("wasm-aot") => {
-                runtime_objects.insert(None);
-            }
-            Some("wasm-frontend") => {
-                runtime_objects.insert(Some(shim.def.key.clone()));
-            }
-            _ => {}
+        if shim.def.shim_lang.as_deref() == Some("wasm-aot") {
+            runtime_objects.insert(None);
+        } else if shim.def.is_wasm_frontend() {
+            runtime_objects.insert(Some(shim.def.key.clone()));
         }
     }
     for language in runtime_objects {
@@ -390,7 +386,7 @@ pub(crate) fn build_with_llvm(
     for shim in shims {
         let def = &shim.def;
         let getter = &shim.getter;
-        let is_wasm = matches!(def.shim_lang.as_deref(), Some("wasm-aot") | Some("wasm-frontend"));
+        let is_wasm = def.shim_lang.as_deref() == Some("wasm-aot") || def.is_wasm_frontend();
         if !is_wasm {
             if let Some(flags) = &def.shim_ldflags {
                 let flags = expand_env_vars(flags)?;
@@ -409,15 +405,10 @@ pub(crate) fn build_with_llvm(
         }
     }
 
-    // press_rt also carries the ARC slow paths (§20.2: press_arc_alloc,
-    // retain/release LOCAL+ATOMIC. press_rt links press_arc_alloc unconditionally;
-    // with no plugins its generated table is empty and the host stays inert.
-    // Every wasm-frontend language links the host bridge by default, so
-    // stolen libraries execute real code. The bundle provides the bridge
-    // runtime (`press_rt`) as well as ARC.
-    let has_bridge = shims
-        .iter()
-        .any(|s| s.def.shim_lang.as_deref() == Some("wasm-frontend"));
+    // press_rt carries the ARC slow paths (§20.2: press_arc_alloc,
+    // retain/release LOCAL+ATOMIC. The host bridge is removed: wasm-frontend
+    // builds link only the shared WASM runtime object, never press_rt for a
+    // language process.
     // Plugin host runtime: one object for the runtime and one generated from
     // the pinned installs, so the produced binary carries the exact plugin
     // versions the project agreed to. A plugin-mode build also needs
@@ -428,7 +419,7 @@ pub(crate) fn build_with_llvm(
             || build_plugin_host(progress, root, plugins, &rt_features),
         )?;
         objects.extend(objects_new);
-    } else if arc || has_bridge || analysis.uses_tidy || plugin_server.is_some() {
+    } else if arc || analysis.uses_tidy || plugin_server.is_some() {
         let _ = plugin_server.as_ref();
         let objects_new = progress.step("Build press_rt (ARC runtime)", || {
             build_plugin_host(progress, root, plugins, &rt_features)

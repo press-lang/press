@@ -171,7 +171,7 @@ pub(super) fn fill_press_index_members(
             .unwrap_or_else(|_| language.clone());
         let sandbox = store.language_dir(&canonical);
         for entry in entries {
-            let members = press::bridge::scan_library_members(&canonical, &sandbox, &entry.library);
+            let members = press::guest_abi::scan_library_members(&canonical, &sandbox, &entry.library);
             if members.is_empty() {
                 continue;
             }

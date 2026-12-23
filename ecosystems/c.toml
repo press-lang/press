@@ -8,10 +8,11 @@ pkg_dnf = "gcc"
 pkg_zypper = "gcc"
 pkg_pacman = "gcc"
 shim = "libpress_shim_c.so"
-shim_lang = "wasm-frontend"
-shim_src = ""
 frontend = "press_wasm_frontend c {lib} {sandbox} {output}"
 frontend_tool = "press_wasm_frontend --version"
 frontend_version = "press_wasm_frontend --version"
-frontend_imports = ["env.press_rt_concat_raw=press_rt_concat_raw", "env.press_rt_put_raw=press_rt_put_raw"]
 threadsafe = "free"
+
+runtime = "wasi-sdk"
+wasm_target = "wasm32-wasip1"
+imports = ["press", "wasi_snapshot_preview1"]

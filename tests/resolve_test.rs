@@ -259,7 +259,13 @@ fn builtin_registry_matches_toml_sources() {
     for (alias, key) in [("rb", "ruby"), ("lua54", "lua")] {
         let def = press::ecosystem::resolve_language_in(&registry, alias).unwrap();
         assert_eq!(def.key, key);
-        assert!(def.shim_src.is_some(), "{} has no shim source", key);
+        // The WASM lane replaced `shim_src`: every language declares a real
+        // frontend command, runtime asset and WASM target.
+        assert!(def.is_wasm_frontend(), "{key} has no WASM frontend");
+        assert!(def.frontend.is_some(), "{key} has no frontend command");
+        assert!(def.runtime.is_some(), "{key} has no runtime asset");
+        assert!(def.wasm_target.is_some(), "{key} has no wasm target");
+        assert!(!def.imports.is_empty(), "{key} imports nothing");
     }
 }
 

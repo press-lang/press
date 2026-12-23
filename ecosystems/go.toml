@@ -9,10 +9,13 @@ pkg_dnf = "golang"
 pkg_zypper = "go"
 pkg_pacman = "go"
 shim = "libpress_shim_go.so"
-shim_lang = "wasm-frontend"
-shim_src = ""
+# Real Go driver: builds the installed package with GOOS=wasip1 GOARCH=wasm
+# and //go:wasmexport wrappers; needs a host Go >= 1.24 at build time.
 frontend = "press_wasm_frontend go {lib} {sandbox} {output}"
 frontend_tool = "press_wasm_frontend --version"
 frontend_version = "press_wasm_frontend --version"
-frontend_imports = ["env.press_rt_concat_raw=press_rt_concat_raw", "env.press_rt_put_raw=press_rt_put_raw"]
 threadsafe = "free"
+
+runtime = "go-wasi"
+wasm_target = "wasm32-wasip1"
+imports = ["press", "wasi_snapshot_preview1"]

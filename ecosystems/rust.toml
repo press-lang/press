@@ -9,10 +9,11 @@ pkg_dnf = "cargo"
 pkg_zypper = "cargo"
 pkg_pacman = "rust"
 shim = "libpress_shim_rust.so"
-shim_lang = "wasm-frontend"
-shim_src = ""
 frontend = "press_wasm_frontend rust {lib} {sandbox} {output}"
 frontend_tool = "press_wasm_frontend --version"
 frontend_version = "press_wasm_frontend --version"
-frontend_imports = ["env.press_rt_concat_raw=press_rt_concat_raw", "env.press_rt_put_raw=press_rt_put_raw"]
 threadsafe = "free"
+
+runtime = "rust-wasm32-wasip1"
+wasm_target = "wasm32-wasip1"
+imports = ["press", "wasi_snapshot_preview1"]

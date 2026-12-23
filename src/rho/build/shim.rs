@@ -73,7 +73,6 @@ fn run_wasm_frontend(
     root: &Path,
     shim: &ShimBuild,
     store: &EnvironmentStore,
-    bridge_forced: bool,
     members: &str,
 ) -> Result<Vec<u8>, String> {
     let def = &shim.def;
@@ -119,9 +118,6 @@ fn run_wasm_frontend(
     ));
     let mut frontend = press::shell_command(&command);
     frontend.current_dir(root);
-    if bridge_forced {
-        frontend.env("PRESS_WASM_BRIDGE", "1");
-    }
     if !members.is_empty() {
         frontend.env("PRESS_WASM_MEMBERS", members);
     }
@@ -158,7 +154,7 @@ pub(crate) fn build_wasm_runtime(
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("cannot create {}: {}", out_dir.display(), e))?;
     let label = language
-        .map(|l| press::bridge::symbol_part(l))
+        .map(|l| press::guest_abi::symbol_part(l))
         .unwrap_or_else(|| "generic".to_string());
     let mut digest_parts: Vec<&[u8]> = vec![
         press::wasm_runtime::RUNTIME_VERSION.as_bytes(),
@@ -207,7 +203,6 @@ fn run_frontend_one(
     shim: &ShimBuild,
     store: &EnvironmentStore,
     library: &str,
-    bridge_forced: bool,
     member_sigs: &[(String, usize)],
 ) -> Result<Vec<u8>, String> {
     let def = &shim.def;
@@ -215,7 +210,7 @@ fn run_frontend_one(
         .frontend
         .as_deref()
         .ok_or_else(|| format!("language '{}' has no frontend command", def.key))?;
-    let part = press::bridge::symbol_part(library);
+    let part = press::guest_abi::symbol_part(library);
     let output = store.shims_dir().join(format!(
         ".frontend-{}-{}-{}.wasm",
         def.key,
@@ -246,9 +241,6 @@ fn run_frontend_one(
     progress.log(format!("running {} frontend: {}", def.key, command));
     let mut frontend = press::shell_command(&command);
     frontend.current_dir(root);
-    if bridge_forced {
-        frontend.env("PRESS_WASM_BRIDGE", "1");
-    }
     let names: Vec<String> = member_sigs.iter().map(|(n, _)| n.clone()).collect();
     if !names.is_empty() {
         frontend.env("PRESS_WASM_MEMBERS", names.join(","));
@@ -558,7 +550,7 @@ fn rust_wrapper_source(crate_ident: &str, crate_dir: &Path, wanted: &[String]) -
             };
             source.push_str(&format!(
                 "#[unsafe(no_mangle)]\npub extern \"C\" fn press_fn_{}(", 
-                press::bridge::symbol_part(name)
+                press::guest_abi::symbol_part(name)
             ));
             source.push_str(&c_params.join(", "));
             source.push_str(&format!(") -> {} {{\n", ret_c));
@@ -591,7 +583,7 @@ fn prepare_rust_wrapper(
     if def.key != "rust" || library.is_empty() || def.is_builtin_library(library) {
         return Ok(());
     }
-    let lib_part = press::bridge::symbol_part(library);
+    let lib_part = press::guest_abi::symbol_part(library);
     let out_path = sandbox.join(format!("lib{}.so", lib_part));
     let src_dir = sandbox.join("src");
     let lib_rs = src_dir.join("lib.rs");
@@ -954,8 +946,8 @@ fn swift_wrapper_source(
                 imports.insert(module.clone());
                 functions.push_str(&format!(
                     "@_cdecl(\"press_call_{}\")\npub public func press_call_{}(_ arg_json: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {{\n",
-                    press::bridge::symbol_part(name),
-                    press::bridge::symbol_part(name)
+                    press::guest_abi::symbol_part(name),
+                    press::guest_abi::symbol_part(name)
                 ).replace("pub public func", "public func"));
                 functions.push_str("    let data = Data(String(cString: arg_json!).utf8)\n");
                 functions.push_str("    let args = ((try? JSONSerialization.jsonObject(with: data)) as? [Any]) ?? []\n");
@@ -1043,7 +1035,7 @@ fn prepare_swift_wrapper(
     if def.key != "swift" || library.is_empty() || def.is_builtin_library(library) {
         return Ok(());
     }
-    let lib_part = press::bridge::symbol_part(library);
+    let lib_part = press::guest_abi::symbol_part(library);
     let pkg_dir = sandbox.join("pkgs").join(library);
     if !pkg_dir.is_dir() {
         return Err(format!(
@@ -1185,7 +1177,7 @@ fn prepare_go_plugin(
             library, library
         ));
     }
-    let lib_part = press::bridge::symbol_part(library);
+    let lib_part = press::guest_abi::symbol_part(library);
     let src_name = format!("press_plugin_{}.go", lib_part);
     let src_path = sandbox.join(&src_name);
     let out_name = format!("lib{}.so", lib_part);
@@ -1245,7 +1237,6 @@ fn build_wasm_frontend_shim(
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("cannot create {}: {}", out_dir.display(), e))?;
     let sandbox = store.language_dir(&def.key);
-    let native = press::bridge::native_files(&def.key, &sandbox);
     let dump_ir = std::env::var_os("PRESS_WASM_DUMP_IR").is_some_and(|v| {
         let v = v.to_string_lossy();
         v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
@@ -1259,7 +1250,6 @@ fn build_wasm_frontend_shim(
     let mut aggregate_entries: Vec<(String, String)> = Vec::new();
     let mut aggregate_inits: Vec<String> = Vec::new();
     let mut aggregate_finis: Vec<String> = Vec::new();
-    let mut logged_loader = false;
     let mut seen_libraries: HashSet<String> = HashSet::new();
 
     for entry in &shim.entries {
@@ -1267,46 +1257,6 @@ fn build_wasm_frontend_shim(
         if !seen_libraries.insert(library.clone()) {
             continue;
         }
-        let requested = shim.bridge.iter().any(|b| {
-            b == &press::bridge::bridge_key(&def.key, library) || b == library
-        });
-        let library_native: Vec<String> = native
-            .iter()
-            .filter(|p| {
-                let p = p.as_str();
-                p == library
-                    || p.starts_with(&format!("{library}/"))
-                    || p.contains(&format!("/{library}/"))
-                    || p.contains(library)
-            })
-            .cloned()
-            .collect();
-        // Real library execution is the default. The host bridge runs the
-        // installed library in its own language instead of returning a stub.
-        let forced_bridge = true;
-        if forced_bridge {
-            let reason = if requested {
-                "forced by rho.list bridge".to_string()
-            } else if !library_native.is_empty() {
-                format!("native files: {}", library_native.join(", "))
-            } else {
-                "default library execution".to_string()
-            };
-            progress.log(format!(
-                "using host bridge for {}:{} ({})",
-                def.key, library, reason
-            ));
-            if !logged_loader {
-                let loader = press::bridge::loader_script(&def.key);
-                progress.log(format!(
-                    "host bridge loader for {} ready ({} bytes)",
-                    def.key,
-                    loader.len()
-                ));
-                logged_loader = true;
-            }
-        }
-
         // Member list: hand-curated pressINDEX entries first, then the source
         // scan; arities come from pressINDEX (`member_arities`), the scanner,
         // or default 2.
@@ -1340,7 +1290,7 @@ fn build_wasm_frontend_shim(
                 }
             }
         }
-        let scanned = press::bridge::scan_library_arities(&def.key, &sandbox, library);
+        let scanned = press::guest_abi::scan_library_arities(&def.key, &sandbox, library);
         if members.is_empty() {
             members = scanned.iter().map(|(n, _)| n.clone()).collect();
         }
@@ -1363,8 +1313,8 @@ fn build_wasm_frontend_shim(
             // Call sites may use `lib.member`, the bare member name, or a
             // module-table path whose last segment is the member (for example
             // Lua `function M.greet` scanned as `M.greet` but called as
-            // `mymod.greet`). The host bridge loaders accept these forms, so
-            // register the spellings in the descriptor.
+            // `mymod.greet`). The guest ABI accepts these forms, so register
+            // the spellings in the descriptor.
             let bare_from_lib = name.strip_prefix(&format!("{library}."));
             if let Some(bare) = bare_from_lib {
                 if !bare.is_empty() {
@@ -1390,24 +1340,19 @@ fn build_wasm_frontend_shim(
             sig_map.insert(name, arity);
         }
         let member_sigs: Vec<(String, usize)> = sig_map.into_iter().collect();
-        prepare_go_plugin(progress, def, &sandbox, library, &members)?;
-        prepare_rust_wrapper(progress, def, &sandbox, library, &wanted_calls)?;
-        prepare_swift_wrapper(progress, def, &sandbox, library, &wanted_calls)?;
-
+        let _ = &wanted_calls;
         let wasm = run_frontend_one(
             progress,
             root,
             shim,
             &store,
             library,
-            forced_bridge,
             &member_sigs,
         )?;
 
-        let lib_part = press::bridge::symbol_part(library);
+        let lib_part = press::guest_abi::symbol_part(library);
         let lib_getter = format!("{getter}__{lib_part}");
-        let prefix = format!("press_{}_{}", press::bridge::symbol_part(&def.key), lib_part);
-        let support_sym = press::bridge::support_symbol(&def.key, library);
+        let prefix = format!("press_{}_{}", press::guest_abi::symbol_part(&def.key), lib_part);
         let members_key: String = member_sigs
             .iter()
             .map(|(n, a)| format!("{n}:{a}"))
@@ -1417,14 +1362,12 @@ fn build_wasm_frontend_shim(
             lib_getter.as_bytes(),
             shim.runtime_version.as_bytes(),
             members_key.as_bytes(),
-            &[forced_bridge as u8],
             &[(def.thread_class() == "free") as u8],
             frontend_cmd.as_bytes(),
             frontend_version.as_bytes(),
             &wasm,
             lane_version.as_bytes(),
             def.shim_lang.as_deref().unwrap_or("").as_bytes(),
-            support_sym.as_bytes(),
             &[dump_ir as u8],
         ])?;
         let short: String = digest.chars().take(16).collect();
@@ -1450,7 +1393,16 @@ fn build_wasm_frontend_shim(
             opts.symbol_prefix = prefix.clone();
             opts.capabilities = def.capabilities.clone();
             opts.preopen_dir = Some(baked_sandbox.display().to_string());
-            for binding in &def.frontend_imports {
+            let mut bindings = def.frontend_imports.clone();
+            for (imp, sym) in [
+                ("env.press_rt_concat_raw", "press_rt_concat_raw"),
+                ("env.press_rt_put_raw", "press_rt_put_raw"),
+            ] {
+                if !bindings.iter().any(|b| b.starts_with(&format!("{imp}="))) {
+                    bindings.push(format!("{imp}={sym}"));
+                }
+            }
+            for binding in &bindings {
                 let (imp, symbol) = binding.split_once('=').ok_or_else(|| {
                     format!(
                         "language '{}' frontend_imports entry `{}` must be `module.name=symbol`",
@@ -1470,9 +1422,6 @@ fn build_wasm_frontend_shim(
                     symbol.to_string()
                 };
                 opts.bind_host_import(module.trim(), name.trim(), &bound);
-            }
-            if forced_bridge {
-                opts.bind_host_import("env", "press_bridge_call", &support_sym);
             }
             opts.dump_ir = dump_ir;
             opts.per_thread = def.thread_class() == "free";
@@ -1505,66 +1454,37 @@ fn build_wasm_frontend_shim(
         };
         objects.push(lib_object);
 
-        if forced_bridge {
-            let base = format!("press_bridge_{}_{}.o", press::bridge::symbol_part(&def.key), lib_part);
-            let support_digest = sha256_of_parts(&[
-                def.key.as_bytes(),
-                library.as_bytes(),
-                members_key.as_bytes(),
-                baked_sandbox.display().to_string().as_bytes(),
-                b"bridge-support-v3",
-            ])?;
-            let sshort: String = support_digest.chars().take(16).collect();
-            let support_obj = out_dir.join(format!("{}.{}.o", base.trim_end_matches(".o"), sshort));
-            if !(support_obj.is_file() && shim_object_intact(&support_obj)) {
-                let counter = BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let tmp = out_dir.join(format!(
-                    ".{}.{}.{}.o",
-                    base.trim_end_matches(".o"),
-                    std::process::id(),
-                    counter
-                ));
-                progress.step(format!("Build bridge support ({library})"), || {
-                    press::bridge::emit_bridge_support_object(
-                        &tmp,
-                        &def.key,
-                        library,
-                        &baked_sandbox,
-                        &member_sigs,
-                    )
-                })?;
-                let built = fs::read(&tmp)
-                    .map_err(|e| format!("cannot read bridge support for {library}: {e}"))?;
-                let recorded = sha256_of_parts(&[built.as_slice()])?;
-                let dt = out_dir.join(format!(
-                    ".bridge_{}.{}.{}.sha256",
-                    lib_part,
-                    std::process::id(),
-                    counter
-                ));
-                fs::write(&dt, format!("{recorded}\n"))
-                    .map_err(|e| format!("cannot record bridge digest: {e}"))?;
-                let _ = fs::rename(&dt, shim_digest_path(&support_obj));
-                fs::rename(&tmp, &support_obj)
-                    .map_err(|e| format!("failed to publish bridge support: {e}"))?;
-            }
-            objects.push(support_obj);
+        // Aggregate only the functions the validated guest module really
+        // exports. The old stub frontend always emitted a fixed builtin
+        // surface; a real C/Rust module exports just its own symbols.
+        let actual_exports = press::wasm_lower::wasm_export_names(&wasm)
+            .map_err(|e| e.to_string())?;
+        let mut export_entries: Vec<(String, String)> = Vec::new();
+        for exp in &actual_exports {
+            export_entries.push((
+                exp.clone(),
+                format!("{prefix}$entry_{}", press::guest_abi::symbol_part(exp)),
+            ));
         }
-
-        let export_names = press::bridge::guest_export_names(
-            &member_sigs.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
-        );
-        for name in export_names {
+        // Register dotted call spellings (lib.member, module.member) whose
+        // final segment is an actual guest export.
+        for (member, _) in &member_sigs {
+            if export_entries.iter().any(|(n, _)| n == member) {
+                continue;
+            }
+            let last = member.rsplit('.').next().unwrap_or(member);
+            if let Some(exp) = actual_exports.iter().find(|e| e.as_str() == last) {
+                export_entries.push((
+                    member.clone(),
+                    format!("{prefix}$entry_{}", press::guest_abi::symbol_part(exp)),
+                ));
+            }
+        }
+        for (name, sym) in export_entries {
             if aggregate_entries.iter().any(|(n, _)| n == &name) {
                 continue;
             }
-            aggregate_entries.push((
-                name.clone(),
-                format!(
-                    "{prefix}$entry_{}",
-                    press::bridge::symbol_part(&name)
-                ),
-            ));
+            aggregate_entries.push((name, sym));
         }
         aggregate_inits.push(format!("{prefix}$shim_init"));
         aggregate_finis.push(format!("{prefix}$shim_fini"));
@@ -1638,7 +1558,7 @@ pub(crate) fn build_shim(
     let def = &shim.def;
     let is_rust = def.shim_lang.as_deref() == Some("rust");
     let is_wasm_aot = def.shim_lang.as_deref() == Some("wasm-aot");
-    let is_wasm_frontend = def.shim_lang.as_deref() == Some("wasm-frontend");
+    let is_wasm_frontend = def.is_wasm_frontend();
     if is_wasm_frontend {
         return build_wasm_frontend_shim(progress, root, shim);
     }
@@ -1672,32 +1592,9 @@ pub(crate) fn build_shim(
         let v = v.to_string_lossy();
         v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
     });
-    // Native-package bridge (docs/wasm-every-language-plan.md): a package
-    // with native files, or one listed in rho.list `bridge`, runs through the
-    // host bridge. Tell the user when the bridge is used.
     let sandbox = store.language_dir(&def.key);
-    // Host bridge is the default execution path for every wasm-frontend
-    // language: stolen libraries run real code, never a stub.
-    let forced_bridge = true;
-    let mut bridge_notes = Vec::new();
     let mut member_lists = Vec::new();
     for entry in &shim.entries {
-        let native = press::bridge::native_files(&def.key, &sandbox);
-        let requested = shim.bridge.iter().any(|b| {
-            b == &press::bridge::bridge_key(&def.key, &entry.library)
-                || b == &entry.library
-        });
-        let reason = if requested {
-            "forced by rho.list bridge".to_string()
-        } else if !native.is_empty() {
-            format!("native files: {}", native.join(", "))
-        } else {
-            "default library execution".to_string()
-        };
-        bridge_notes.push(format!(
-            "using host bridge for {}:{} ({})",
-            def.key, entry.library, reason
-        ));
         let index = root
             .join("pressINDEX")
             .join(&def.key)
@@ -1716,19 +1613,6 @@ pub(crate) fn build_shim(
             }
         }
     }
-    for note in &bridge_notes {
-        progress.log(note.clone());
-    }
-    if forced_bridge {
-        // Keep the embedded loader script in the `rho` binary and make the
-        // bridge decision visible in the build log.
-        let loader = press::bridge::loader_script(&def.key);
-        progress.log(format!(
-            "host bridge loader for {} ready ({} bytes)",
-            def.key,
-            loader.len()
-        ));
-    }
     let members = member_lists.join(",");
 
     // Frontend-driven WASM builds (docs/wasm-every-language-plan.md): run the
@@ -1740,7 +1624,6 @@ pub(crate) fn build_shim(
             root,
             shim,
             &store,
-            forced_bridge,
             &members,
         )?)
     } else {
@@ -1862,7 +1745,6 @@ pub(crate) fn build_shim(
         getter.as_bytes(),
         shim.runtime_version.as_bytes(),
         members.as_bytes(),
-        &[forced_bridge as u8],
         &source_bytes,
         &header_bytes,
         cxx.as_bytes(),

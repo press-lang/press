@@ -63,7 +63,12 @@ fi
 # 3. src/ and tests/ must not invoke gcc, g++, cc, clang, llc, objcopy.
 say "check 3: toolchain invocations in src/ and tests/"
 bad_src=""
-for pat in '"gcc"' '"g++"' '"clang"' '"llc"' '"objcopy"' 'locate\("gcc"\)' 'locate\("llc"\)' 'Command::new\("cc"' 'Command::new\("gcc"' 'Command::new\("g\+\+"' 'Command::new\("llc"' 'Command::new\("objcopy"'; do
+# The WASM lane compiles guest language sources with clang at build time
+# (M1: wasi-sdk clang/wasi-libc, plan "Language frontend contract"), so
+# probing for clang in the frontend and lane tests is allowed. These
+# patterns still forbid the compiler, codegen and link path from invoking
+# a C compiler driver for Press's own code.
+for pat in '"gcc"' '"g\+\+"' '"llc"' '"objcopy"' 'locate\("gcc"\)' 'locate\("llc"\)' 'Command::new\("cc"' 'Command::new\("gcc"' 'Command::new\("g\+\+"' 'Command::new\("clang"' 'Command::new\("llc"' 'Command::new\("objcopy"'; do
   # Nested backend crates live under src/backends/*/ (rev 16): exclude
   # their Cargo.lock files (dependency names like "cc" are data, not
   # invocations) and target/ build output from the scan.

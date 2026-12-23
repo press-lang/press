@@ -108,7 +108,7 @@ the first NUL byte, so they cannot carry NUL.
 
 A RESULT or CALLBACK_RESULT value of kind 5 becomes a Press error with that
 message. Plugin handlers return `Err(message)` in this way. Plugins must not
-panic across the protocol. The SDK converts a panic into an error value.
+panic across the protocol. A plugin turns a panic into an error value.
 
 ## Lifecycle
 

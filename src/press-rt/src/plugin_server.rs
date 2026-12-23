@@ -4,14 +4,21 @@
 //! The host starts the binary and talks over stdin (fd 0) and stdout (fd 1).
 //! We read frames with plain stdin/stdout (not socket calls) so the same
 //! binary works when a test drives it through pipes.
+//!
+//! A plugin export may need the host to run a zero-argument Press function
+//! (the pressUI `run("view")` frame loop). [`press_plugin_host_callback`]
+//! sends `CALLBACK` and keeps servicing nested `CALL` frames (the UI widget
+//! calls made by the host view) until the host answers with
+//! `CALLBACK_RESULT`.
 
 use std::ffi::{c_char, c_void};
 use std::io::{self, Read, Write};
+use std::ptr;
 
 use crate::sys::c_str;
 use crate::value::{error_value, press_val};
 use crate::wire::{
-    Buf, Cursor, MAX_FRAME, M_CALL, M_CALLBACK_RESULT, M_HELLO, M_HELLO_REPLY, M_RESULT,
+    Buf, Cursor, MAX_FRAME, M_CALL, M_CALLBACK, M_CALLBACK_RESULT, M_HELLO, M_HELLO_REPLY, M_RESULT,
     M_SHUTDOWN, PROTOCOL_VERSION,
 };
 
@@ -26,7 +33,29 @@ pub struct PressPluginExport {
     pub call: *const c_void,
 }
 
-fn read_frame_in(r: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+/// Active server state, stored while `press_plugin_serve` runs so a host
+/// callback can read and write frames without a second handle on the pipes.
+/// The server is single-threaded: the callback runs on the same thread as the
+/// serve loop, which is parked inside the export call while the callback runs.
+struct ServerIo {
+    input: *mut io::StdinLock<'static>,
+    output: *mut io::StdoutLock<'static>,
+    exports: *const PressPluginExport,
+    n_exports: u32,
+    tag: *const c_char,
+    next_callback_id: u64,
+}
+
+static mut SERVER_IO: ServerIo = ServerIo {
+    input: ptr::null_mut(),
+    output: ptr::null_mut(),
+    exports: ptr::null(),
+    n_exports: 0,
+    tag: ptr::null(),
+    next_callback_id: 1,
+};
+
+fn read_frame_in(r: &mut io::StdinLock<'static>) -> io::Result<Option<Vec<u8>>> {
     let mut header = [0u8; 4];
     match r.read_exact(&mut header) {
         Ok(()) => {}
@@ -45,13 +74,37 @@ fn read_frame_in(r: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(buf))
 }
 
-fn write_frame_out(w: &mut impl Write, payload: &[u8]) -> io::Result<()> {
+fn write_frame_out(w: &mut io::StdoutLock<'static>, payload: &[u8]) -> io::Result<()> {
     w.write_all(&(payload.len() as u32).to_be_bytes())?;
     w.write_all(payload)?;
     w.flush()
 }
 
-fn send_result(out: &mut impl Write, call_id: u64, value: press_val) -> io::Result<()> {
+fn read_frame_server() -> io::Result<Option<Vec<u8>>> {
+    let server = unsafe { &mut *ptr::addr_of_mut!(SERVER_IO) };
+    if server.input.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "plugin server is not running",
+        ));
+    }
+    let r = unsafe { &mut *server.input };
+    read_frame_in(r)
+}
+
+fn write_frame_server(payload: &[u8]) -> io::Result<()> {
+    let server = unsafe { &mut *ptr::addr_of_mut!(SERVER_IO) };
+    if server.output.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "plugin server is not running",
+        ));
+    }
+    let w = unsafe { &mut *server.output };
+    write_frame_out(w, payload)
+}
+
+fn result_frame(call_id: u64, value: press_val) -> Vec<u8> {
     let mut values = Buf::new();
     values.put_value(value);
     if values.err.is_some() {
@@ -65,7 +118,154 @@ fn send_result(out: &mut impl Write, call_id: u64, value: press_val) -> io::Resu
     frame.put_u8(M_RESULT);
     frame.put_u64(call_id);
     frame.put_bytes(&values.data);
-    write_frame_out(out, &frame.data)
+    frame.data
+}
+
+/// Handle one `CALL` frame: decode the call, run the export, and write the
+/// `RESULT` frame. Used by the main serve loop and re-entered for nested
+/// widget calls made while a host callback is outstanding.
+fn dispatch_call_frame(frame: &[u8]) -> bool {
+    let server = unsafe { &*ptr::addr_of!(SERVER_IO) };
+    let tag = unsafe { c_str(server.tag).to_string_lossy().into_owned() };
+    let exports: &[PressPluginExport] =
+        if server.exports.is_null() || server.n_exports == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(server.exports, server.n_exports as usize) }
+        };
+    let mut cur = Cursor::new(&frame[1..]);
+    let Some(call_id) = cur.get_u64() else {
+        return false;
+    };
+    let Some(name) = cur.get_text(1024) else {
+        let _ = write_frame_server(&result_frame(
+            call_id,
+            error_value("malformed call name"),
+        ));
+        return true;
+    };
+    let Some(argc) = cur.get_u32() else {
+        let _ = write_frame_server(&result_frame(
+            call_id,
+            error_value("malformed argument count"),
+        ));
+        return true;
+    };
+    let mut args: Vec<press_val> = Vec::with_capacity(argc as usize);
+    let mut decode_failed = None;
+    for _ in 0..argc {
+        match cur.get_value() {
+            Some(v) => args.push(v),
+            None => {
+                decode_failed = Some(cur.err.unwrap_or("malformed argument"));
+                break;
+            }
+        }
+    }
+    if let Some(message) = decode_failed {
+        let _ = write_frame_server(&result_frame(
+            call_id,
+            error_value(&format!("plugin {tag}: {message}")),
+        ));
+        return true;
+    }
+    let Some(export) = exports
+        .iter()
+        .find(|e| c_str(e.name).to_string_lossy() == name)
+    else {
+        let _ = write_frame_server(&result_frame(
+            call_id,
+            error_value(&format!("plugin {tag}: has no function `{name}`")),
+        ));
+        return true;
+    };
+    if export.arity != argc {
+        let _ = write_frame_server(&result_frame(
+            call_id,
+            error_value(&format!(
+                "plugin {tag}: function `{name}` takes {} args, got {argc}",
+                export.arity
+            )),
+        ));
+        return true;
+    }
+    if export.call.is_null() {
+        let _ = write_frame_server(&result_frame(
+            call_id,
+            error_value(&format!("plugin {tag}: function `{name}` is not callable")),
+        ));
+        return true;
+    }
+    let call: unsafe extern "C" fn(*const press_val, u32) -> press_val =
+        unsafe { std::mem::transmute(export.call) };
+    let result = unsafe {
+        if args.is_empty() {
+            call(std::ptr::null(), argc)
+        } else {
+            call(args.as_ptr(), argc)
+        }
+    };
+    write_frame_server(&result_frame(call_id, result)).is_ok()
+}
+
+/// Ask the host to run a zero-argument Press function while an export call is
+/// in flight, servicing nested `CALL` frames until the host answers. Returns
+/// the callback value, or an error value when the connection fails.
+///
+/// # Safety
+/// `name` must be a valid NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn press_plugin_host_callback(name: *const c_char) -> press_val {
+    let server = unsafe { &mut *ptr::addr_of_mut!(SERVER_IO) };
+    if name.is_null() || server.output.is_null() || server.input.is_null() {
+        return error_value("plugin host callback is only valid while serving a plugin call");
+    }
+    let id = {
+        let next = &mut server.next_callback_id;
+        let id = *next;
+        *next += 1;
+        id
+    };
+    let name_bytes = unsafe { c_str(name) }.to_bytes();
+    let mut frame = Buf::new();
+    frame.put_u8(M_CALLBACK);
+    frame.put_u64(id);
+    frame.put_string(name_bytes);
+    if write_frame_server(&frame.data).is_err() {
+        return error_value("could not request the host callback");
+    }
+    loop {
+        let frame = match read_frame_server() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return error_value("the plugin connection closed during a host callback"),
+            Err(_) => return error_value("could not read the host callback result"),
+        };
+        if frame.is_empty() {
+            return error_value("the host sent a frame the protocol cannot parse");
+        }
+        match frame[0] {
+            M_CALLBACK_RESULT => {
+                let mut cur = Cursor::new(&frame[1..]);
+                match (cur.get_u64(), cur.get_value()) {
+                    (Some(rid), Some(value)) if rid == id => return value,
+                    (Some(_), Some(_)) => continue,
+                    _ => {
+                        return error_value(
+                            cur.err.unwrap_or("malformed host callback result"),
+                        )
+                    }
+                }
+            }
+            M_CALL => {
+                if !dispatch_call_frame(&frame) {
+                    return error_value("could not answer a nested call during a host callback");
+                }
+            }
+            M_HELLO_REPLY => {}
+            M_SHUTDOWN => return error_value("the host shut down during a host callback"),
+            _ => return error_value("unexpected message from the host during a callback"),
+        }
+    }
 }
 
 /// Serve protocol version 1 until SHUTDOWN or EOF. Returns the process exit
@@ -95,9 +295,22 @@ pub unsafe extern "C" fn press_plugin_serve(
     let stdout = io::stdout();
     let mut input = stdin.lock();
     let mut output = stdout.lock();
+    {
+        let server = unsafe { &mut *ptr::addr_of_mut!(SERVER_IO) };
+        server.input = &mut input as *mut io::StdinLock<'static>;
+        server.output = &mut output as *mut io::StdoutLock<'static>;
+        server.exports = if exports.is_empty() {
+            ptr::null()
+        } else {
+            exports.as_ptr()
+        };
+        server.n_exports = exports.len() as u32;
+        server.tag = tag_str_ptr(tag.as_str());
+        server.next_callback_id = 1;
+    }
 
     loop {
-        let frame = match read_frame_in(&mut input) {
+        let frame = match read_frame_server() {
             Ok(Some(frame)) => frame,
             Ok(None) => return 0,
             Err(_) => return 1,
@@ -120,95 +333,34 @@ pub unsafe extern "C" fn press_plugin_serve(
                 }
                 reply.put_string(tag.as_bytes());
                 reply.put_string(version.as_bytes());
-                if write_frame_out(&mut output, &reply.data).is_err() {
+                if write_frame_server(&reply.data).is_err() {
                     return 0;
                 }
             }
             M_CALL => {
-                let mut cur = Cursor::new(&frame[1..]);
-                let Some(call_id) = cur.get_u64() else {
-                    return 1;
-                };
-                let Some(name) = cur.get_text(1024) else {
-                    let _ = send_result(&mut output, call_id, error_value("malformed call name"));
-                    continue;
-                };
-                let Some(argc) = cur.get_u32() else {
-                    let _ = send_result(
-                        &mut output,
-                        call_id,
-                        error_value("malformed argument count"),
-                    );
-                    continue;
-                };
-                let mut args: Vec<press_val> = Vec::with_capacity(argc as usize);
-                let mut decode_failed = None;
-                for _ in 0..argc {
-                    match cur.get_value() {
-                        Some(v) => args.push(v),
-                        None => {
-                            decode_failed = Some(cur.err.unwrap_or("malformed argument"));
-                            break;
-                        }
-                    }
-                }
-                if let Some(message) = decode_failed {
-                    let _ = send_result(
-                        &mut output,
-                        call_id,
-                        error_value(&format!("plugin {tag}: {message}")),
-                    );
-                    continue;
-                }
-                let Some(export) = exports
-                    .iter()
-                    .find(|e| c_str(e.name).to_string_lossy() == name)
-                else {
-                    let _ = send_result(
-                        &mut output,
-                        call_id,
-                        error_value(&format!("plugin {tag}: has no function `{name}`")),
-                    );
-                    continue;
-                };
-                if export.arity != argc {
-                    let _ = send_result(
-                        &mut output,
-                        call_id,
-                        error_value(&format!(
-                            "plugin {tag}: function `{name}` takes {} args, got {argc}",
-                            export.arity
-                        )),
-                    );
-                    continue;
-                }
-                if export.call.is_null() {
-                    let _ = send_result(
-                        &mut output,
-                        call_id,
-                        error_value(&format!("plugin {tag}: function `{name}` is not callable")),
-                    );
-                    continue;
-                }
-                let call: unsafe extern "C" fn(*const press_val, u32) -> press_val =
-                    unsafe { std::mem::transmute(export.call) };
-                let result = unsafe {
-                    if args.is_empty() {
-                        call(std::ptr::null(), argc)
-                    } else {
-                        call(args.as_ptr(), argc)
-                    }
-                };
-                if send_result(&mut output, call_id, result).is_err() {
+                if !dispatch_call_frame(&frame) {
                     return 0;
                 }
             }
             M_SHUTDOWN => return 0,
             M_CALLBACK_RESULT => {
-                // This side never sends CALLBACK in protocol v1, so a stray
-                // result frame is ignored.
+                // This side only sends callbacks from inside an export call;
+                // a stray result frame is ignored.
             }
             _ => return 1,
         }
     }
+}
+
+/// The server stores a pointer to the tag text for error messages. The tag is
+/// a NUL-terminated string derived from the caller's `tag`, so leak a small
+/// copy for the process lifetime (the server runs until exit).
+fn tag_str_ptr(value: &str) -> *const c_char {
+    let mut bytes = value.as_bytes().to_vec();
+    if bytes.contains(&0) {
+        bytes.retain(|b| *b != 0);
+    }
+    bytes.push(0);
+    let leaked: &'static mut [u8] = Box::leak(bytes.into_boxed_slice());
+    leaked.as_ptr() as *const c_char
 }
