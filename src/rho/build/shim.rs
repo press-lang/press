@@ -1693,10 +1693,7 @@ pub(crate) fn build_shim(
     } else {
         Vec::new()
     };
-    let header_bytes = locate_shim_source(root, "src/press_shim.h")
-        .map(|h| fs::read(&h).map_err(|e| format!("cannot read {}: {}", h.display(), e)))
-        .transpose()?
-        .unwrap_or_default();
+    let header_bytes: Vec<u8> = Vec::new();
 
     // Frontend-driven WASM builds (docs/wasm-every-language-plan.md): the
     // frontend version and library identity join the cache key so a toolchain

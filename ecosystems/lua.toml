@@ -15,9 +15,9 @@ shim = "libpress_shim_lua.so"
 # WASM frontend (FULL-WASM-LLVM-INTEGRATION-PLAN.md): runs at build
 # time, emits one guest module for the stolen library, and lowers it through
 # press::wasm_lower instead of compiling a native Rust shim crate.
-frontend = "press_wasm_frontend lua {lib} {sandbox} {output}"
-frontend_tool = "press_wasm_frontend --version"
-frontend_version = "press_wasm_frontend --version"
+frontend = "press_wasm_compiler lua {lib} {sandbox} {output}"
+frontend_tool = "press_wasm_compiler --version"
+frontend_version = "press_wasm_compiler --version"
 # Thread class for §3.4 (D2): one runtime per process, calls are serialized.
 threadsafe = "free"
 

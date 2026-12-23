@@ -6,7 +6,7 @@
 //! model - under inkwell 0.11 / LLVM 21. This module is the production
 //! lowerer those spikes approved. It consumes a validated `.wasm` module
 //! (`wasmparser`, stage 2 of §18.2) and emits an inkwell `Module` (stage 3)
-//! that speaks the frozen shim ABI (`src/press_shim.h` == `src/abi.rs`)
+//! that speaks the frozen shim ABI (mirrored by `src/abi.rs`)
 //! through one exported getter, exactly like every Rust shim crate:
 //! everything except the getter is `hidden`, trap conditions become
 //! `TAG_ERROR` values, and the wasmtime shim stays the default `wasm`
@@ -430,7 +430,15 @@ struct ImportInfo {
 struct GlobalInfo {
     ty: WTy,
     mutable: bool,
-    init: ConstVal,
+    init: GlobalInit,
+}
+
+/// A global initializer: either a value known at parse time, or a GC constant
+/// expression evaluated at run time during guest initialization.
+#[derive(Debug, Clone)]
+enum GlobalInit {
+    Const(ConstVal),
+    Deferred(Vec<wasmparser::Operator<'static>>),
 }
 
 #[derive(Debug, Clone)]
@@ -562,6 +570,81 @@ fn eval_const(expr: &wasmparser::ConstExpr<'_>) -> LResult<ConstVal> {
         );
     }
     Ok(stack.pop().unwrap())
+}
+
+/// Parse a constant expression whose operators need runtime GC allocation
+/// (`global.get`, `struct.new`, array constructors, `ref.i31`, ...). Each
+/// operator is copied into an owned form so it can run during `$init`.
+fn parse_deferred_const(expr: &wasmparser::ConstExpr<'_>) -> LResult<Vec<wasmparser::Operator<'static>>> {
+    use wasmparser::Operator;
+    let mut reader = expr.get_operators_reader();
+    let mut ops = Vec::new();
+    loop {
+        let op = reader
+            .read()
+            .map_err(|e| LowerError::validate(format!("const expr: {e}")))?;
+        match &op {
+            Operator::End => break,
+            Operator::I32Const { value } => ops.push(Operator::I32Const { value: *value }),
+            Operator::I64Const { value } => ops.push(Operator::I64Const { value: *value }),
+            Operator::F32Const { value } => ops.push(Operator::F32Const { value: *value }),
+            Operator::F64Const { value } => ops.push(Operator::F64Const { value: *value }),
+            Operator::V128Const { value } => ops.push(Operator::V128Const { value: *value }),
+            Operator::RefFunc { function_index } => {
+                ops.push(Operator::RefFunc { function_index: *function_index })
+            }
+            Operator::RefNull { hty } => ops.push(Operator::RefNull { hty: hty.clone() }),
+            Operator::GlobalGet { global_index } => {
+                ops.push(Operator::GlobalGet { global_index: *global_index })
+            }
+            Operator::I32Add => ops.push(Operator::I32Add),
+            Operator::I32Sub => ops.push(Operator::I32Sub),
+            Operator::I32Mul => ops.push(Operator::I32Mul),
+            Operator::I64Add => ops.push(Operator::I64Add),
+            Operator::I64Sub => ops.push(Operator::I64Sub),
+            Operator::I64Mul => ops.push(Operator::I64Mul),
+            Operator::RefI31 => ops.push(Operator::RefI31),
+            Operator::AnyConvertExtern => ops.push(Operator::AnyConvertExtern),
+            Operator::ExternConvertAny => ops.push(Operator::ExternConvertAny),
+            Operator::StructNew { struct_type_index } => {
+                ops.push(Operator::StructNew { struct_type_index: *struct_type_index })
+            }
+            Operator::StructNewDefault { struct_type_index } => ops.push(
+                Operator::StructNewDefault { struct_type_index: *struct_type_index },
+            ),
+            Operator::ArrayNew { array_type_index } => {
+                ops.push(Operator::ArrayNew { array_type_index: *array_type_index })
+            }
+            Operator::ArrayNewDefault { array_type_index } => ops.push(
+                Operator::ArrayNewDefault { array_type_index: *array_type_index },
+            ),
+            Operator::ArrayNewFixed { array_type_index, array_size } => {
+                ops.push(Operator::ArrayNewFixed {
+                    array_type_index: *array_type_index,
+                    array_size: *array_size,
+                })
+            }
+            Operator::ArrayNewData { array_type_index, array_data_index } => {
+                ops.push(Operator::ArrayNewData {
+                    array_type_index: *array_type_index,
+                    array_data_index: *array_data_index,
+                })
+            }
+            Operator::ArrayNewElem { array_type_index, array_elem_index } => {
+                ops.push(Operator::ArrayNewElem {
+                    array_type_index: *array_type_index,
+                    array_elem_index: *array_elem_index,
+                })
+            }
+            other => {
+                return type_err(
+                    "lower",
+                    format!("unsupported operator in constant expression: {other:?}"),
+                )
+            }
+        }
+    }
+    Ok(ops)
 }
 
 fn const_i32(v: &ConstVal) -> LResult<i32> {
@@ -800,10 +883,17 @@ fn parse_module<'a>(bytes: &'a [u8]) -> LResult<ModuleInfo<'a>> {
                     if ty == WTy::Unsupported {
                         return type_err("validate", "global of unsupported type (v128/externref/typed-ref) in the wasm-aot lane");
                     }
+                    let init = match eval_const(&g.init_expr) {
+                        Ok(v) => GlobalInit::Const(v),
+                        Err(err) => match parse_deferred_const(&g.init_expr) {
+                            Ok(ops) => GlobalInit::Deferred(ops),
+                            Err(_) => return Err(err),
+                        },
+                    };
                     info.globals.push(GlobalInfo {
                         ty,
                         mutable: g.ty.mutable,
-                        init: eval_const(&g.init_expr)?,
+                        init,
                     });
                 }
             }
@@ -2478,6 +2568,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             }};
         }
         self.builder.position_at_end(entry);
+        let init_trap_ptr = self.builder.build_alloca(self.i32t(), "init_trap")?;
         let done_flag = self.load_global_i8(self.init_done)?;
         let already = self.builder.build_int_compare(
             IntPredicate::NE,
@@ -2684,10 +2775,48 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             }
         }
         // 4. globals
-        for (i, g) in self.info.globals.iter().enumerate() {
-            let v = self.const_value(&g.init, g.ty)?;
+        let globals = self.info.globals.clone();
+        for (i, g) in globals.iter().enumerate() {
             let gv = self.global_values[i];
-            self.builder.build_store(gv.as_pointer_value(), v)?;
+            match &g.init {
+                GlobalInit::Const(cv) => {
+                    let v = self.const_value(cv, g.ty)?;
+                    self.builder.build_store(gv.as_pointer_value(), v)?;
+                }
+                GlobalInit::Deferred(ops) => {
+                    // GC constant expressions allocate objects and may read
+                    // earlier globals; evaluate them once during init.
+                    let cur_bb = self.builder.get_insert_block().unwrap();
+                    let mut st = FnState {
+                        func: f,
+                        sig: FuncSig {
+                            params: Vec::new(),
+                            results: Vec::new(),
+                        },
+                        stack: Vec::new(),
+                        frames: Vec::new(),
+                        locals: Vec::new(),
+                        locals_tys: Vec::new(),
+                        trap_ptr: init_trap_ptr,
+                        results_ptr: self.i8pt().const_null(),
+                        exit_bb: ret_done,
+                        prop_bb: fail,
+                        cur_bb,
+                        terminated: false,
+                        dead_until: None,
+                        block_seq: 0,
+                    };
+                    for op in ops {
+                        self.lower_op(&mut st, op.clone())?;
+                    }
+                    let val = st.stack.pop().ok_or_else(|| {
+                        LowerError::lower(format!("global {i} initializer produced no value"))
+                    })?;
+                    self.builder.position_at_end(st.cur_bb);
+                    self.builder.build_store(gv.as_pointer_value(), val)?;
+                    cur = st.cur_bb;
+                }
+            }
         }
         // 5. active element segments
         if !self.info.elems.is_empty() {
@@ -5150,6 +5279,9 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                     self.builder.build_bit_cast(f, self.i64t(), "exc_f64b")?.into_int_value()
                 }
             }
+            BasicValueEnum::PointerValue(p) => {
+                self.builder.build_ptr_to_int(p, self.i64t(), "exc_ptr")?
+            }
             _ => self.i64t().const_int(0, false),
         })
     }
@@ -5165,6 +5297,13 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 self.builder.build_bit_cast(t, self.ctx.f32_type(), "exc_f32")?
             }
             WTy::F64 => self.builder.build_bit_cast(raw, self.ctx.f64_type(), "exc_f64")?,
+            WTy::GcRef | WTy::ExnRef => {
+                self.builder.build_int_to_ptr(raw, self.i8pt(), "exc_ref")?.into()
+            }
+            WTy::FuncRef => {
+                let t = self.builder.build_int_truncate(raw, self.i32t(), "exc_funcref")?;
+                t.into()
+            }
             _ => self.i32t().const_int(0, false).into(),
         })
     }
@@ -5950,6 +6089,9 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             st.terminated = true;
         }
         self.pos(st, else_bb);
+        // The else arm is reachable from the if condition even when the then
+        // arm ended with a branch/return; clear any dead-region marker.
+        st.dead_until = None;
         let mut phis = Vec::new();
         for (i, t) in st.frames[frame_idx].params.clone().iter().enumerate() {
             let phi = self

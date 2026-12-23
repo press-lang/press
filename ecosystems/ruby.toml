@@ -15,9 +15,9 @@ shim = "libpress_shim_ruby.so"
 # WASM frontend (FULL-WASM-LLVM-INTEGRATION-PLAN.md): runs at build
 # time, emits one guest module for the stolen library, and lowers it through
 # press::wasm_lower instead of compiling a native Rust shim crate.
-frontend = "press_wasm_frontend ruby {lib} {sandbox} {output}"
-frontend_tool = "press_wasm_frontend --version"
-frontend_version = "press_wasm_frontend --version"
+frontend = "press_wasm_compiler ruby {lib} {sandbox} {output}"
+frontend_tool = "press_wasm_compiler --version"
+frontend_version = "press_wasm_compiler --version"
 # Rust staticlib shim (§18.4): the Ruby C API is declared by hand (no
 # bindgen, no cc), libruby is still linked through shim_ldflags. No C++
 # runtime is needed, so -lstdc++ is gone.

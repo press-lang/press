@@ -9,9 +9,9 @@ pkg_dnf = "composer"
 pkg_zypper = "php-composer"
 pkg_pacman = "composer"
 shim = "libpress_shim_php.so"
-frontend = "press_wasm_frontend php {lib} {sandbox} {output}"
-frontend_tool = "press_wasm_frontend --version"
-frontend_version = "press_wasm_frontend --version"
+frontend = "press_wasm_compiler php {lib} {sandbox} {output}"
+frontend_tool = "press_wasm_compiler --version"
+frontend_version = "press_wasm_compiler --version"
 threadsafe = "free"
 
 # Real embedded PHP 8.2.6 embed build (src/backends/php/libpress_php_rt.a).

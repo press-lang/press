@@ -1,8 +1,8 @@
 //! Stable foreign-function ABI (Part 6, step 2).
 //!
-//! v1 FREEZE (plan §3.0): this module together with src/press_shim.h and
-//! src/value.rs is the frozen v1 contract. Any change requires a versioned v2
-//! proposal with conformance tests (plan D1).
+//! v1 FREEZE (plan §3.0): this module together with src/value.rs is the frozen
+//! v1 contract. Any change requires a versioned v2 proposal with conformance
+//! tests (plan D1).
 //!
 //! This module is the Rust-side statement of the C ABI every shim implements,
 //! plus the compile-time shim table that `Codegen` bakes into each generated
@@ -137,69 +137,6 @@ mod tests {
         assert_eq!(Status::Ok as u32, 0);
         assert_eq!(Status::Err as u32, 1);
         assert_eq!(Status::Throw as u32, 2);
-    }
-
-    /// Parse `#define PRESS_<NAME> <value>` from the shipped header so the
-    /// Rust constants and the C header cannot drift apart silently.
-    fn header_defines() -> std::collections::HashMap<String, u64> {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/press_shim.h");
-        let text = std::fs::read_to_string(path).expect("read src/press_shim.h");
-        let mut out = std::collections::HashMap::new();
-        for line in text.lines() {
-            let Some(rest) = line.trim().strip_prefix("#define PRESS_") else {
-                continue;
-            };
-            let mut parts = rest.splitn(2, char::is_whitespace);
-            let name = parts.next().unwrap().to_string();
-            let body = parts
-                .next()
-                .unwrap_or("")
-                .trim()
-                .replace("UINT64_C", "")
-                .replace("press_status", "");
-            let digits: String = body
-                .split(|c: char| !c.is_ascii_hexdigit() && c != 'x' && c != 'X')
-                .find(|t| !t.is_empty())
-                .unwrap_or("")
-                .to_string();
-            let value = if let Some(hex) = digits.strip_prefix("0x").or(digits.strip_prefix("0X")) {
-                u64::from_str_radix(hex, 16).ok()
-            } else {
-                digits.parse::<u64>().ok()
-            };
-            if let Some(v) = value {
-                out.insert(name, v);
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn header_constants_match_rust_abi() {
-        use crate::value::*;
-        let h = header_defines();
-        let expect = [
-            ("NAN_MASK", NAN_MASK),
-            ("TAG_MASK", TAG_MASK),
-            ("PAYLOAD_MASK", PAYLOAD_MASK),
-            ("TAG_NULL", TAG_NULL),
-            ("TAG_BOOL_FALSE", TAG_BOOL_FALSE),
-            ("TAG_BOOL_TRUE", TAG_BOOL_TRUE),
-            ("TAG_STR", TAG_STR),
-            ("TAG_ARRAY", TAG_ARRAY),
-            ("TAG_FOREIGN", TAG_FOREIGN),
-            ("TAG_CELL", TAG_CELL),
-            ("TAG_ERROR", TAG_ERROR),
-            ("STATUS_OK", Status::Ok as u64),
-            ("STATUS_ERR", Status::Err as u64),
-            ("STATUS_THROW", Status::Throw as u64),
-        ];
-        for (name, want) in expect {
-            let got = h
-                .get(name)
-                .unwrap_or_else(|| panic!("press_shim.h lacks PRESS_{}", name));
-            assert_eq!(*got, want, "PRESS_{} disagrees with the Rust ABI", name);
-        }
     }
 
     #[test]

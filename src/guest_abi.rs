@@ -70,7 +70,7 @@ pub fn native_files(language: &str, root: &Path) -> Vec<String> {
                 if path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with('.'))
+                    .is_some_and(|n| n.starts_with('.') || n == "toolchain" || n == "target")
                 {
                     continue;
                 }
@@ -125,7 +125,11 @@ fn library_roots(root: &Path, library: &str, exts: &[&str]) -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || name == "__pycache__" || name == "target" {
+            if name.starts_with('.')
+                || name == "__pycache__"
+                || name == "target"
+                || name == "toolchain"
+            {
                 continue;
             }
             if path.is_dir() {
@@ -235,7 +239,10 @@ fn library_source_files(language: &str, root: &Path, library: &str) -> Vec<PathB
                         .file_name()
                         .and_then(|n| n.to_str())
                         .is_some_and(|n| {
-                            n.starts_with('.') || n == "__pycache__" || n == "target"
+                            n.starts_with('.')
+                                || n == "__pycache__"
+                                || n == "target"
+                                || n == "toolchain"
                         })
                     {
                         continue;

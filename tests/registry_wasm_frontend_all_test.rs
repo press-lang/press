@@ -55,8 +55,8 @@ fn backend_languages_use_real_wasm_frontends() {
             .as_deref()
             .unwrap_or_else(|| panic!("{} has no frontend command", key));
         assert!(
-            frontend.contains("press_wasm_frontend"),
-            "{} must use the real per-language WASM frontend, got `{}`",
+            frontend.contains("press_wasm_compiler"),
+            "{} must use the WASM compiler frontend, got `{}`",
             key,
             frontend
         );
@@ -94,7 +94,7 @@ fn temp_project(name: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "press_wasm_frontend_{}_{}_{}",
+        "press_wasm_compiler_{}_{}_{}",
         name,
         std::process::id(),
         n

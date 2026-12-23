@@ -9,7 +9,7 @@ use inkwell::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum};
 use inkwell::AddressSpace;
 use std::path::Path;
 
-pub const RUNTIME_VERSION: &str = "5";
+pub const RUNTIME_VERSION: &str = "7";
 
 fn decl_printf<'ctx>(ctx: &'ctx Context, module: &inkwell::module::Module<'ctx>, name: &str) -> inkwell::values::FunctionValue<'ctx> {
     let i8p = ctx.ptr_type(AddressSpace::default());

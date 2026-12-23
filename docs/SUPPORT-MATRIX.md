@@ -1,27 +1,41 @@
 # WASM Lane Support Matrix (M0)
 
-Status of every frontend in the single build-time WASM → LLVM path. "Real
-runtime" means the library's own language source is compiled or interpreted by
-an engine that is lowered into the native binary; the produced binary never
-starts a host language process. "Source subset" means the frontend parses
-top-level scalar functions and compiles them through clang to wasm32; it does
-not run arbitrary code for that language yet.
+Status of the single build-time WASM → LLVM path. The ecosystem `frontend`
+command is `press_wasm_compiler`, which installs the language's known upstream
+compiler into the global sandbox (`$PRESS_RHO_HOME/<language>/toolchain`) when
+it is missing, runs that compiler on the sandbox library, and fetches the
+produced `.wasm` for `press::wasm_lower`. Press no longer generates C glue or
+vendors C runtime headers. Network access is required for the first install of
+each compiler.
 
-| Language key(s) | Frontend driver | Runtime / toolchain | WASM target | Guest imports | Status |
-| --- | --- | --- | --- | --- | --- |
-| `c`, `cpp` | samples from sandbox source files | clang (`--target=wasm32`), host wasi sysroot when available | wasm32 | WASI p1 subset | **Real** (compiled source) |
-| `rust` | sandbox crate build + generated `extern "C"` wrapper | cargo, `wasm32-wasip1` | wasm32-wasip1 | WASI p1 subset | **Real** (compiled crate) |
-| `javascript` | QuickJS glue in `press_wasm_frontend` | QuickJS 2024-01-13 + wasi-libc, vendored `src/backends/quickjs/libpress_qjs_rt.a` | wasm32-wasi | WASI p1 subset, `env.press_rt_put_raw`, `env.press_rt_concat_raw` | **Real runtime** (QuickJS) |
-| `typescript` | same QuickJS driver after TS type stripping (annotations, `interface`, `type`, `as`) | QuickJS 2024-01-13 + wasi-libc | wasm32-wasi | same as JavaScript | **Real runtime** (QuickJS; type stripping only) |
-| `python`, `python-binary`, `python-wheel` | CPython glue in `press_wasm_frontend` | CPython 3.13.11 + wasi-libc, vendored `src/backends/python/libpress_python_rt.a` | wasm32-wasi | WASI p1 subset, `env.press_rt_put_raw`, `env.press_rt_concat_raw` | **Real runtime** (CPython 3.13; frozen stdlib, native C extensions compiled for wasm32-wasi and statically linked/registered as `PyImport_AppendInittab` modules) |
-| `lua` | Lua glue in `press_wasm_frontend` | Lua 5.4.7 + wasi-libc, vendored `src/backends/lua/libpress_lua_rt.a` | wasm32-wasi | WASI p1 subset, `env.press_rt_put_raw`, `env.press_rt_concat_raw` | **Real runtime** (Lua 5.4) |
-| `ruby` | mruby glue in `press_wasm_frontend` | mruby 3.3.0 + wasi-libc, vendored `src/backends/ruby/libpress_ruby_rt.a` | wasm32-wasi | WASI p1 subset, `env.press_rt_put_raw`, `env.press_rt_concat_raw` | **Real runtime** (mruby 3.3; core + stdlib gems) |
-| `php` | PHP glue in `press_wasm_frontend` (`src/bin/press_frontends/php_driver.rs`) | PHP 8.2.6 embed (SAPI embed) + wasi-libc, vendored `src/backends/php/libpress_php_rt.a` | wasm32-wasi | WASI p1 subset, `env.press_rt_put_raw`, `env.press_rt_concat_raw` | **Real runtime** (PHP 8.2 embed; core + json/pcre/date/spl/standard; native C/C++ extensions compiled for wasm32-wasi and registered statically via `zend_startup_module`; no optional built-in extensions, no sockets, no phar/opcache) |
-| `go` | Go driver in `press_wasm_frontend` (`src/bin/press_frontends/go_driver.rs`) | host Go >= 1.24, `wasm32-wasip1` reactor (`-buildmode=c-shared`) | wasm32-wasip1 | WASI p1 subset, `env.press_rt_put_raw`, `env.press_rt_concat_raw`, reactor `_initialize` | **Real runtime** (compiled Go reactor; needs host Go >= 1.24 at build time; external modules resolve from the sandbox Go module cache) |
-| `java`, `kotlin` | JVM bytecode driver in `press_wasm_frontend` (`src/bin/press_frontends/jvm_driver.rs`) | TeaVM 0.10.0 (`webassembly-wasi` target), vendored jars in `src/backends/java/teavm/jars/`; host `javac` (Java) or `kotlinc -jvm-target 1.8` (Kotlin) + a Java 17/21 runtime to run TeaVM at build time | wasm32-wasi | WASI p1 subset, `env.press_rt_put_raw`, `env.press_rt_concat_raw` | **Real runtime** (JVM bytecode compiled by TeaVM; no JVM at run time; scalar `@Export` wrapper calls static Java methods / Kotlin top-level functions over the guest ABI) |
-| `csharp` | .NET WASI driver in `press_wasm_frontend` (`src/bin/press_frontends/csharp_driver.rs`) | host .NET 10.0.116 SDK + `wasi-experimental` workload (Mono WASI runtime) + wasi-sdk 25; generated C wrapper calls `mono_wasm_assembly_load` / `mono_runtime_invoke` | wasm32-wasi (core WASI module; `--skip-wit-component` or component section 1 extraction) | WASI p1 subset, WASI p2 no-op stubs, `env.press_rt_put_raw`, `env.press_rt_concat_raw` | **Real runtime** (.NET WASI/Mono; no .NET process at run time; scalar static methods exported through generated C/Mono wrappers) |
-| `swift` | Swift driver in `press_wasm_frontend` (`src/bin/press_frontends/swift_driver.rs`) | host Swift >= 6.1 + `wasm32-unknown-wasi` Swift SDK (`swift build --swift-sdk`) | wasm32-wasi | WASI p1 subset, `env.press_rt_put_raw`, `env.press_rt_concat_raw` | **Real runtime** (compiled SwiftWasm module; needs host Swift >= 6.1 and the wasm Swift SDK at build time) |
-| `wasm-aot` | direct `.wasm` input | none | any supported by `wasm_lower` | WASI p1 subset + bound helpers | **Real** lowering of supplied module |
+| Language key(s) | Compiler (global sandbox) | Install | Output |
+| --- | --- | --- | --- |
+| `c`, `cpp` | Emscripten (`emcc`) | `emsdk` cloned into the sandbox toolchain | wasm32 standalone module |
+| `rust` | `rustc` + `wasm32-wasip1` | `rustup target add wasm32-wasip1`; a generated Rust `extern "C"` wrapper exposes scanned `pub fn` members | wasm32-wasip1 cdylib |
+| `javascript` | Javy | pinned Javy 9.1.0 CLI release | Javy-produced `.wasm` |
+| `typescript` | Javy + esbuild | pinned Javy 9.1.0 CLI + `esbuild` (type stripping/bundling) | Javy-produced `.wasm` |
+| `python`, `python-binary`, `python-wheel` | CPython (WASI) | pinned brettcannon CPython 3.15.3 WASI build | CPython WASI `python.wasm` |
+| `lua` | Fengari (Lua in JS) via Javy | Javy + `fengari` + `esbuild` via npm | Javy-produced `.wasm` |
+| `ruby` | ruby.wasm | pinned ruby.wasm 2.7.0 release | ruby.wasm module |
+| `php` | php-wasm | `@php-wasm/cli` via npm | php-wasm module |
+| `go` | Go (`GOOS=wasip1 GOARCH=wasm`) | Go 1.24.0 toolchain tarball; a generated Go `//go:wasmexport` wrapper exposes scanned members and builtins | Go WASI reactor (`-buildmode=c-shared`) |
+| `java` | TeaVM | Temurin JDK 21 + vendored TeaVM 0.10.0 jars; a generated Java `@Export` wrapper exposes scanned static methods and builtins | TeaVM wasm32-wasi module |
+| `kotlin` | Kotlin/Wasm (`kotlinc-wasm`) | Temurin JDK 21 + Kotlin 2.5.0 compiler; a generated Kotlin `@WasmExport` wrapper exposes top-level scalar functions and builtins | kotlinc-wasm module |
+| `csharp` | Blazor (.NET WASM) | .NET 10 SDK + `wasm-tools` workload | Blazor browser-wasm output |
+| `swift` | SwiftWasm (official SDK) | Swift 6.1 Linux toolchain + pinned SwiftWasm 6.1 `wasm32-unknown-wasi` SDK | SwiftWasm module |
+| `wasm-aot` | direct `.wasm` input | none | any supported by `wasm_lower` |
+
+Compiler output is lowered as-is. Generated target-language wrappers are kept
+for Rust (`extern "C"` members), Go (`//go:wasmexport` members), Java
+(`@Export` static methods), Kotlin (`@WasmExport` functions) and Swift
+(`@_cdecl` functions). C/C++ links a small Rust-built WebAssembly object for
+the guest builtins. Kotlin/Wasm GC constant expressions (`struct.new`,
+`array.new_fixed`, `global.get`, ...) are evaluated at run time during guest
+initialization by `wasm_lower`. Swift install pins the SwiftWasm SDK checksum
+and bundles `libxml2`/`libicu74` compatibility libraries for hosts that do not
+provide `libxml2.so.2`. Other compilers (JS/TS/Lua via Javy, Python, Ruby,
+PHP, C#) produce their own runtime modules; matching the Press member ABI for
+those languages is an open follow-up.
 
 ## QuickJS runtime decisions
 
@@ -67,16 +81,18 @@ not run arbitrary code for that language yet.
 ## Swift runtime decisions
 
 - The frontend copies the sandbox Swift package sources into a temporary
-  SwiftPM executable package, adds `@_cdecl` `Double` scalar exports calling
+  SwiftPM executable package, adds   `@_cdecl` `Double` scalar exports calling
   the scanned Swift functions (arity 0-2) and the guest ABI builtins, and
   builds with host Swift >= 6.1 and an installed `wasm32-unknown-wasi` Swift
   SDK: `swift build --swift-sdk <id> -c release --disable-sandbox` with
   `-Xlinker --no-entry --allow-undefined --export=<member>`.
 - The SwiftWasm 6.1 SDK is installed once per machine with
-  `swift sdk install` (URL and SHA-256 pinned in `docs/RUNTIME-DIGESTS.md`).
-  The resulting `.wasm` is lowered through `wasm_lower` and linked into the
-  native binary; no Swift process, Foundation host object or Swift runtime
-  runs at run time.
+  `swift sdk install <url> --checksum <sha256>` (URL and checksum pinned in
+  `src/wasm_compilers.rs`). When the host does not provide `libxml2.so.2`, the
+  installer extracts `libxml2` and `libicu74` into the sandbox toolchain and
+  adds them to the toolchain library path. The resulting `.wasm` is lowered
+  through `wasm_lower` and linked into the native binary; no Swift process,
+  Foundation host object or Swift runtime runs at run time.
 - `tests/swift_lane_test.rs` runs loops, recursion, strings, floating point
   and `Bool` through the lowered native binary with `PATH=/nonexistent` (it
   skips cleanly when Swift >= 6.1 or the wasm SDK is not installed). Without
@@ -167,11 +183,15 @@ not run arbitrary code for that language yet.
 
 ## Java / Kotlin runtime decisions
 
-- Kotlin sources are compiled with the host `kotlinc` to Java 8 bytecode;
-  Java sources are compiled with host `javac --release 8`. A generated Java
-  `PressWrap` class adds TeaVM `@Export` scalar wrappers for public static Java
-  methods / Kotlin top-level functions and the guest ABI helpers (`print`,
-  `concat`, `inc`, `add`, `release`, `raise`). `print`/`concat` import
+- Kotlin sources are compiled with `kotlinc-wasm -Xwasm-target=wasm-wasi`
+  (Kotlin/Wasm) using a generated `@WasmExport` wrapper for top-level scalar
+  functions and the guest ABI helpers. `wasm_lower` evaluates the module's GC
+  constant expressions during guest init. The lowered native binary needs no
+  Kotlin runtime on `PATH`.
+- Java sources are compiled with host `javac`. A generated Java
+  `PressWrap` class adds TeaVM `@Export` scalar wrappers for public static
+  methods and the guest ABI helpers (`print`, `concat`, `inc`, `add`,
+  `release`, `raise`). `print`/`concat` import
   `env.press_rt_put_raw`/`env.press_rt_concat_raw` via TeaVM `@Import`.
 - TeaVM 0.10.0 (`-t wasm-wasi`) translates the resulting bytecode into a core
   WASI preview-1 module. The jars are vendored under
@@ -229,18 +249,19 @@ not run arbitrary code for that language yet.
   shared runtime object per language; there is no host bridge, stub, or
   process-per-call path.
 
-## Runtime digests
+## Compiler pins
 
-Embedded runtime archives are pinned by version and SHA-256 in
-`docs/RUNTIME-DIGESTS.md`; `tests/runtime_digest_test.rs` enforces those pins.
+The compiler and runtime toolchain versions used for the build are in the
+catalog in `src/wasm_compilers.rs`; `cargo test --lib wasm_compilers` checks the
+catalog covers every supported language.
 
 ## Verification
 
 - `tests/python_lane_test.rs`: real CPython 3.13 features (loops, containers,
   classes, recursion, exceptions, closures, `math`/`json`) run with no Python
   on `PATH`.
-- `tests/runtime_digest_test.rs`: embedded runtime archive versions and SHA-256
-  digests match `docs/RUNTIME-DIGESTS.md`.
+- `cargo test --lib wasm_compilers`: the known-compiler catalog covers every
+  language and expands build commands safely.
 - `tests/m5_coverage_test.rs`: C and Rust native-source fixtures plus one
   installed-layout library per runtime language (JavaScript, TypeScript, Lua,
   Ruby, Python, PHP, Go, Swift, Java, Kotlin, C#) builds, lowers and runs with

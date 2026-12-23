@@ -1,7 +1,7 @@
 #![cfg(unix)]
 //! M5 coverage gate: one installed library per real-runtime language, laid out
 //! the way its package manager installs it into the sandbox, builds through
-//! `rho build` -> `press_wasm_frontend` -> `wasm_lower` -> native link and
+//! `rho build` -> `press_wasm_compiler` -> `wasm_lower` -> native link and
 //! runs with `PATH=/nonexistent` (no host language process).
 //!
 //! C and Rust are native-source fixtures: their package code is compiled to
