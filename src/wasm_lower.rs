@@ -303,7 +303,6 @@ struct FieldDef {
     ty: WTy,
     /// 0 = unpacked, 8 = i8, 16 = i16.
     packed: u8,
-    mutable: bool,
     offset: u32,
     size: u32,
     align: u32,
@@ -332,7 +331,6 @@ enum TypeKind {
 struct TypeDef {
     kind: TypeKind,
     supertype: Option<u32>,
-    is_final: bool,
 }
 
 fn align_up(v: u32, a: u32) -> u32 {
@@ -343,7 +341,7 @@ fn align_up(v: u32, a: u32) -> u32 {
     }
 }
 
-fn make_field(element_type: wasmparser::StorageType, base: u32, tags: &[TypeTag], mutable: bool) -> LResult<FieldDef> {
+fn make_field(element_type: wasmparser::StorageType, base: u32, tags: &[TypeTag]) -> LResult<FieldDef> {
     use wasmparser::StorageType;
     let (ty, packed, size, align) = match element_type {
         StorageType::I8 => (WTy::I32, 8u8, 1u32, 1u32),
@@ -364,7 +362,6 @@ fn make_field(element_type: wasmparser::StorageType, base: u32, tags: &[TypeTag]
     Ok(FieldDef {
         ty,
         packed,
-        mutable,
         offset: 0,
         size,
         align,
@@ -398,14 +395,6 @@ fn layout_struct(fields: Vec<FieldDef>) -> LResult<StructDef> {
 struct FuncSig {
     params: Vec<WTy>,
     results: Vec<WTy>,
-}
-
-impl FuncSig {
-    fn llvm_types<'ctx>(&self, ctx: &'ctx Context, out: &mut Vec<BasicTypeEnum<'ctx>>) {
-        for p in &self.params {
-            out.push(llvm_ty(ctx, *p));
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -733,17 +722,12 @@ fn parse_module<'a>(bytes: &'a [u8]) -> LResult<ModuleInfo<'a>> {
                         CompositeInnerType::Struct(s) => {
                             let mut fields = Vec::with_capacity(s.fields.len());
                             for fd in s.fields.iter() {
-                                fields.push(make_field(
-                                    fd.element_type,
-                                    base,
-                                    &tags,
-                                    fd.mutable,
-                                )?);
+                                fields.push(make_field(fd.element_type, base, &tags)?);
                             }
                             TypeKind::Struct(layout_struct(fields)?)
                         }
                         CompositeInnerType::Array(a) => {
-                            let elem = make_field(a.0.element_type, base, &tags, a.0.mutable)?;
+                            let elem = make_field(a.0.element_type, base, &tags)?;
                             let data_off = align_up(8, elem.align);
                             TypeKind::Array(ArrayDef { elem, data_off })
                         }
@@ -761,7 +745,6 @@ fn parse_module<'a>(bytes: &'a [u8]) -> LResult<ModuleInfo<'a>> {
                     info.types.push(TypeDef {
                         kind,
                         supertype,
-                        is_final: sub.is_final,
                     });
                 }
             }
@@ -1041,9 +1024,6 @@ fn zero_val<'ctx>(ctx: &'ctx Context, t: WTy) -> BasicValueEnum<'ctx> {
 
 fn as_int<'ctx>(v: BasicValueEnum<'ctx>) -> IntValue<'ctx> {
     v.into_int_value()
-}
-fn as_float<'ctx>(v: BasicValueEnum<'ctx>) -> inkwell::values::FloatValue<'ctx> {
-    v.into_float_value()
 }
 
 /// Trap codes stored through the hidden trap pointer (wrapper maps these
@@ -1465,15 +1445,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             .try_as_basic_value()
             .basic()
             .expect("intrinsic returns a value"))
-    }
-    fn float_suffix(&self, t: WTy) -> &'static str {
-        match t {
-            WTy::F32 => ".f32",
-            WTy::F64 => ".f64",
-            WTy::I32 => ".i32",
-            WTy::I64 => ".i64",
-            _ => ".i32",
-        }
     }
     fn sig_of(&self, type_idx: u32) -> LResult<&FuncSig> {
         let td = self
@@ -2559,7 +2530,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         let entry = self.ctx.append_basic_block(f, "entry");
         let fail = self.ctx.append_basic_block(f, "fail");
         let ret_done = self.ctx.append_basic_block(f, "ret_done");
-        let mut cur = entry;
+        let mut cur;
         let mut n = 0usize;
         macro_rules! next_bb {
             () => {{
@@ -2789,17 +2760,12 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                     let cur_bb = self.builder.get_insert_block().unwrap();
                     let mut st = FnState {
                         func: f,
-                        sig: FuncSig {
-                            params: Vec::new(),
-                            results: Vec::new(),
-                        },
                         stack: Vec::new(),
                         frames: Vec::new(),
                         locals: Vec::new(),
                         locals_tys: Vec::new(),
                         trap_ptr: init_trap_ptr,
                         results_ptr: self.i8pt().const_null(),
-                        exit_bb: ret_done,
                         prop_bb: fail,
                         cur_bb,
                         terminated: false,
@@ -3071,16 +3037,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 .build_gep(self.i8t(), base, &[off_i64.into()], "guest_ptr")
         }?)
     }
-    fn load_guest_i32(&self, ptr: IntValue<'ctx>) -> LResult<IntValue<'ctx>> {
-        let p64 = self
-            .builder
-            .build_int_z_extend_or_bit_cast(ptr, self.i64t(), "gl_p")?;
-        let gp = self.guest_gep(p64)?;
-        Ok(self
-            .builder
-            .build_load(self.i32t(), gp, "gl32")?
-            .into_int_value())
-    }
     fn load_guest_i32_at(&self, base_off: IntValue<'ctx>, add: u64) -> LResult<IntValue<'ctx>> {
         let off =
             self.builder
@@ -3238,25 +3194,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         let _ = f;
         Ok(out)
     }
-    /// Finish a WASI call: 0 when `rc >= 0`, mapped errno otherwise.
-    fn wasi_finish_status(&mut self, f: FunctionValue<'ctx>, rc: IntValue<'ctx>) -> LResult<()> {
-        let ok = self.ctx.append_basic_block(f, "status_ok");
-        let bad = self.ctx.append_basic_block(f, "status_err");
-        let neg = self.builder.build_int_compare(
-            IntPredicate::SLT,
-            rc,
-            self.i32t().const_int(0, false),
-            "rc_neg",
-        )?;
-        self.builder.build_conditional_branch(neg, bad, ok)?;
-        self.builder.position_at_end(ok);
-        self.builder
-            .build_return(Some(&self.i32t().const_int(0, false)))?;
-        self.builder.position_at_end(bad);
-        let e = self.wasi_errno(f)?;
-        self.builder.build_return(Some(&e))?;
-        Ok(())
-    }
     fn wasi_zext(&self, p: IntValue<'ctx>) -> LResult<IntValue<'ctx>> {
         Ok(self
             .builder
@@ -3274,10 +3211,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         let ptr = self.guest_gep(o)?;
         self.builder.build_store(ptr, v)?;
         Ok(())
-    }
-    fn wasi_store_u8(&self, base: IntValue<'ctx>, off: u64, v: IntValue<'ctx>) -> LResult<()> {
-        let t = self.builder.build_int_truncate(v, self.i8t(), "w_u8")?;
-        self.wasi_store(base, off, self.i8t().into(), t.into())
     }
     fn wasi_store_u16(&self, base: IntValue<'ctx>, off: u64, v: IntValue<'ctx>) -> LResult<()> {
         let t = self.builder.build_int_truncate(v, self.ctx.i16_type(), "w_u16")?;
@@ -5059,7 +4992,6 @@ struct Frame<'ctx> {
     label_block: BasicBlock<'ctx>,
     label_phis: Vec<PhiValue<'ctx>>,
     label_edges: Vec<(Vec<BasicValueEnum<'ctx>>, BasicBlock<'ctx>)>,
-    header_block: BasicBlock<'ctx>,
     else_block: Option<BasicBlock<'ctx>>,
     entry_block: BasicBlock<'ctx>,
     start_values: Vec<BasicValueEnum<'ctx>>,
@@ -5091,14 +5023,12 @@ impl<'ctx> Frame<'ctx> {
 
 struct FnState<'ctx> {
     func: FunctionValue<'ctx>,
-    sig: FuncSig,
     stack: Vec<BasicValueEnum<'ctx>>,
     frames: Vec<Frame<'ctx>>,
     locals: Vec<PointerValue<'ctx>>,
     locals_tys: Vec<WTy>,
     trap_ptr: PointerValue<'ctx>,
     results_ptr: PointerValue<'ctx>,
-    exit_bb: BasicBlock<'ctx>,
     prop_bb: BasicBlock<'ctx>,
     cur_bb: BasicBlock<'ctx>,
     terminated: bool,
@@ -5648,7 +5578,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                     label_block: header,
                     label_phis: phis,
                     label_edges: vec![entry_edge],
-                    header_block: header,
                     else_block: None,
                     entry_block: pred,
                     start_values,
@@ -5696,7 +5625,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                     label_block: merge,
                     label_phis: merge_phis,
                     label_edges: Vec::new(),
-                    header_block: header,
                     else_block: None,
                     entry_block: pred,
                     start_values,
@@ -5768,7 +5696,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             label_block: merge,
             label_phis: merge_phis,
             label_edges: Vec::new(),
-            header_block: then_bb,
             else_block: Some(else_bb),
             entry_block: pred,
             start_values,
@@ -5826,7 +5753,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             label_block: merge,
             label_phis: merge_phis,
             label_edges: Vec::new(),
-            header_block: header,
             else_block: None,
             entry_block: pred,
             start_values,
@@ -5928,7 +5854,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             label_block: merge,
             label_phis: merge_phis,
             label_edges: Vec::new(),
-            header_block: header,
             else_block: None,
             entry_block: pred,
             start_values,
@@ -6372,10 +6297,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             ),
             _ => type_err("validate", "memory64 memarg is unsupported in the wasm-aot lane"),
         }
-    }
-    fn check_memarg(&self, memarg: &wasmparser::MemArg) -> LResult<u64> {
-        self.memarg_index(memarg)?;
-        Ok(memarg.offset)
     }
     /// Effective pointer for an access, with bounds trap branch when on.
     fn mem_ptr(
@@ -7027,7 +6948,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             }
             let mut st = FnState {
                 func,
-                sig: sig.clone(),
                 stack: Vec::new(),
                 frames: vec![Frame {
                     kind: FrameKind::Func,
@@ -7037,7 +6957,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                     label_block: exit_bb,
                     label_phis: exit_phis,
                     label_edges: Vec::new(),
-                    header_block: entry,
                     else_block: None,
                     entry_block: entry,
                     start_values: Vec::new(),
@@ -7052,7 +6971,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 locals_tys,
                 trap_ptr,
                 results_ptr,
-                exit_bb,
                 prop_bb,
                 cur_bb: entry,
                 terminated: false,
@@ -8757,13 +8675,6 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 .and_then(|t| t.supertype);
         }
         false
-    }
-    fn heap_type_index(&self, hty: wasmparser::HeapType) -> LResult<u32> {
-        match hty {
-            wasmparser::HeapType::Concrete(i) | wasmparser::HeapType::Exact(i) => heap_index(i, 0)
-                .ok_or_else(|| LowerError::validate("unresolved concrete heap type index")),
-            _ => type_err("validate", "expected a concrete heap type"),
-        }
     }
     /// Runtime cast/test predicate: returns i1 = the reference `v` matches
     /// heap type `hty` (with null allowed when `nullable`).

@@ -205,44 +205,6 @@ impl<'ctx> Codegen<'ctx> {
         true
     }
 
-    /// True when the arm that just finished ended in the recorded tail
-    /// self-call: that instruction's parent block is the current block,
-    /// and no call to anything else was emitted after it there. (Parent
-    /// equality alone is not enough — a non-tail sibling call in the same
-    /// block after an inner self-call must not be mistaken for one.)
-    pub(super) fn block_ends_with_tail_self_call(&self) -> bool {
-        use inkwell::values::{AsValueRef, InstructionOpcode::Call};
-        let call_inst = match self.last_tail_self_call {
-            Some(c) => c,
-            None => return false,
-        };
-        let blk = match self.builder.get_insert_block() {
-            Some(b) => b,
-            None => return false,
-        };
-        if call_inst.get_parent() != Some(blk) {
-            return false;
-        }
-        // The recorded call must be the block's LAST call (identity via
-        // value ref): anything emitted after it in this block means the
-        // spine continued past the recursion (e.g. a let-exit release
-        // already flushed elsewhere) — don't re-insert.
-        let target_ref = call_inst.as_value_ref();
-        let mut last_is_tail = false;
-        for inst in blk.get_instructions() {
-            if inst.get_opcode() == Call {
-                last_is_tail = inst.as_value_ref() == target_ref;
-            }
-        }
-        last_is_tail
-    }
-
-    /// Back-compat alias used by the let-exit path: true when this block
-    /// ends with the recorded tail self-call (see above).
-    pub(super) fn cur_block_ends_with_self_call(&self) -> bool {
-        self.block_ends_with_tail_self_call()
-    }
-
     /// Does `body` contain a call to `fn_name` in tail position (through
     /// if arms, let bodies, and block tails)? Used to enter the ARC tail
     /// context at function entry.

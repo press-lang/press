@@ -13,9 +13,8 @@ fail=0
 say() { printf '%s\n' "$*"; }
 
 # 1. No C/C++/header files outside the allow-list.
-# Allow-list: bench/c (external baseline, D10), vendored upstream (vendor/),
-# and src/press_shim.h (the frozen v1 ABI contract, §18.4 — every shim
-# is now a Rust staticlib under src/backends/*; the C++ shims are gone).
+# Allow-list: vendored upstream (vendor/) only. Every shim is a Rust
+# staticlib under src/backends/*; the C++ shims are gone.
 say "check 1: C/C++/header files"
 c_files=$(git ls-files '*.c' '*.cpp' '*.cc' '*.h' 2>/dev/null || find . -name '*.c' -o -name '*.cpp' -o -name '*.cc' -o -name '*.h' | sort)
 # `git ls-files` still lists files deleted in the worktree but not yet
@@ -31,7 +30,7 @@ c_files=$filtered_c
 bad_c=""
 for f in $c_files; do
   case "$f" in
-    bench/c/*|vendor/*|src/press_shim.h|target/*) ;;
+    vendor/*|target/*) ;;
     *) bad_c="$bad_c $f" ;;
   esac
 done
@@ -39,7 +38,7 @@ if [ -n "$bad_c" ]; then
   say "FAIL: C/C++/header files outside the allow-list:$bad_c"
   fail=1
 else
-  say "ok: no C/C++/header files outside bench/c, vendor/, src/press_shim.h (all shims are Rust, §18.4)"
+  say "ok: no C/C++/header files outside vendor/ (all shims are Rust, §18.4)"
 fi
 
 # 2. No build.rs using cc, cmake, or bindgen outside the allow-list.

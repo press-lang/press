@@ -185,7 +185,8 @@ impl Policy {
 }
 
 /// Whether `tool` may run. Missing file or unlisted tool defaults to allow,
-/// except uninstall which is always denied.
+/// except uninstall which is always denied. Test helper only.
+#[cfg(test)]
 pub fn is_tool_allowed(store_root: &Path, tool: &str) -> bool {
     is_agent_tool_allowed(store_root, None, tool)
 }
@@ -256,7 +257,8 @@ pub fn is_agent_tool_allowed(store_root: &Path, agent: Option<&str>, tool: &str)
     policy.global(tool).unwrap_or(true)
 }
 
-/// Enforce the policy, returning the JSON-stage error on denial.
+/// Enforce the policy, returning the JSON-stage error on denial. Test helper only.
+#[cfg(test)]
 pub fn enforce(store_root: &Path, tool: &str) -> Result<(), String> {
     enforce_for_agent(store_root, None, tool)
 }

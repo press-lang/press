@@ -50,7 +50,8 @@ impl Progress {
         self.emit_timings = enabled;
     }
 
-    /// Recorded stage durations in completion order.
+    /// Recorded stage durations in completion order. Test helper only.
+    #[cfg(test)]
     pub fn timings(&self) -> Vec<(String, u128)> {
         self.timings
             .lock()
@@ -216,10 +217,6 @@ impl DiagnosticQueue {
 
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
-    }
-
-    pub fn iter(&self) -> std::slice::Iter<'_, Diagnostic> {
-        self.items.iter()
     }
 
     /// Borrow the underlying slice so a pager can index into it.

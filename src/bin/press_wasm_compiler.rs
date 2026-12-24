@@ -88,8 +88,6 @@ const LANGUAGES: &[&str] = &[
     "swift",
 ];
 
-const BUILTIN_EXPORTS: &[&str] = &["inc", "add", "concat", "print", "raise", "release", "dispatch"];
-
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() > 1 && (args[1] == "--version" || args[1] == "-v") {
@@ -1783,9 +1781,8 @@ fn parse_typed_like(text: &str, lang: &str) -> Vec<ScriptFn> {
         // locate body inside braces
         let mut start_line = i;
         let brace_pos = after.find('{').or_else(|| header.find('{'));
-        let mut tail = String::new();
-        if let Some(bp) = brace_pos {
-            tail = if let Some(s) = after_sig.find('{') {
+        if brace_pos.is_some() {
+            let tail = if let Some(s) = after_sig.find('{') {
                 after_sig[s + 1..].to_string()
             } else {
                 header[header.find('{').unwrap() + 1..].to_string()

@@ -929,15 +929,5 @@ impl<'ctx> Codegen<'ctx> {
             .unwrap();
         self.builder.build_return(Some(&out)).unwrap();
     }
-
-    pub(super) fn emit_printf(&self, fmt: &str) {
-        let s = self
-            .builder
-            .build_global_string_ptr(fmt, "pf")
-            .expect("printf format");
-        self.builder
-            .build_call(self.printf, &[s.as_pointer_value().into()], "pf")
-            .unwrap();
-    }
 }
 

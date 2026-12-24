@@ -171,10 +171,6 @@ fn swift_param_type_ok(t: &str) -> bool {
     )
 }
 
-fn swift_return_type_ok(t: &str) -> bool {
-    swift_param_type_ok(t) || t == "Void" || t == "()"
-}
-
 /// Parse top-level `func name(...) -> Type` declarations with scalar params
 /// (arity 0-2). Bodies and nested functions are ignored by the line scan.
 fn parse_swift_functions(text: &str) -> Vec<SwiftFn> {

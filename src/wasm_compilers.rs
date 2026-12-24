@@ -34,19 +34,6 @@ pub struct WasmCompiler {
     pub build: &'static str,
 }
 
-const EMSCRIPTEN_BUILD: &str = "\
-SRC=$(find {sandbox} -type f \\( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \\) \
-  -not -path '*/toolchain/*' -not -path '*/target/*' | sort); \
-[ -n \"$SRC\" ] || { echo 'no C/C++ sources found in {sandbox}' >&2; exit 1; }; \
-EXP=''; \
-for m in $(printf '%s' \"${PRESS_WASM_MEMBERS:-}\" | tr ',' ' '); do \
-  case \"$m\" in _*|if|for|while|switch|sizeof|return|*[!A-Za-z0-9_]*) continue;; esac; \
-  EXP=\"$EXP,_$m\"; \
-done; \
-EXP=\"${EXP#,},_print,_concat,_release,_raise\"; \
-emcc -O2 -sSTANDALONE_WASM=1 -Wl,--no-entry -Wl,--allow-undefined -Wno-undefined \
-  -sEXPORTED_FUNCTIONS=\"$EXP\" $SRC {glue} -o {output}";
-
 const RUST_BUILD: &str = "\
 M=$(find {sandbox} -name Cargo.toml -not -path '*/toolchain/*' -not -path '*/target/*' | head -n 1); \
 [ -n \"$M\" ] || { echo 'no Cargo.toml found in {sandbox}' >&2; exit 1; }; \
@@ -136,17 +123,6 @@ cp \"$W\" {output}";
 /// The compiler catalog, keyed by the user's chosen default or well-known
 /// open-source compiler for each language.
 pub const COMPILERS: &[WasmCompiler] = &[
-    WasmCompiler {
-        language: "c",
-        name: "Emscripten",
-        check: "emcc --version",
-        install: &[
-            "if [ ! -d \"$RHO_TOOLCHAIN/emsdk\" ]; then git clone --depth 1 https://github.com/emscripten-core/emsdk.git \"$RHO_TOOLCHAIN/emsdk\"; fi",
-            "cd \"$RHO_TOOLCHAIN/emsdk\" && ./emsdk install latest && ./emsdk activate latest",
-        ],
-        path_dirs: &["emsdk/upstream/emscripten", "emsdk"],
-        build: EMSCRIPTEN_BUILD,
-    },
     WasmCompiler {
         language: "rust",
         name: "rustc + wasm32-wasip1",
@@ -341,7 +317,6 @@ rm -rf \"$D\"",
 /// Resolve the canonical compiler entry for a language key or alias.
 pub fn compiler_for(language: &str) -> Option<&'static WasmCompiler> {
     let key = match language {
-        "cpp" | "c++" | "cc" | "cxx" => "c",
         "ss" | "js" | "node" | "nodejs" => "javascript",
         "ts" => "typescript",
         "python-binary" | "python-wheel" | "py" | "py3" => "python",
@@ -496,61 +471,6 @@ fn quote(s: &str) -> String {
     out
 }
 
-/// Build (or reuse) a tiny Rust-compiled WebAssembly object that exports the
-/// Press guest builtins (`print`, `concat`, `release`, `raise`) and imports
-/// the runtime helpers. It contains no C and is shared by every compiler that
-/// links wasm objects.
-fn ensure_builtin_glue(toolchain: &Path) -> Result<PathBuf, String> {
-    let obj = toolchain.join("press_builtins.o");
-    if obj.is_file() {
-        return Ok(obj);
-    }
-    fs::create_dir_all(toolchain)
-        .map_err(|e| format!("cannot create {}: {e}", toolchain.display()))?;
-    let src = toolchain.join("press_builtins.rs");
-    let source = "#![no_std]\n\
-#[panic_handler]\nfn panic(_: &core::panic::PanicInfo) -> ! { loop {} }\n\
-#[link(wasm_import_module = \"env\")]\nextern \"C\" {\n    \
-    fn press_rt_put_raw(v: i64) -> i64;\n    fn press_rt_concat_raw(a: i64, b: i64) -> i64;\n}\n\
-#[no_mangle] pub extern \"C\" fn print(v: i64) -> i64 { unsafe { press_rt_put_raw(v) } }\n\
-#[no_mangle] pub extern \"C\" fn concat(a: i64, b: i64) -> i64 { unsafe { press_rt_concat_raw(a, b) } }\n\
-#[no_mangle] pub extern \"C\" fn release(v: i64) -> i64 { v }\n\
-#[no_mangle] pub extern \"C\" fn raise(_v: i64) -> i64 { loop {} }\n";
-    fs::write(&src, source).map_err(|e| format!("cannot write {}: {e}", src.display()))?;
-    let build = || -> Result<std::process::Output, String> {
-        Command::new("rustc")
-            .args([
-                "--target",
-                "wasm32-wasip1",
-                "--crate-type=cdylib",
-                "--emit=obj",
-                "-O",
-            ])
-            .arg(&src)
-            .arg("-o")
-            .arg(&obj)
-            .output()
-            .map_err(|e| format!("failed to start rustc for WASM builtins: {e}"))
-    };
-    let mut output = build()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("cannot find target") || stderr.contains("wasm32-wasip1") {
-            let _ = Command::new("rustup")
-                .args(["target", "add", "wasm32-wasip1"])
-                .status();
-            output = build()?;
-        }
-    }
-    if !output.status.success() {
-        return Err(format!(
-            "rustc could not build the WASM builtin object: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(obj)
-}
-
 /// Expand the build template for one library.
 pub fn build_command(
     compiler: &WasmCompiler,
@@ -559,7 +479,6 @@ pub fn build_command(
     output: &Path,
     toolchain: &Path,
     root: &Path,
-    glue: Option<&Path>,
 ) -> String {
     compiler
         .build
@@ -569,10 +488,6 @@ pub fn build_command(
         .replace("{language}", &quote(compiler.language))
         .replace("{root}", &quote(&root.display().to_string()))
         .replace("{toolchain}", &quote(&toolchain.display().to_string()))
-        .replace(
-            "{glue}",
-            &quote(&glue.map(|p| p.display().to_string()).unwrap_or_default()),
-        )
 }
 
 /// Relative paths of all library files in the sandbox, skipping hidden files,
@@ -622,7 +537,6 @@ fn is_source_file(language: &str, path: &str) -> bool {
         "typescript" => matches!(ext.as_str(), "ts" | "tsx" | "js" | "mjs" | "cjs"),
         "java" => ext == "java",
         "kotlin" => matches!(ext.as_str(), "kt" | "kts" | "java"),
-        "c" | "cpp" => matches!(ext.as_str(), "c" | "cc" | "cpp" | "cxx" | "h" | "hpp"),
         "rust" => ext == "rs",
         "go" => ext == "go",
         "csharp" => ext == "cs",
@@ -692,21 +606,8 @@ pub fn compile_to_wasm(
     if canonical == "swift" {
         return compile_swift_with_wrapper(sandbox, &toolchain);
     }
-    let glue = if canonical == "c" {
-        Some(ensure_builtin_glue(&toolchain)?)
-    } else {
-        None
-    };
     let _ = fs::remove_file(output);
-    let command = build_command(
-        compiler,
-        lib,
-        sandbox,
-        output,
-        &toolchain,
-        root,
-        glue.as_deref(),
-    );
+    let command = build_command(compiler, lib, sandbox, output, &toolchain, root);
     let status = shell(&command, compiler, &toolchain)
         .current_dir(root)
         .status()
@@ -2040,10 +1941,6 @@ fn swift_param_type_ok(t: &str) -> bool {
     )
 }
 
-fn swift_return_type_ok(t: &str) -> bool {
-    swift_param_type_ok(t) || t == "Void" || t == "()"
-}
-
 /// Parse top-level `func name(...) -> Type` declarations with scalar params
 /// (arity 0-2). Bodies and nested functions are ignored by the line scan.
 fn parse_swift_functions(text: &str) -> Vec<SwiftFn> {
@@ -2605,8 +2502,6 @@ mod tests {
             ("javascript", "Javy"),
             ("typescript", "Javy"),
             ("rust", "rustc"),
-            ("c", "Emscripten"),
-            ("cpp", "Emscripten"),
             ("go", "Go"),
             ("swift", "SwiftWasm"),
             ("php", "php-wasm"),
@@ -2630,15 +2525,14 @@ mod tests {
 
     #[test]
     fn build_command_quotes_placeholders() {
-        let c = compiler_for("c").unwrap();
+        let c = compiler_for("go").unwrap();
         let cmd = build_command(
             c,
             "demo's lib",
             Path::new("/tmp/sand box"),
             Path::new("/tmp/out.wasm"),
-            Path::new("/home/u/.rho/c/toolchain"),
+            Path::new("/home/u/.rho/go/toolchain"),
             Path::new("/tmp/project"),
-            None,
         );
         assert_eq!(quote("demo's lib"), "'demo'\\''s lib'");
         assert!(cmd.contains("'/tmp/sand box'"));
