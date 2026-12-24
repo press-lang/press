@@ -1,41 +1,42 @@
 # WASM Lane Support Matrix (M0)
 
 Status of the single build-time WASM → LLVM path. The ecosystem `frontend`
-command is `press_wasm_compiler`, which installs the language's known upstream
+command is `press_wasm_compiler`, which runs the language's compiler on the
+sandbox library, exports the Press member ABI (`print`, `concat`, `inc`,
+`add`, `release`, `raise`, plus each scanned member), and fetches the produced
+`.wasm` for `press::wasm_lower`. Compiled languages install their upstream
 compiler into the global sandbox (`$PRESS_RHO_HOME/<language>/toolchain`) when
-it is missing, runs that compiler on the sandbox library, and fetches the
-produced `.wasm` for `press::wasm_lower`. Press no longer generates C glue or
-vendors C runtime headers. Network access is required for the first install of
-each compiler.
+it is missing; runtime-based languages embed their prebuilt WASI runtime
+archive in the frontend and generate member wrappers. Network access is
+required for the first install of each compiled-language compiler.
 
-| Language key(s) | Compiler (global sandbox) | Install | Output |
+| Language key(s) | Compiler / runtime | Install | Output |
 | --- | --- | --- | --- |
-| `c`, `cpp` | Emscripten (`emcc`) | `emsdk` cloned into the sandbox toolchain | wasm32 standalone module |
+| `c`, `cpp` | clang (`--target=wasm32`, host wasi sysroot when available) | host clang | wasm32 standalone module |
 | `rust` | `rustc` + `wasm32-wasip1` | `rustup target add wasm32-wasip1`; a generated Rust `extern "C"` wrapper exposes scanned `pub fn` members | wasm32-wasip1 cdylib |
-| `javascript` | Javy | pinned Javy 9.1.0 CLI release | Javy-produced `.wasm` |
-| `typescript` | Javy + esbuild | pinned Javy 9.1.0 CLI + `esbuild` (type stripping/bundling) | Javy-produced `.wasm` |
-| `python`, `python-binary`, `python-wheel` | CPython (WASI) | pinned brettcannon CPython 3.15.3 WASI build | CPython WASI `python.wasm` |
-| `lua` | Fengari (Lua in JS) via Javy | Javy + `fengari` + `esbuild` via npm | Javy-produced `.wasm` |
-| `ruby` | ruby.wasm | pinned ruby.wasm 2.7.0 release | ruby.wasm module |
-| `php` | php-wasm | `@php-wasm/cli` via npm | php-wasm module |
+| `javascript` | QuickJS 2024-01-13 (WASI, embedded archive) | bundled `src/backends/quickjs/libpress_qjs_rt.a`; generated member wrappers export the Press ABI | QuickJS guest wasm32-wasi module |
+| `typescript` | QuickJS + TypeScript type stripping | same archive; annotations/`interface`/`type`/`as` stripped before the JavaScript wrapper runs | QuickJS guest wasm32-wasi module |
+| `python`, `python-binary`, `python-wheel` | CPython 3.13.11 (WASI, embedded archive) | bundled `src/backends/python/libpress_python_rt.a`; frozen stdlib and native C extension support | CPython guest wasm32-wasi module |
+| `lua` | Lua 5.4.7 (WASI, embedded archive) | bundled `src/backends/lua/libpress_lua_rt.a`; native C rock support | Lua guest wasm32-wasi module |
+| `ruby` | mruby 3.3.0 (WASI, embedded archive) | bundled `src/backends/ruby/libpress_ruby_rt.a`; native C gem support | mruby guest wasm32-wasi module |
+| `php` | PHP 8.2.6 embed (WASI, embedded archive) | bundled `src/backends/php/libpress_php_rt.a`; native C extension support | PHP embed guest wasm32-wasi module |
 | `go` | Go (`GOOS=wasip1 GOARCH=wasm`) | Go 1.24.0 toolchain tarball; a generated Go `//go:wasmexport` wrapper exposes scanned members and builtins | Go WASI reactor (`-buildmode=c-shared`) |
 | `java` | TeaVM | Temurin JDK 21 + vendored TeaVM 0.10.0 jars; a generated Java `@Export` wrapper exposes scanned static methods and builtins | TeaVM wasm32-wasi module |
 | `kotlin` | Kotlin/Wasm (`kotlinc-wasm`) | Temurin JDK 21 + Kotlin 2.5.0 compiler; a generated Kotlin `@WasmExport` wrapper exposes top-level scalar functions and builtins | kotlinc-wasm module |
-| `csharp` | Blazor (.NET WASM) | .NET 10 SDK + `wasm-tools` workload | Blazor browser-wasm output |
+| `csharp` | .NET 10 `wasi-wasm` + wasi-sdk 25 | .NET 10 SDK + `wasi-experimental` workload + wasi-sdk 25 into the sandbox toolchain; generated Mono WASI wrapper exports members and builtins | .NET WASI core module |
 | `swift` | SwiftWasm (official SDK) | Swift 6.1 Linux toolchain + pinned SwiftWasm 6.1 `wasm32-unknown-wasi` SDK | SwiftWasm module |
 | `wasm-aot` | direct `.wasm` input | none | any supported by `wasm_lower` |
 
 Compiler output is lowered as-is. Generated target-language wrappers are kept
 for Rust (`extern "C"` members), Go (`//go:wasmexport` members), Java
 (`@Export` static methods), Kotlin (`@WasmExport` functions) and Swift
-(`@_cdecl` functions). C/C++ links a small Rust-built WebAssembly object for
-the guest builtins. Kotlin/Wasm GC constant expressions (`struct.new`,
-`array.new_fixed`, `global.get`, ...) are evaluated at run time during guest
-initialization by `wasm_lower`. Swift install pins the SwiftWasm SDK checksum
-and bundles `libxml2`/`libicu74` compatibility libraries for hosts that do not
-provide `libxml2.so.2`. Other compilers (JS/TS/Lua via Javy, Python, Ruby,
-PHP, C#) produce their own runtime modules; matching the Press member ABI for
-those languages is an open follow-up.
+(`@_cdecl` functions). The runtime-based languages export Press members and
+the common builtins from the embedded guest runtime, so they run as libraries
+with no host runtime on `PATH`. Kotlin/Wasm GC constant expressions
+(`struct.new`, `array.new_fixed`, `global.get`, ...) are evaluated at run time
+during guest initialization by `wasm_lower`. Swift install pins the SwiftWasm
+SDK checksum and bundles `libxml2`/`libicu74` compatibility libraries for
+hosts that do not provide `libxml2.so.2`.
 
 ## QuickJS runtime decisions
 

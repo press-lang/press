@@ -38,10 +38,34 @@ fn run_compiled(source: &str) -> String {
         panic!("object emission failed: {e}");
     }
 
-    press::linker::link(&ld, &[o], &out, &[]).expect("ld.lld link failed");
+    // The codegen unit registers Guest ABI callbacks through
+    // `press_guest_register_callback_typed`; production builds get that symbol
+    // from press_rt, while this unit-level test links a tiny no-op stub.
+    let stub_ctx = Context::create();
+    let stub = dir.join("guest_abi_stub.o");
+    write_guest_abi_stub(&stub_ctx, &stub);
+
+    press::linker::link(&ld, &[o, stub], &out, &[]).expect("ld.lld link failed");
 
     let output = Command::new(&out).output().expect("failed to run program");
     String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn write_guest_abi_stub(ctx: &Context, path: &std::path::Path) {
+    use inkwell::values::BasicValue;
+    let module = ctx.create_module("press_guest_abi_stub");
+    let i64t = ctx.i64_type();
+    let i8p = ctx.ptr_type(inkwell::AddressSpace::default());
+    let i32t = ctx.i32_type();
+    let ty = i64t.fn_type(&[i64t.into(), i8p.into(), i32t.into()], false);
+    let f = module.add_function("press_guest_register_callback_typed", ty, None);
+    let entry = ctx.append_basic_block(f, "entry");
+    let builder = ctx.create_builder();
+    builder.position_at_end(entry);
+    builder
+        .build_return(Some(&i64t.const_int(0, false).as_basic_value_enum()))
+        .expect("stub return");
+    press::emit::write_object(&module, path).expect("stub object emission failed");
 }
 
 #[test]

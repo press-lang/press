@@ -263,13 +263,18 @@ pub const COMPILERS: &[WasmCompiler] = &[
     WasmCompiler {
         language: "csharp",
         name: "Blazor (.NET WASM)",
-        check: "dotnet --version",
+        check: "dotnet --version >/dev/null && test -d \"$RHO_TOOLCHAIN/wasi-sdk/share/wasi-sysroot\"",
         install: &[
             "curl -fsSL https://dot.net/v1/dotnet-install.sh -o \"$RHO_TOOLCHAIN/dotnet-install.sh\"; \
              bash \"$RHO_TOOLCHAIN/dotnet-install.sh\" --channel 10.0 --install-dir \"$RHO_TOOLCHAIN/dotnet\"; \
-             \"$RHO_TOOLCHAIN/dotnet/dotnet\" workload install wasm-tools",
+             \"$RHO_TOOLCHAIN/dotnet/dotnet\" workload install wasi-experimental; \
+             A=$(uname -m); case \"$A\" in x86_64) A=x86_64;; aarch64|arm64) A=aarch64;; *) echo \"unsupported arch $A\" >&2; exit 1;; esac; \
+             curl -fsSL \"https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-${A}-linux.tar.gz\" -o \"$RHO_TOOLCHAIN/wasi-sdk.tar.gz\"; \
+             mkdir -p \"$RHO_TOOLCHAIN/wasi-sdk\"; \
+             tar -xzf \"$RHO_TOOLCHAIN/wasi-sdk.tar.gz\" --strip-components=1 -C \"$RHO_TOOLCHAIN/wasi-sdk\"; \
+             rm -f \"$RHO_TOOLCHAIN/wasi-sdk.tar.gz\"",
         ],
-        path_dirs: &["dotnet"],
+        path_dirs: &["dotnet", "wasi-sdk/bin"],
         build: BLAZOR_BUILD,
     },
     WasmCompiler {
