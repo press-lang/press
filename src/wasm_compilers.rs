@@ -2238,9 +2238,37 @@ fn compile_swift_with_wrapper(sandbox: &Path, toolchain: &Path) -> Result<Vec<u8
     Ok(bytes)
 }
 
+/// Make a relative `replace old => ./local/path [version]` directive in a
+/// go.mod absolute against the sandbox so it still resolves from the temp
+/// build directory.
+fn rewrite_go_replace_line(line: &str, sandbox: &Path) -> String {
+    let Some((left, right)) = line.split_once("=>") else {
+        return line.to_string();
+    };
+    let right_trim = right.trim();
+    if !(right_trim.starts_with("./") || right_trim.starts_with("../")) {
+        return line.to_string();
+    }
+    let (path_part, version_part) = match right_trim.split_once(' ') {
+        Some((p, v)) => (p, Some(v)),
+        None => (right_trim, None),
+    };
+    let abs = sandbox.join(path_part);
+    let abs = fs::canonicalize(&abs).unwrap_or(abs);
+    match version_part {
+        Some(v) => format!("{} => {} {}", left.trim_end(), abs.display(), v.trim()),
+        None => format!("{} => {}", left.trim_end(), abs.display()),
+    }
+}
+
 fn compile_go_with_wrapper(sandbox: &Path, toolchain: &Path) -> Result<Vec<u8>, String> {
     let mut files: Vec<PathBuf> = Vec::new();
     for rel in sandbox_relative_files(sandbox) {
+        // Skip the Go module cache: those sources belong to external
+        // dependencies and are resolved through go.mod, not compiled directly.
+        if rel == "pkg/mod" || rel.starts_with("pkg/mod/") {
+            continue;
+        }
         if rel.ends_with(".go") && !rel.ends_with("_test.go") {
             files.push(sandbox.join(&rel));
         }
@@ -2352,8 +2380,43 @@ fn compile_go_with_wrapper(sandbox: &Path, toolchain: &Path) -> Result<Vec<u8>, 
     }
     fs::write(temp.join("main.go"), wrapper)
         .map_err(|e| format!("cannot write Go wrapper: {e}"))?;
-    fs::write(temp.join("go.mod"), "module pressguest\n\ngo 1.24\n")
+    // Reuse the sandbox go.mod (requirements, replace directives) so external
+    // module dependencies installed by rho resolve from the sandbox cache.
+    let gomod_text = match fs::read_to_string(sandbox.join("go.mod")) {
+        Ok(text) if text.contains("require") => {
+            let mut out = String::new();
+            let mut module_replaced = false;
+            for line in text.lines() {
+                let trimmed = line.trim_start();
+                if !module_replaced && trimmed.starts_with("module ") {
+                    out.push_str("module pressguest\n");
+                    module_replaced = true;
+                } else if trimmed.starts_with("replace ") {
+                    out.push_str(&rewrite_go_replace_line(line, sandbox));
+                    out.push('\n');
+                } else {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            if !module_replaced {
+                out.insert_str(0, "module pressguest\n");
+            }
+            out
+        }
+        _ => "module pressguest\n\ngo 1.24\n".to_string(),
+    };
+    fs::write(temp.join("go.mod"), gomod_text)
         .map_err(|e| format!("cannot write go.mod: {e}"))?;
+    if let Ok(sum) = fs::read(sandbox.join("go.sum")) {
+        let _ = fs::write(temp.join("go.sum"), sum);
+    }
+    let sandbox_modcache = sandbox.join("pkg/mod");
+    let gomodcache = if sandbox_modcache.is_dir() {
+        sandbox_modcache
+    } else {
+        temp.join("gomodcache")
+    };
 
     let compiler = compiler_for("go").unwrap();
     let go_bin = if toolchain.join("go/bin/go").is_file() {
@@ -2376,8 +2439,11 @@ fn compile_go_with_wrapper(sandbox: &Path, toolchain: &Path) -> Result<Vec<u8>, 
         .env("CGO_ENABLED", "0")
         .env("GOTOOLCHAIN", "local")
         .env("GOWORK", "off")
+        .env("GOFLAGS", "-mod=mod")
+        .env("GOSUMDB", "off")
         .env("GOCACHE", temp.join("gocache"))
         .env("GOPATH", temp.join("gopath"))
+        .env("GOMODCACHE", &gomodcache)
         .env("HOME", &temp)
         .output()
         .map_err(|e| format!("failed to start Go compiler: {e}"))?;
