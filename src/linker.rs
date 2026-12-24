@@ -489,7 +489,7 @@ fn search_summary() -> String {
 fn linux_link_layout(arch: &str) -> (&'static str, &'static str) {
     match arch {
         "x86" => ("elf_i386", "/lib/ld-linux.so.2"),
-        "aarch64" => ("elf_aarch64", "/lib/ld-linux-aarch64.so.1"),
+        "aarch64" => ("aarch64linux", "/lib/ld-linux-aarch64.so.1"),
         _ => ("elf_x86_64", "/lib64/ld-linux-x86-64.so.2"),
     }
 }
@@ -944,7 +944,7 @@ mod tests {
         );
         assert_eq!(
             linux_link_layout("aarch64"),
-            ("elf_aarch64", "/lib/ld-linux-aarch64.so.1")
+            ("aarch64linux", "/lib/ld-linux-aarch64.so.1")
         );
     }
 

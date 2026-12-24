@@ -69,6 +69,7 @@ press-dictionary.md
 *.dmg
 *.pkg
 *.tar.gz
+!src/backends/vendor_headers.tar.gz
 *.tgz
 *.zip
 

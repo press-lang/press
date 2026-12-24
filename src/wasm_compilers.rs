@@ -2179,13 +2179,24 @@ fn compile_swift_with_wrapper(sandbox: &Path, toolchain: &Path) -> Result<Vec<u8
     let compiler = compiler_for("swift").unwrap();
     let path = toolchain_path(compiler, toolchain, env::var("PATH").ok().as_deref());
     let libpath = toolchain_library_path(toolchain, env::var("LD_LIBRARY_PATH").ok().as_deref());
-    let mut swift_bin = toolchain.join("swift/usr/bin/swift");
-    let mut swiftc = toolchain.join("swift/usr/bin/swiftc");
-    if !swift_bin.is_file() {
-        let alt = toolchain.join("swift/usr/libexec/swift/bin");
-        swift_bin = alt.join("swift");
-        swiftc = alt.join("swiftc");
+    // Prefer the sandbox toolchain, then fall back to a system Swift on
+    // PATH (the same binary the install check probed).
+    let mut swift_candidates = vec![
+        toolchain.join("swift/usr/bin/swift"),
+        toolchain.join("swift/usr/libexec/swift/bin/swift"),
+    ];
+    if let Ok(base) = env::var("PATH") {
+        for dir in base.split(':').filter(|d| !d.is_empty()) {
+            swift_candidates.push(Path::new(dir).join("swift"));
+        }
     }
+    for p in ["/usr/bin/swift", "/usr/local/bin/swift", "/opt/swift/usr/bin/swift"] {
+        swift_candidates.push(PathBuf::from(p));
+    }
+    let Some(swift_bin) = swift_candidates.into_iter().find(|p| p.is_file()) else {
+        let _ = fs::remove_dir_all(&stamp);
+        return Err("Swift toolchain not found in the sandbox or on PATH".to_string());
+    };
     let sdk = if let Ok(out) = Command::new(&swift_bin)
         .args(["sdk", "list"])
         .env("PATH", &path)
@@ -2207,7 +2218,6 @@ fn compile_swift_with_wrapper(sandbox: &Path, toolchain: &Path) -> Result<Vec<u8
         let _ = fs::remove_dir_all(&stamp);
         return Err("SwiftWasm wasm32-unknown-wasi SDK is not listed by `swift sdk list`".to_string());
     };
-    let _ = &swiftc;
     let mut build = Command::new(&swift_bin);
     build
         .arg("build")
