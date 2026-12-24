@@ -11,87 +11,8 @@ permissions:
   packages: read
 
 jobs:
-  # Windows builds on the host; Linux builds in the prebuilt CI images
-  # (see ci-images.yml), so no dependencies are installed per run.
-  build:
-    name: Build presslang + rho on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest]
-    defaults:
-      run:
-        shell: bash
-    env:
-      # Keep debug symbols in the release binaries so release crashes can be
-      # inspected. This is passed through Cargo's profile environment override
-      # rather than committing a debug profile to Cargo.toml.
-      CARGO_PROFILE_RELEASE_DEBUG: "true"
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      # inkwell/llvm-sys pin the LLVM 21 API; llvm-sys reads
-      # LLVM_SYS_211_PREFIX from the job environment during `cargo build`.
-      # Official LLVM Windows installers ship no llvm-config or static libs.
-      # This prebuilt package has the full LLVM 21.1.8 + LLD libraries built
-      # with the MSVC dynamic CRT, matching the Rust MSVC toolchain.
-      - name: Install LLVM 21 (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          set -euo pipefail
-          asset=llvm-21.1.8-windows-amd64-msvc17-msvcrt.7z
-          url="https://github.com/c3lang/win-llvm/releases/download/llvm_21_1_8/$asset"
-          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$RUNNER_TEMP/$asset" "$url"
-          mkdir -p /c/LLVM21
-          7z x -y '-oC:\LLVM21' "$RUNNER_TEMP/$asset" > /dev/null
-          posix=/c/LLVM21/llvm-21.1.8-windows-amd64-msvc17-msvcrt
-          prefix='C:/LLVM21/llvm-21.1.8-windows-amd64-msvc17-msvcrt'
-          version="$("$posix/bin/llvm-config.exe" --version)"
-          echo "LLVM $version at $prefix"
-          case "$version" in
-            21.*) ;;
-            *) echo "LLVM 21 required, got $version"; exit 1 ;;
-          esac
-          echo "LLVM_SYS_211_PREFIX=$prefix" >> "$GITHUB_ENV"
-          echo "$prefix/bin" >> "$GITHUB_PATH"
-
-      - name: Cache cargo build
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: cargo-build-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-
-      - name: Build release binaries
-        run: cargo build --release --quiet 2>&1
-
-      - name: Verify binaries (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          ls -la target/release/presslang.exe target/release/rho.exe
-          ./target/release/rho.exe help
-
-      - name: Package Windows release
-        if: runner.os == 'Windows'
-        run: |
-          arch=$(printf '%s' "${RUNNER_ARCH:-$(uname -m)}" | tr '[:upper:]' '[:lower:]')
-          ( cd target/release && 7z a "presslang-windows-${arch}.zip" presslang.exe rho.exe )
-
-      - name: Upload release binaries (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: press-binaries-windows-latest
-          path: |
-            target/release/presslang.exe
-            target/release/rho.exe
-            target/release/presslang-windows-*.zip
-          retention-days: 7
-
+  # Linux builds in the prebuilt CI images (see ci-images.yml), so no
+  # dependencies are installed per run.
   build-linux:
     name: Build presslang + rho on ubuntu-latest
     runs-on: ubuntu-latest
@@ -326,12 +247,6 @@ jobs:
           name: press-binaries-ubuntu-latest
           path: dist/linux
 
-      - name: Download Windows binaries
-        uses: actions/download-artifact@v4
-        with:
-          name: press-binaries-windows-latest
-          path: dist/windows
-
       - name: Download .deb package
         uses: actions/download-artifact@v4
         with:
@@ -361,7 +276,6 @@ jobs:
         run: |
           # Re-running a tag build updates the existing release assets.
           assets="dist/linux/presslang dist/linux/rho \
-            dist/windows/presslang-windows-*.zip \
             dist/presslang.deb dist/presslang.rpm dist/presslang.pkg.tar.zst"
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" $assets --repo "$REPO" --clobber

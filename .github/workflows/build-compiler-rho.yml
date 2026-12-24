@@ -6,11 +6,9 @@
 # variable is read by llvm-sys' own build script, so it must be set in the job
 # environment rather than in build.rs.
 #
-# The compiler + rho build on Linux and Windows. The full `rho build` smoke
-# test runs on Linux; Windows currently verifies the binaries and `rho help`
-# only (the plugin host and shell installers are Unix-only). Linux jobs run in
-# the prebuilt CI images (see ci-images.yml), so no dependencies are installed
-# per run.
+# The compiler + rho build on Linux. The full `rho build` smoke test runs on
+# Linux, in the prebuilt CI images (see ci-images.yml), so no dependencies are
+# installed per run.
 #
 # The smoke-test project is generated inline (a tiny main.pressl that steals
 # from python, js, and a git-hosted c library is NOT used here because network
@@ -37,84 +35,6 @@ permissions:
   packages: read
 
 jobs:
-  # Windows builds on the host; Linux builds in the prebuilt image.
-  build:
-    name: Build presslang + rho on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest]
-
-    defaults:
-      run:
-        shell: bash
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      # Official LLVM Windows installers ship no llvm-config or static libs.
-      # This prebuilt package has the full LLVM 21.1.8 + LLD libraries built
-      # with the MSVC dynamic CRT, matching the Rust MSVC toolchain.
-      - name: Install LLVM 21 (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          set -euo pipefail
-          asset=llvm-21.1.8-windows-amd64-msvc17-msvcrt.7z
-          url="https://github.com/c3lang/win-llvm/releases/download/llvm_21_1_8/$asset"
-          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$RUNNER_TEMP/$asset" "$url"
-          mkdir -p /c/LLVM21
-          7z x -y '-oC:\LLVM21' "$RUNNER_TEMP/$asset" > /dev/null
-          posix=/c/LLVM21/llvm-21.1.8-windows-amd64-msvc17-msvcrt
-          prefix='C:/LLVM21/llvm-21.1.8-windows-amd64-msvc17-msvcrt'
-          version="$("$posix/bin/llvm-config.exe" --version)"
-          echo "LLVM $version at $prefix"
-          case "$version" in
-            21.*) ;;
-            *) echo "LLVM 21 required, got $version"; exit 1 ;;
-          esac
-          echo "LLVM_SYS_211_PREFIX=$prefix" >> "$GITHUB_ENV"
-          echo "$prefix/bin" >> "$GITHUB_PATH"
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-
-      - name: Cache cargo build
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: cargo-compiler-rho-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-
-      - name: Build release binaries
-        run: cargo build --release --quiet
-
-      # Stamp the binaries with the commit they were built from, so a
-      # downstream job can refuse anything but this run's fresh compiler.
-      - name: Verify binaries (Windows)
-        run: |
-          ls -la target/release/presslang.exe target/release/rho.exe
-          ./target/release/rho.exe help
-          printf '%s\n' "$GITHUB_SHA" > target/release/press-binaries.commit
-
-      - name: Upload binaries (Windows)
-        uses: actions/upload-artifact@v4
-        with:
-          name: press-binaries-${{ matrix.os }}
-          path: |
-            target/release/presslang.exe
-            target/release/rho.exe
-            target/release/press-binaries.commit
-          if-no-files-found: error
-          retention-days: 7
-
   build-linux:
     name: Build presslang + rho on ubuntu-latest
     runs-on: ubuntu-latest

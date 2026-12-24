@@ -18,77 +18,8 @@ permissions:
   packages: read
 
 jobs:
-  # Windows runs on the host; Linux runs in the prebuilt CI image
-  # (see .github/workflows/ci-images.yml) so no dependencies are installed
-  # per run.
-  test:
-    name: Test on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest]
-
-    defaults:
-      run:
-        shell: bash
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      # Official LLVM Windows installers ship no llvm-config or static libs.
-      # This prebuilt package has the full LLVM 21.1.8 + LLD libraries built
-      # with the MSVC dynamic CRT, matching the Rust MSVC toolchain.
-      - name: Install LLVM 21 (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          set -euo pipefail
-          asset=llvm-21.1.8-windows-amd64-msvc17-msvcrt.7z
-          url="https://github.com/c3lang/win-llvm/releases/download/llvm_21_1_8/$asset"
-          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$RUNNER_TEMP/$asset" "$url"
-          mkdir -p /c/LLVM21
-          7z x -y '-oC:\LLVM21' "$RUNNER_TEMP/$asset" > /dev/null
-          posix=/c/LLVM21/llvm-21.1.8-windows-amd64-msvc17-msvcrt
-          prefix='C:/LLVM21/llvm-21.1.8-windows-amd64-msvc17-msvcrt'
-          version="$("$posix/bin/llvm-config.exe" --version)"
-          echo "LLVM $version at $prefix"
-          case "$version" in
-            21.*) ;;
-            *) echo "LLVM 21 required, got $version"; exit 1 ;;
-          esac
-          echo "LLVM_SYS_211_PREFIX=$prefix" >> "$GITHUB_ENV"
-          echo "$prefix/bin" >> "$GITHUB_PATH"
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-
-      - name: Cache cargo build
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: cargo-build-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
-
-      - name: Check
-        run: cargo check --all-targets
-
-      - name: Run tests
-        run: cargo test --no-fail-fast
-
-      # §3.2 determinism gate (serial half): same source must lower to
-      # byte-identical IR across runs. Parallel codegen must match this output.
-      - name: Determinism gate
-        run: cargo test codegen_ir_is_deterministic -- --nocapture
-
+  # Linux runs in the prebuilt CI image (see .github/workflows/ci-images.yml)
+  # so no dependencies are installed per run.
   test-linux:
     name: Test on ubuntu-latest
     runs-on: ubuntu-latest
@@ -276,52 +207,6 @@ jobs:
       - name: Run tests
         run: cargo test --no-fail-fast --features llvm-force-dynamic
 
-
-  # macOS / Apple Silicon (aarch64) gate. Hosted macos-14 runners are arm64;
-  # this exercises the native linker + WASM lane on Mach-O/aarch64 and runs
-  # the language fixtures whose toolchains are installed by Homebrew.
-  test-macos:
-    name: Test on macOS (aarch64)
-    runs-on: macos-14
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Install LLVM 21
-        run: |
-          set -euo pipefail
-          brew install llvm@21 || brew install llvm
-          prefix="$(brew --prefix llvm@21 2>/dev/null || brew --prefix llvm)"
-          echo "LLVM_SYS_211_PREFIX=$prefix" >> "$GITHUB_ENV"
-          echo "$prefix/bin" >> "$GITHUB_PATH"
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-registry-macos-${{ hashFiles('Cargo.lock') }}
-
-      - name: Cache cargo build
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: cargo-build-macos-aarch64-${{ hashFiles('Cargo.lock') }}
-
-      - name: Check
-        run: cargo check --all-targets
-
-      - name: WASM lane coverage gate (macOS/aarch64)
-        run: |
-          cargo test --test wasm_lower_test --test wasm_eh_test \
-            --test wasm_funcref_test --test wasm_gc_test --test guest_abi_test \
-            --test m5_coverage_test --test registry_wasm_frontend_all_test \
-            --test registry_wasm_frontend_build_test --test reproducibility_test -- --nocapture
 
   # Linux aarch64 gate (GitHub-hosted Ubuntu 24.04 arm64 runner).
   test-linux-aarch64:
