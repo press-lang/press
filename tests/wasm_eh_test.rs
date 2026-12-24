@@ -11,6 +11,25 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Find `rustc` on PATH (or at `/usr/bin/rustc`): rustup installs it under
+/// its own bin directory, not next to the test's working directory.
+fn find_rustc() -> PathBuf {
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(':') {
+            let candidate = Path::new(dir).join("rustc");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    let fallback = PathBuf::from("/usr/bin/rustc");
+    assert!(
+        fallback.is_file(),
+        "rustc not found on PATH or at /usr/bin/rustc"
+    );
+    fallback
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -79,12 +98,8 @@ fn run_calls(tag: &str, wat: &str, calls: &[(&str, i32)]) -> Vec<(u32, i32)> {
     let harness = dir.join("harness.rs");
     fs::write(&harness, rs).expect("write harness");
     let exe = dir.join("harness");
-    let rustc = ["rustc", "/usr/bin/rustc"]
-        .iter()
-        .map(Path::new)
-        .find(|p| p.is_file())
-        .expect("rustc");
-    let compiled = Command::new(rustc)
+    let rustc = find_rustc();
+    let compiled = Command::new(&rustc)
         .args(["--edition", "2021", "-O", "-C", "relocation-model=static"])
         .arg(&harness)
         .arg("-o")

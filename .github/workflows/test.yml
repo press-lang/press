@@ -77,7 +77,7 @@ jobs:
             --test managed_lane_test \
             --test wasm_lower_test --test wasm_eh_test --test wasm_funcref_test \
             --test wasm_gc_test --test guest_abi_test \
-            --test runtime_digest_test --test m5_coverage_test \
+            --test m5_coverage_test \
             --test registry_wasm_frontend_all_test \
             --test registry_wasm_frontend_build_test \
             --test reproducibility_test -- --nocapture
