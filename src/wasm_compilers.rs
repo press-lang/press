@@ -213,7 +213,8 @@ pub const COMPILERS: &[WasmCompiler] = &[
         check: "test -d \"$RHO_TOOLCHAIN/teavm/jars\" && command -v java >/dev/null && command -v javac >/dev/null",
         install: &[
             "mkdir -p \"$RHO_TOOLCHAIN/jdk\"; \
-             curl -fsSL 'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.5%2B11/OpenJDK21U-jdk_x64_linux_hotspot_21.0.5_11.tar.gz' -o \"$RHO_TOOLCHAIN/jdk.tar.gz\"; \
+             A=$(uname -m); case \"$A\" in x86_64) A=x64;; aarch64|arm64) A=aarch64;; *) echo \"unsupported arch $A\" >&2; exit 1;; esac; \
+             curl -fsSL \"https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.5%2B11/OpenJDK21U-jdk_${A}_linux_hotspot_21.0.5_11.tar.gz\" -o \"$RHO_TOOLCHAIN/jdk.tar.gz\"; \
              tar -xzf \"$RHO_TOOLCHAIN/jdk.tar.gz\" --strip-components=1 -C \"$RHO_TOOLCHAIN/jdk\"; \
              rm -f \"$RHO_TOOLCHAIN/jdk.tar.gz\"",
         ],
@@ -226,7 +227,8 @@ pub const COMPILERS: &[WasmCompiler] = &[
         check: "command -v kotlinc-wasm >/dev/null && command -v java >/dev/null",
         install: &[
             "mkdir -p \"$RHO_TOOLCHAIN/jdk\" \"$RHO_TOOLCHAIN/kotlin\"; \
-             curl -fsSL 'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.5%2B11/OpenJDK21U-jdk_x64_linux_hotspot_21.0.5_11.tar.gz' -o \"$RHO_TOOLCHAIN/jdk.tar.gz\"; \
+             A=$(uname -m); case \"$A\" in x86_64) A=x64;; aarch64|arm64) A=aarch64;; *) echo \"unsupported arch $A\" >&2; exit 1;; esac; \
+             curl -fsSL \"https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.5%2B11/OpenJDK21U-jdk_${A}_linux_hotspot_21.0.5_11.tar.gz\" -o \"$RHO_TOOLCHAIN/jdk.tar.gz\"; \
              tar -xzf \"$RHO_TOOLCHAIN/jdk.tar.gz\" --strip-components=1 -C \"$RHO_TOOLCHAIN/jdk\"; \
              rm -f \"$RHO_TOOLCHAIN/jdk.tar.gz\"; \
              curl -fsSL 'https://github.com/JetBrains/kotlin/releases/download/v2.5.0/kotlin-compiler-2.5.0.zip' -o \"$RHO_TOOLCHAIN/kotlin.zip\"; \
