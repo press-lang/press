@@ -224,7 +224,7 @@ pub const COMPILERS: &[WasmCompiler] = &[
     WasmCompiler {
         language: "kotlin",
         name: "Kotlin/Wasm",
-        check: "command -v kotlinc-wasm >/dev/null && command -v java >/dev/null",
+        check: "test -x \"$RHO_TOOLCHAIN/kotlin/kotlinc/bin/kotlinc-wasm\" && test -f \"$RHO_TOOLCHAIN/kotlin/kotlinc/lib/kotlin-stdlib-wasm-wasi.klib\" && test -x \"$RHO_TOOLCHAIN/jdk/bin/java\"",
         install: &[
             "mkdir -p \"$RHO_TOOLCHAIN/jdk\" \"$RHO_TOOLCHAIN/kotlin\"; \
              A=$(uname -m); case \"$A\" in x86_64) A=x64;; aarch64|arm64) A=aarch64;; *) echo \"unsupported arch $A\" >&2; exit 1;; esac; \
@@ -1767,6 +1767,7 @@ fn compile_kotlin_with_wrapper(sandbox: &Path, toolchain: &Path) -> Result<Vec<u
         .args(["-ir-output-name", "press_lib", "-Xir-produce-klib-file"])
         .arg(&stamp)
         .env("PATH", &path)
+        .env("JAVA_OPTS", "-Xmx2g -Xms256M")
         .output()
         .map_err(|e| format!("failed to start kotlinc-wasm: {e}"))?;
     if !out1.status.success() {
@@ -1783,6 +1784,7 @@ fn compile_kotlin_with_wrapper(sandbox: &Path, toolchain: &Path) -> Result<Vec<u
         .args(["-ir-output-name", "press_lib", "-Xir-produce-js"])
         .arg(format!("-Xinclude={}", klib.display()))
         .env("PATH", &path)
+        .env("JAVA_OPTS", "-Xmx2g -Xms256M")
         .output()
         .map_err(|e| format!("failed to start kotlinc-wasm: {e}"))?;
     if !out2.status.success() {

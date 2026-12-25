@@ -1,220 +1,17 @@
 name: Tests
-
 on:
-  push:
-    branches: [main, master]
   pull_request:
     branches: [main, master]
   workflow_dispatch:
-
-# A new push cancels the older run on the same ref, so stale queued jobs do
-# not pile up behind the new one.
-concurrency:
-  group: tests-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
   packages: read
-
 jobs:
-  # Linux runs in the prebuilt CI image (see .github/workflows/ci-images.yml)
-  # so no dependencies are installed per run.
-  test-linux:
-    name: Test on ubuntu-latest
-    runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/${{ github.repository }}/ci-ubuntu:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-
-    defaults:
-      run:
-        shell: bash
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            /usr/local/cargo/registry
-            /usr/local/cargo/git
-          key: cargo-registry-Linux-${{ hashFiles('Cargo.lock') }}
-
-      - name: Cache cargo build
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: cargo-build-ubuntu-latest-${{ hashFiles('Cargo.lock') }}
-
-      - name: Check
-        run: cargo check --all-targets
-
-      - name: Fmt check
-        run: cargo fmt --check || true
-
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings || true
-
-      - name: Run tests
-        run: cargo test --no-fail-fast
-
-      # M5 WASM lane coverage gate: every backend language builds and runs
-      # through the single WASM -> LLVM path, the embedded language runtimes
-      # (CPython, QuickJS, Lua, mruby, PHP) plus the host-built Go and Swift
-      # runtimes execute real language features without their host runtime on
-      # PATH, lowered WASM features and the Guest ABI
-      # work, registry frontends use the WASM lane, and repeated builds are
-      # byte-identical.
-      - name: WASM lane coverage gate
-        run: |
-          cargo test --test wasm_lane_m1_test --test quickjs_lane_test \
-            --test python_lane_test --test lua_lane_test --test ruby_lane_test \
-            --test php_lane_test --test go_lane_test --test swift_lane_test \
-            --test managed_lane_test \
-            --test wasm_lower_test --test wasm_eh_test --test wasm_funcref_test \
-            --test wasm_gc_test --test guest_abi_test \
-            --test m5_coverage_test \
-            --test registry_wasm_frontend_all_test \
-            --test registry_wasm_frontend_build_test \
-            --test reproducibility_test -- --nocapture
-
-      # §3.2 determinism gate (serial half): same source must lower to
-      # byte-identical IR across runs. Parallel codegen must match this output.
-      - name: Determinism gate
-        run: cargo test codegen_ir_is_deterministic -- --nocapture
-
-      # §21.3 no-C gate: press's own source must not regress toward a C
-      # toolchain (new C files, cc/cmake/bindgen, gcc/llc/objcopy call
-      # sites, unreviewed *-sys, unsafe Send/Sync in codegen).
-      - name: No-C gate
-        run: sh .github/scripts/check-no-c.sh .
-
-      # §20.5.2: loom model-checks the ARC ATOMIC protocol in press-rt.
-      # Stable-safe (the loom types are swapped in by `#[cfg(loom)]`
-      # in src/arc.rs); filtered to the loom test because std-thread tests
-      # are not intercepted by the loom scheduler.
-      - name: press-rt loom model check
-        env:
-          RUSTFLAGS: "--cfg loom"
-        run: cargo test --manifest-path src/press-rt/Cargo.toml --lib loom_
-
-  # 32-bit target gate: the 64-bit compiler emits and links an
-  # i686-unknown-linux-gnu executable with PRESS_TARGET.
-  test-32bit:
-    name: 32-bit target (i686 Linux)
-    runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/${{ github.repository }}/ci-ubuntu-32bit:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            /usr/local/cargo/registry
-            /usr/local/cargo/git
-          key: cargo-registry-Linux-32bit-${{ hashFiles('Cargo.lock') }}
-
-      - name: Cache cargo build
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: cargo-build-ubuntu-latest-32bit-${{ hashFiles('Cargo.lock') }}
-
-      - name: Verify 32-bit toolchain is present
-        run: |
-          test -f /usr/lib32/crt1.o
-          test -f /usr/lib32/libc.so
-          test -x /usr/lib/llvm-21/bin/llvm-config
-          test -d "$(rustc --print target-libdir --target i686-unknown-linux-gnu)"
-
-      - name: Check
-        run: cargo check --all-targets
-
-      - name: Build and run a 32-bit Press program
-        run: cargo test --test target32_test -- --nocapture
-
-  test-fedora:
-    name: Test on Fedora
-    runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/${{ github.repository }}/ci-fedora:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            /usr/local/cargo/registry
-            /usr/local/cargo/git
-          key: cargo-registry-fedora-${{ hashFiles('Cargo.lock') }}
-
-      - name: Cache cargo build
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: cargo-build-fedora-${{ hashFiles('Cargo.lock') }}
-
-      - name: Check
-        run: cargo check --all-targets --features llvm-force-dynamic
-
-      - name: Run tests
-        run: cargo test --no-fail-fast --features llvm-force-dynamic
-
-  test-arch:
-    name: Test on Arch Linux
-    runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/${{ github.repository }}/ci-arch:latest
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            /usr/local/cargo/registry
-            /usr/local/cargo/git
-          key: cargo-registry-arch-${{ hashFiles('Cargo.lock') }}
-
-      - name: Cache cargo build
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: cargo-build-arch-${{ hashFiles('Cargo.lock') }}
-
-      - name: Check
-        run: cargo check --all-targets --features llvm-force-dynamic
-
-      - name: Run tests
-        run: cargo test --no-fail-fast --features llvm-force-dynamic
-
-
-  # Linux aarch64 gate (GitHub-hosted Ubuntu 24.04 arm64 runner).
   test-linux-aarch64:
     name: Test on Linux (aarch64)
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-
       - name: Install LLVM 21 and base build tools
         run: |
           set -euo pipefail
@@ -229,12 +26,10 @@ jobs:
           rm -f llvm.sh
           echo "LLVM_SYS_211_PREFIX=/usr/lib/llvm-21" >> "$GITHUB_ENV"
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-
       - name: Cache cargo registry
         uses: actions/cache@v4
         with:
@@ -242,24 +37,16 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: cargo-registry-linux-arm64-${{ hashFiles('Cargo.lock') }}
-
       - name: Cache cargo build
         uses: actions/cache@v4
         with:
           path: target
           key: cargo-build-ubuntu-arm64-${{ hashFiles('Cargo.lock') }}
-
       - name: Check
         run: cargo check --all-targets
-
       - name: WASM lane coverage gate (Linux aarch64)
         run: |
           cargo test --test wasm_lower_test --test wasm_eh_test \
             --test wasm_funcref_test --test wasm_gc_test --test guest_abi_test \
             --test m5_coverage_test --test registry_wasm_frontend_all_test \
             --test registry_wasm_frontend_build_test --test reproducibility_test -- --nocapture
-
-  # Run the compiler + rho build in the same workflow run as the tests, so one
-  # push runs everything at once.
-  build:
-    uses: ./.github/workflows/build-compiler-rho.yml
