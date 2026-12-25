@@ -121,14 +121,21 @@ fn run_wasm_frontend(
     if !members.is_empty() {
         frontend.env("PRESS_WASM_MEMBERS", members);
     }
-    let status = progress
-        .run(&mut frontend)
+    let debug_out = frontend
+        .output()
         .map_err(|e| format!("frontend failed to start for {}: {}", def.key, e))?;
+    let status = debug_out.status;
     if !status.success() {
         let _ = fs::remove_file(&output);
+        let detail = format!(
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&debug_out.stdout),
+            String::from_utf8_lossy(&debug_out.stderr)
+        );
+        progress.log(detail.clone());
         return Err(format!(
-            "frontend command failed for {}: {}",
-            def.key, command
+            "frontend command failed for {}: {} ({})",
+            def.key, command, detail
         ));
     }
     let bytes = fs::read(&output).map_err(|e| {
