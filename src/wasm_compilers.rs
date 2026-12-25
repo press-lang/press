@@ -1767,6 +1767,7 @@ fn compile_kotlin_with_wrapper(sandbox: &Path, toolchain: &Path) -> Result<Vec<u
         .args(["-ir-output-name", "press_lib", "-Xir-produce-klib-file"])
         .arg(&stamp)
         .env("PATH", &path)
+        .env("JAVA_OPTS", "-Xmx2g -Xms256M")
         .output()
         .map_err(|e| format!("failed to start kotlinc-wasm: {e}"))?;
     if !out1.status.success() {
@@ -1783,6 +1784,7 @@ fn compile_kotlin_with_wrapper(sandbox: &Path, toolchain: &Path) -> Result<Vec<u
         .args(["-ir-output-name", "press_lib", "-Xir-produce-js"])
         .arg(format!("-Xinclude={}", klib.display()))
         .env("PATH", &path)
+        .env("JAVA_OPTS", "-Xmx2g -Xms256M")
         .output()
         .map_err(|e| format!("failed to start kotlinc-wasm: {e}"))?;
     if !out2.status.success() {
