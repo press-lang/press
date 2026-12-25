@@ -46,4 +46,7 @@ jobs:
         run: cargo check --all-targets
       - name: WASM lane coverage gate (Linux aarch64)
         run: |
-          cargo test --test m5_coverage_test -- --nocapture
+          cargo test --test wasm_lower_test --test wasm_eh_test \
+            --test wasm_funcref_test --test wasm_gc_test --test guest_abi_test \
+            --test m5_coverage_test --test registry_wasm_frontend_all_test \
+            --test registry_wasm_frontend_build_test --test reproducibility_test -- --nocapture
