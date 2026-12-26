@@ -120,9 +120,12 @@ pub struct LowerOptions {
     /// The one exported getter symbol.
     pub getter: String,
     /// Directory exposed as the WASI preopened fd 3 (`path_open`,
-    /// `fd_prestat_*`). `rho build` bakes the language sandbox here so a
-    /// binary finds installed data without environment variables. When
-    /// `None` the guest gets the current directory as its preopen.
+    /// `fd_prestat_*`). `rho build` bakes the language sandbox here as the
+    /// fallback so a binary finds installed data without environment
+    /// variables. At run time `PRESS_RHO_HOME` overrides it with
+    /// `<PRESS_RHO_HOME>/<language>`, so the lowered object is independent of
+    /// the store path it was built with. When `None` the guest gets the
+    /// current directory as its preopen.
     pub preopen_dir: Option<String>,
     /// Static host-import bindings: `(module, name) -> runtime symbol`.
     /// A non-WASI function import must match one of these or lowering fails
@@ -1348,6 +1351,8 @@ struct Lowerer<'ctx, 'a> {
     cached_table_grow: Option<FunctionValue<'ctx>>,
     cached_mem_grows: Vec<Option<FunctionValue<'ctx>>>,
     preopen_path: Option<GlobalValue<'ctx>>,
+    /// Current preopen path length (i32), set when the path is resolved.
+    preopen_len: Option<GlobalValue<'ctx>>,
     preopen_fd: Option<GlobalValue<'ctx>>,
     /// Legacy EH: active exception tag (-1 = none) and payload slots.
     exc_tag: GlobalValue<'ctx>,
@@ -1576,6 +1581,8 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             "clock_gettime" => self.i32t().fn_type(&[i32t, i8p], false),
             "exit" => self.ctx.void_type().fn_type(&[i32t], false),
             "open" => self.i32t().fn_type(&[i8p, i32t, i32t], false),
+            "getenv" => self.i8pt().fn_type(&[i8p], false),
+            "strlen" => self.i64t().fn_type(&[i8p], false),
             "openat" => self.i32t().fn_type(&[i32t, i8p, i32t, i32t], false),
             "close" => self.i32t().fn_type(&[i32t], false),
             "lseek" => self.i64t().fn_type(&[i32t, i64t, i32t], false),
@@ -1928,28 +1935,39 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         // header (type id/len), so all object offsets are unchanged.
         let gc_head = self.hidden_state_global(self.i8pt().into(), &format!("{}$gc_head", p));
         self.gc_head = Some(gc_head);
-        // WASI preopen directory (guest fd 3). The path is baked into the
-        // object string data; `rho build` sets it to the language sandbox.
-        let preopen_path = self
+        // WASI preopen directory (guest fd 3). The default path (the language
+        // sandbox) is the initial content of a fixed-size mutable buffer. At
+        // init, `PRESS_RHO_HOME` overrides it with `<PRESS_RHO_HOME>/<language>`,
+        // so a lowered object does not depend on one store path and can be
+        // shared in the shim cache.
+        const PREOPEN_MAX: usize = 4096;
+        let preopen_default = self
             .opts
             .preopen_dir
             .clone()
             .unwrap_or_else(|| ".".to_string());
-        let pp_bytes: Vec<IntValue<'ctx>> = preopen_path
-            .as_bytes()
+        let default_bytes: Vec<u8> = preopen_default
+            .bytes()
+            .take(PREOPEN_MAX - 1)
+            .collect();
+        let default_len = default_bytes.len();
+        let mut pp_bytes: Vec<IntValue<'ctx>> = default_bytes
             .iter()
             .chain(std::iter::once(&0))
             .map(|b| self.i8t().const_int(*b as u64, false))
             .collect();
-        let pp_g = self.hidden_global(
-            self.i8t()
-                .array_type((preopen_path.len() + 1) as u32)
-                .into(),
+        while pp_bytes.len() < PREOPEN_MAX {
+            pp_bytes.push(self.i8t().const_int(0, false));
+        }
+        let pp_g = self.hidden_state_global(
+            self.i8t().array_type(PREOPEN_MAX as u32).into(),
             &format!("{}_preopen_path", p),
         );
         pp_g.set_initializer(&self.i8t().const_array(&pp_bytes));
-        pp_g.set_constant(true);
         self.preopen_path = Some(pp_g);
+        let plen = self.hidden_state_global(self.i32t().into(), &format!("{}$preopen_len", p));
+        plen.set_initializer(&self.i32t().const_int(default_len as u64, false));
+        self.preopen_len = Some(plen);
         let pfd = self.hidden_state_global(self.i32t().into(), &format!("{}$preopen_fd", p));
         pfd.set_initializer(&self.i32t().const_int(u32::MAX as u64, false));
         self.preopen_fd = Some(pfd);
@@ -2519,6 +2537,92 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         })
     }
 
+    /// Resolve the preopen path at runtime. When `PRESS_RHO_HOME` is set and
+    /// the result fits in the preopen buffer, use `<PRESS_RHO_HOME>/<lang>`;
+    /// otherwise keep the baked default path. This keeps the lowered object
+    /// independent of the store path it was built with.
+    fn resolve_preopen_env(
+        &mut self,
+        f: FunctionValue<'ctx>,
+        path_g: GlobalValue<'ctx>,
+    ) -> LResult<()> {
+        let p = self.prefix().to_string();
+        let pp_addr = self.builder.build_pointer_cast(
+            path_g.as_pointer_value(),
+            self.i8pt(),
+            "pp_env_buf",
+        )?;
+        let key = self
+            .builder
+            .build_global_string_ptr("PRESS_RHO_HOME", &format!("{p}_rho_home_key"))?
+            .as_pointer_value();
+        let suffix = format!("/{}", self.opts.language);
+        let suffix_len = suffix.len() as u64;
+        let suffix_ptr = self
+            .builder
+            .build_global_string_ptr(&suffix, &format!("{p}_rho_lang_suffix"))?
+            .as_pointer_value();
+        let getenv = self.libc("getenv")?;
+        let home = self.call_ptr(getenv, &[key.into()], "rho_home")?;
+        let check_bb = self.ctx.append_basic_block(f, "preopen_env_check");
+        let copy_bb = self.ctx.append_basic_block(f, "preopen_env_copy");
+        let done_bb = self.ctx.append_basic_block(f, "preopen_env_done");
+        let is_null = self.builder.build_is_null(home, "rho_home_null")?;
+        self.builder.build_conditional_branch(is_null, done_bb, check_bb)?;
+        self.builder.position_at_end(check_bb);
+        let strlen = self.libc("strlen")?;
+        let home_len = self.call_i64(strlen, &[home.into()], "rho_home_len")?;
+        let total = self.builder.build_int_add(
+            home_len,
+            self.i64t().const_int(suffix_len, false),
+            "pp_total",
+        )?;
+        let fits = self.builder.build_int_compare(
+            IntPredicate::ULT,
+            total,
+            self.i64t().const_int(4096, false),
+            "pp_fits",
+        )?;
+        let first = self
+            .builder
+            .build_load(self.i8t(), home, "rho_home_first")?
+            .into_int_value();
+        let non_empty = self.builder.build_int_compare(
+            IntPredicate::NE,
+            first,
+            self.i8t().const_int(0, false),
+            "rho_home_set",
+        )?;
+        let ok = self.builder.build_and(fits, non_empty, "pp_env_ok")?;
+        self.builder.build_conditional_branch(ok, copy_bb, done_bb)?;
+        self.builder.position_at_end(copy_bb);
+        if let Some(len_g) = self.preopen_len {
+            let total32 = self.builder.build_int_truncate(total, self.i32t(), "pp_len32")?;
+            self.store_global(len_g, total32.into())?;
+        }
+        let memcpy = self.libc("memcpy")?;
+        let _ = self.call_ptr(
+            memcpy,
+            &[pp_addr.into(), home.into(), home_len.into()],
+            "pp_copy_home",
+        )?;
+        let pp_int = self.builder.build_ptr_to_int(pp_addr, self.i64t(), "pp_int")?;
+        let dst_int = self.builder.build_int_add(pp_int, home_len, "pp_dst_int")?;
+        let dst = self.builder.build_int_to_ptr(dst_int, self.i8pt(), "pp_dst")?;
+        let _ = self.call_ptr(
+            memcpy,
+            &[
+                dst.into(),
+                suffix_ptr.into(),
+                self.i64t().const_int(suffix_len + 1, false).into(),
+            ],
+            "pp_copy_lang",
+        )?;
+        self.builder.build_unconditional_branch(done_bb)?;
+        self.builder.position_at_end(done_bb);
+        Ok(())
+    }
+
     /// The `prefix$init` instantiation function: mmap/commit memory,
     /// populate func tables, allocate+fill tables, initialize globals,
     /// apply active segments, run start. Returns 0 or 1 (trap in
@@ -2629,6 +2733,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
             .any(|imp| is_wasi_module(&imp.module) && wasi_needs_preopen(&imp.name));
         if needs_preopen {
             if let (Some(path_g), Some(fd_g)) = (self.preopen_path, self.preopen_fd) {
+            self.resolve_preopen_env(f, path_g)?;
             let path_ptr = self
                 .builder
                 .build_pointer_cast(path_g.as_pointer_value(), self.i8pt(), "pp")?;
@@ -4148,14 +4253,12 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         let good = self.builder.build_and(is3, ok, "good")?;
         self.wasi_require(f, good, 8)?;
         self.wasi_require_ptr(f, buf, 8)?;
-        let name_len = self
-            .opts
-            .preopen_dir
-            .as_deref()
-            .map(|s| s.len())
-            .unwrap_or(1) as u64;
+        let name_len = match self.preopen_len {
+            Some(g) => self.load_global_i32(g)?,
+            None => self.i32t().const_int(1, false),
+        };
         self.wasi_store(buf, 0, self.i8t().into(), self.i8t().const_int(0, false).into())?;
-        self.wasi_store_u32(buf, 4, self.i32t().const_int(name_len, false))?;
+        self.wasi_store_u32(buf, 4, name_len)?;
         self.builder
             .build_return(Some(&self.i32t().const_int(0, false)))?;
         Ok(())
@@ -4185,20 +4288,20 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         )?;
         let good = self.builder.build_and(is3, ok, "good")?;
         self.wasi_require(f, good, 8)?;
-        let name_len = self
-            .opts
-            .preopen_dir
-            .as_deref()
-            .map(|s| s.len())
-            .unwrap_or(1);
+        let name_len = match self.preopen_len {
+            Some(g) => self.load_global_i32(g)?,
+            None => self.i32t().const_int(1, false),
+        };
         let big_enough = self.builder.build_int_compare(
             IntPredicate::UGE,
             len,
-            self.i32t().const_int(name_len as u64, false),
+            name_len,
             "len_ok",
         )?;
         self.wasi_require(f, big_enough, 37)?;
-        self.wasi_require_ptr(f, path, name_len as u32)?;
+        let range_ok = self.range_ok(path, name_len)?;
+        self.wasi_require(f, range_ok, 21)?;
+        let name_len64 = self.wasi_zext(name_len)?;
         let dst = self.wasi_guest_ptr(path)?;
         let src_g = self.preopen_path.expect("preopen path");
         let src = self
@@ -4207,11 +4310,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
         let memcpy = self.libc("memcpy")?;
         self.call_ptr(
             memcpy,
-            &[
-                dst.into(),
-                src.into(),
-                self.i64t().const_int(name_len as u64, false).into(),
-            ],
+            &[dst.into(), src.into(), name_len64.into()],
             "preopen_copy",
         )?;
         self.builder
@@ -12772,6 +12871,7 @@ pub fn lower_module<'ctx>(
         cached_table_grow: None,
         cached_mem_grows: Vec::new(),
         preopen_path: None,
+        preopen_len: None,
         preopen_fd: None,
         exc_tag: exc_tag_ph,
         exc_payload: exc_payload_ph,

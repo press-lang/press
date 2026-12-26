@@ -45,6 +45,75 @@ pub(crate) fn sha256_of_parts(parts: &[&[u8]]) -> Result<String, String> {
     Ok(hash.finish_hex())
 }
 
+/// Publish cached bytes atomically beside a SHA-256 sidecar, so a concurrent
+/// build never reads a half-written cache entry.
+fn publish_cached_bytes(out_dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let counter = BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "cache".to_string());
+    let temporary = out_dir.join(format!(".{}.{}.{}.tmp", name, std::process::id(), counter));
+    fs::write(&temporary, bytes)
+        .map_err(|e| format!("cannot write {}: {}", temporary.display(), e))?;
+    let recorded = sha256_of_parts(&[bytes])?;
+    let digest_temporary = out_dir.join(format!(
+        ".{}.{}.{}.sha256",
+        name,
+        std::process::id(),
+        counter
+    ));
+    fs::write(&digest_temporary, format!("{recorded}\n"))
+        .map_err(|e| format!("cannot write {}: {}", digest_temporary.display(), e))?;
+    fs::rename(&digest_temporary, shim_digest_path(target)).map_err(|e| {
+        let _ = fs::remove_file(&temporary);
+        let _ = fs::remove_file(&digest_temporary);
+        format!("failed to publish digest for {}: {}", target.display(), e)
+    })?;
+    fs::rename(&temporary, target).map_err(|e| {
+        let _ = fs::remove_file(&temporary);
+        format!("failed to publish {}: {}", target.display(), e)
+    })?;
+    Ok(())
+}
+
+/// Return the frontend `.wasm` bytes for a content key, running `run` only on
+/// a cache miss. The cache lives in the shared cache directory
+/// (`PRESS_RHO_CACHE`), so builds with different stores or test temp dirs can
+/// reuse the frontend output.
+fn cached_frontend_wasm(
+    progress: &rho_ui::Progress,
+    store: &EnvironmentStore,
+    cache_name: &str,
+    digest_parts: &[&[u8]],
+    label: &str,
+    run: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let digest = sha256_of_parts(digest_parts)?;
+    let short: String = digest.chars().take(16).collect();
+    let out_dir = store.frontend_cache_dir();
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("cannot create {}: {}", out_dir.display(), e))?;
+    let cached = out_dir.join(format!("{cache_name}-{short}.wasm"));
+    if cached.is_file() && shim_object_intact(&cached) {
+        progress.log(format!(
+            "{} frontend wasm up to date ({})",
+            label,
+            cached.display()
+        ));
+        return fs::read(&cached)
+            .map_err(|e| format!("cannot read cached frontend wasm {}: {}", cached.display(), e));
+    }
+    let bytes = run()?;
+    publish_cached_bytes(&out_dir, &cached, &bytes)?;
+    progress.log(format!(
+        "cached {} frontend wasm -> {}",
+        label,
+        cached.display()
+    ));
+    Ok(bytes)
+}
+
 /// Version string for a WASM frontend, used in the shim cache key. Runs the
 /// registry `frontend_version` command when present; otherwise falls back to
 /// the command text itself so a frontend edit still invalidates the cache.
@@ -437,15 +506,6 @@ fn build_wasm_frontend_shim(
         }
         let member_sigs: Vec<(String, usize)> = sig_map.into_iter().collect();
         let _ = &wanted_calls;
-        let wasm = run_frontend_one(
-            progress,
-            root,
-            shim,
-            &store,
-            library,
-            &member_sigs,
-        )?;
-
         let lib_part = press::guest_abi::symbol_part(library);
         let lib_getter = format!("{getter}__{lib_part}");
         let prefix = format!("press_{}_{}", press::guest_abi::symbol_part(&def.key), lib_part);
@@ -454,6 +514,28 @@ fn build_wasm_frontend_shim(
             .map(|(n, a)| format!("{n}:{a}"))
             .collect::<Vec<_>>()
             .join(",");
+        let sandbox_tree = tree_hash_bytes(&sandbox);
+        let cache_name = format!(
+            "{}-{}",
+            press::guest_abi::symbol_part(&def.key),
+            lib_part
+        );
+        let wasm = cached_frontend_wasm(
+            progress,
+            &store,
+            &cache_name,
+            &[
+                def.key.as_bytes(),
+                frontend_cmd.as_bytes(),
+                frontend_version.as_bytes(),
+                library.as_bytes(),
+                members_key.as_bytes(),
+                &sandbox_tree,
+                shim.runtime_version.as_bytes(),
+            ],
+            &lib_getter,
+            || run_frontend_one(progress, root, shim, &store, library, &member_sigs),
+        )?;
         let digest = sha256_of_parts(&[
             lib_getter.as_bytes(),
             shim.runtime_version.as_bytes(),
@@ -744,10 +826,6 @@ pub(crate) fn build_shim(
     // when it runs without PRESS_RHO_HOME set. An explicit environment value
     // at runtime still wins.
     let baked_root = fs::canonicalize(store.root()).unwrap_or_else(|_| store.root().to_path_buf());
-    let default_home = format!(
-        "-DPRESS_RHO_HOME_DEFAULT=\"{}\"",
-        cpp_string_literal(&baked_root.display().to_string())
-    );
 
     // Cache objects by content. The key covers the shim source only for Rust
     // staticlib shims; for wasm-aot and wasm-frontend the shim source is empty
@@ -841,7 +919,6 @@ pub(crate) fn build_shim(
         &source_bytes,
         &header_bytes,
         cxx.as_bytes(),
-        default_home.as_bytes(),
         frontend_cmd.as_bytes(),
         frontend_version.as_bytes(),
         frontend_imports_key.as_bytes(),

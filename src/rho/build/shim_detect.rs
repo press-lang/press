@@ -212,6 +212,7 @@ pub(crate) fn expand_env_vars(text: &str) -> Result<String, String> {
 
 /// Escape a path for use inside a C++ string literal passed on the compiler
 /// command line.
+#[allow(dead_code)]
 pub(crate) fn cpp_string_literal(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
