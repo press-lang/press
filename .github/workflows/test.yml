@@ -33,6 +33,13 @@ jobs:
       run:
         shell: bash
 
+    env:
+      # Integration test targets that run in this job. The slow WASM lane gate
+      # targets are listed in GATE_TESTS and run once each in the parallel
+      # wasm-lane-gate shard jobs below, not here.
+      UNIT_TESTS: arc_test codegen_test import_all_languages_test parser_eval_test pressui_test repl_test resolve_test rho_test target32_test
+      GATE_TESTS: wasm_lane_m1_test quickjs_lane_test python_lane_test lua_lane_test ruby_lane_test php_lane_test go_lane_test swift_lane_test managed_lane_test wasm_lower_test wasm_eh_test wasm_funcref_test wasm_gc_test guest_abi_test m5_coverage_test registry_wasm_frontend_all_test registry_wasm_frontend_build_test reproducibility_test
+
     steps:
       - uses: actions/checkout@v4
 
@@ -59,28 +66,33 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings || true
 
-      - name: Run tests
-        run: cargo test --no-fail-fast
-
-      # M5 WASM lane coverage gate: every backend language builds and runs
-      # through the single WASM -> LLVM path, the embedded language runtimes
-      # (CPython, QuickJS, Lua, mruby, PHP) plus the host-built Go and Swift
-      # runtimes execute real language features without their host runtime on
-      # PATH, lowered WASM features and the Guest ABI
-      # work, registry frontends use the WASM lane, and repeated builds are
-      # byte-identical.
-      - name: WASM lane coverage gate
+      # Fail when a new tests/*.rs file or tests/*/main.rs target is not in
+      # UNIT_TESTS or GATE_TESTS, so no test can drop out of CI.
+      - name: Check test targets are listed
         run: |
-          cargo test --test wasm_lane_m1_test --test quickjs_lane_test \
-            --test python_lane_test --test lua_lane_test --test ruby_lane_test \
-            --test php_lane_test --test go_lane_test --test swift_lane_test \
-            --test managed_lane_test \
-            --test wasm_lower_test --test wasm_eh_test --test wasm_funcref_test \
-            --test wasm_gc_test --test guest_abi_test \
-            --test m5_coverage_test \
-            --test registry_wasm_frontend_all_test \
-            --test registry_wasm_frontend_build_test \
-            --test reproducibility_test -- --nocapture
+          set -euo pipefail
+          known=" $UNIT_TESTS $GATE_TESTS "
+          missing=0
+          for f in tests/*.rs tests/*/main.rs; do
+            [ -f "$f" ] || continue
+            name=$(basename "$(dirname "$f")")
+            [ "$name" = "tests" ] && name=$(basename "$f" .rs)
+            case "$known" in
+              *" $name "*) ;;
+              *) echo "::error::test target '$name' is in neither UNIT_TESTS nor GATE_TESTS"; missing=1 ;;
+            esac
+          done
+          exit $missing
+
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          args=()
+          for t in $UNIT_TESTS; do args+=(--test "$t"); done
+          cargo test --no-fail-fast --lib --bins "${args[@]}"
+
+      - name: Doc tests
+        run: cargo test --doc --no-fail-fast
 
       # §3.2 determinism gate (serial half): same source must lower to
       # byte-identical IR across runs. Parallel codegen must match this output.
@@ -101,6 +113,69 @@ jobs:
         env:
           RUSTFLAGS: "--cfg loom"
         run: cargo test --manifest-path src/press-rt/Cargo.toml --lib loom_
+
+  # M5 WASM lane coverage gate: every backend language builds and runs
+  # through the single WASM -> LLVM path, the embedded language runtimes
+  # (CPython, QuickJS, Lua, mruby, PHP) plus the host-built Go and Swift
+  # runtimes execute real language features without their host runtime on
+  # PATH, lowered WASM features and the Guest ABI
+  # work, registry frontends use the WASM lane, and repeated builds are
+  # byte-identical.
+  #
+  # These targets are slow because they build real language runtimes and
+  # toolchains. They run once each, split over parallel shards, instead of
+  # twice in the test-linux job (cargo test + a second gate run).
+  wasm-lane-gate:
+    name: WASM lane gate (ubuntu-latest, shard ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/${{ github.repository }}/ci-ubuntu:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    defaults:
+      run:
+        shell: bash
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            tests: wasm_lane_m1_test wasm_lower_test wasm_eh_test wasm_funcref_test wasm_gc_test guest_abi_test reproducibility_test
+          - shard: 2
+            tests: quickjs_lane_test python_lane_test lua_lane_test ruby_lane_test php_lane_test
+          - shard: 3
+            tests: go_lane_test swift_lane_test managed_lane_test
+          - shard: 4
+            tests: registry_wasm_frontend_all_test registry_wasm_frontend_build_test
+          - shard: 5
+            tests: m5_coverage_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+          key: cargo-registry-Linux-${{ hashFiles('Cargo.lock') }}
+
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: cargo-build-ubuntu-latest-${{ hashFiles('Cargo.lock') }}
+
+      - name: WASM lane coverage gate (shard ${{ matrix.shard }})
+        run: |
+          set -euo pipefail
+          args=()
+          for t in ${{ matrix.tests }}; do args+=(--test "$t"); done
+          cargo test "${args[@]}" -- --nocapture
 
   # 32-bit target gate: the 64-bit compiler emits and links an
   # i686-unknown-linux-gnu executable with PRESS_TARGET.
