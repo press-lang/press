@@ -50,6 +50,8 @@ update(x = add(1, 2))
 
 ## Wiki
 
+Read a wiki page from the terminal with `rho wiki <page>` (for example `rho wiki Syntax`), or list all pages with `rho wiki --list`.
+
 - [Getting Started](https://github.com/press-lang/press/wiki/Getting-Started)
 - [Installation](https://github.com/press-lang/press/wiki/Installation)
 - [Syntax](https://github.com/press-lang/press/wiki/Syntax)
