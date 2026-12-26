@@ -13,6 +13,16 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Shared build cache so test builds reuse frontend output and lowered shims.
+fn test_cache_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PRESS_TEST_CACHE_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("press-test-cache")
+}
+
 fn temp_project(name: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -219,6 +229,7 @@ double capabilities(void) {
         .current_dir(&dir)
         .env("PATH", &path)
         .env("PRESS_RHO_HOME", dir.join(".rho"))
+        .env("PRESS_RHO_CACHE", test_cache_dir())
         .output()
         .unwrap();
     let combined = format!(
@@ -236,6 +247,7 @@ double capabilities(void) {
 
     let run = Command::new(dir.join("press"))
         .env("PATH", "/nonexistent")
+        .env("PRESS_RHO_HOME", dir.join(".rho"))
         .output()
         .expect("run built binary");
     let stdout = String::from_utf8_lossy(&run.stdout);
@@ -298,6 +310,7 @@ long long call_press_add(long long a, long long b) {
         .current_dir(&dir)
         .env("PATH", &path)
         .env("PRESS_RHO_HOME", dir.join(".rho"))
+        .env("PRESS_RHO_CACHE", test_cache_dir())
         .output()
         .unwrap();
     let combined = format!(
@@ -311,6 +324,7 @@ long long call_press_add(long long a, long long b) {
     assert!(ll.contains("press_guest_callback"));
     let run = Command::new(dir.join("press"))
         .env("PATH", "/nonexistent")
+        .env("PRESS_RHO_HOME", dir.join(".rho"))
         .output()
         .expect("run built binary");
     let stdout = String::from_utf8_lossy(&run.stdout);

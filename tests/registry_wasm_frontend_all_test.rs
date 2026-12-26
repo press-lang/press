@@ -7,6 +7,16 @@ use press::ecosystem::{environment_languages, LanguageDef};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Shared build cache so test builds reuse frontend output and lowered shims.
+fn test_cache_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PRESS_TEST_CACHE_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("press-test-cache")
+}
+
 const BACKEND_LANGUAGES: [&str; 9] = [
     "lua",
     "python",
@@ -119,6 +129,7 @@ fn run_rho_build(dir: &Path) -> std::process::Output {
         .current_dir(dir)
         .env("PATH", path)
         .env("PRESS_RHO_HOME", &home)
+        .env("PRESS_RHO_CACHE", test_cache_dir())
         .output()
         .unwrap()
 }
@@ -154,7 +165,10 @@ fn every_backend_language_builds_and_runs_through_one_wasm_lane() {
         "press.ll should reference WASM-lane shim objects"
     );
 
-    let run = Command::new(dir.join("press")).output().expect("run binary");
+    let run = Command::new(dir.join("press"))
+        .env("PRESS_RHO_HOME", dir.join(".rho"))
+        .output()
+        .expect("run binary");
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&run.stdout),
@@ -193,7 +207,10 @@ fn pong_shape_builds_for_each_backend_language_without_native_shim() {
             !ll_text.contains("src/backends/"),
             "{lang}: press.ll references a native shim path under src/backends/"
         );
-        let run = Command::new(dir.join("press")).output().expect("run binary");
+        let run = Command::new(dir.join("press"))
+        .env("PRESS_RHO_HOME", dir.join(".rho"))
+        .output()
+        .expect("run binary");
         let combined = format!(
             "{}{}",
             String::from_utf8_lossy(&run.stdout),

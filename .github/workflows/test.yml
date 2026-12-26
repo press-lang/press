@@ -138,6 +138,9 @@ jobs:
       run:
         shell: bash
 
+    env:
+      PRESS_TEST_CACHE_DIR: /tmp/press-test-cache
+
     strategy:
       fail-fast: false
       matrix:
@@ -169,6 +172,17 @@ jobs:
         with:
           path: target
           key: cargo-build-ubuntu-latest-${{ hashFiles('Cargo.lock') }}
+
+      # Shared WASM lane build cache: frontend .wasm output and lowered shims
+      # keyed by content. Restored per shard so later runs start warm.
+      - name: Cache WASM lane build cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/press-test-cache
+          key: press-lane-cache-Linux-shard-${{ matrix.shard }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            press-lane-cache-Linux-shard-${{ matrix.shard }}-${{ hashFiles('Cargo.lock') }}-
+            press-lane-cache-Linux-shard-${{ matrix.shard }}-
 
       - name: WASM lane coverage gate (shard ${{ matrix.shard }})
         run: |

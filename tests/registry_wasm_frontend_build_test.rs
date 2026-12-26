@@ -9,6 +9,16 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Shared build cache so test builds reuse frontend output and lowered shims.
+fn test_cache_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PRESS_TEST_CACHE_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("press-test-cache")
+}
+
 fn temp_project(name: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -38,6 +48,7 @@ fn run_rho_build(dir: &Path) -> std::process::Output {
         .current_dir(dir)
         .env("PATH", path)
         .env("PRESS_RHO_HOME", &home)
+        .env("PRESS_RHO_CACHE", test_cache_dir())
         .output()
         .unwrap()
 }
@@ -66,6 +77,7 @@ fn python_native_shim_builds_and_runs() {
         "native shim getter missing from IR"
     );
     let run = Command::new(dir.join("press"))
+        .env("PRESS_RHO_HOME", dir.join(".rho"))
         .output()
         .expect("run built binary");
     let combined = format!(
@@ -101,6 +113,7 @@ fn python_native_shim_supports_spawn() {
         stderr
     );
     let run = Command::new(dir.join("press"))
+        .env("PRESS_RHO_HOME", dir.join(".rho"))
         .output()
         .expect("run built binary");
     let combined = format!(

@@ -15,6 +15,10 @@ use std::time::Duration;
 /// Override for the global store. This is primarily useful for tests and
 /// isolated installations.
 pub const RHO_HOME_ENV: &str = "PRESS_RHO_HOME";
+/// Optional shared cache directory for compiled shims and frontend output.
+/// When set and non-empty, cached build output is stored here instead of
+/// inside the store root, so several projects or test stores can share it.
+pub const RHO_CACHE_ENV: &str = "PRESS_RHO_CACHE";
 const MANIFEST_FILE: &str = ".rho-environment.json";
 const LOCK_DIR: &str = ".lock";
 const INSTALL_LOCK_FILE: &str = ".install.lock";
@@ -67,9 +71,25 @@ impl EnvironmentStore {
         self.root.join(language)
     }
 
+    /// Root of the shared build cache: `PRESS_RHO_CACHE` when set and
+    /// non-empty, otherwise the store root.
+    pub fn cache_root(&self) -> PathBuf {
+        std::env::var_os(RHO_CACHE_ENV)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .map(absolute_path)
+            .unwrap_or_else(|| self.root.clone())
+    }
+
     /// Directory containing compiled language shims.
     pub fn shims_dir(&self) -> PathBuf {
-        self.root.join(SHIMS_DIR)
+        self.cache_root().join(SHIMS_DIR)
+    }
+
+    /// Directory containing cached WASM frontend output. It lives under the
+    /// shims directory so the store never lists it as a language environment.
+    pub fn frontend_cache_dir(&self) -> PathBuf {
+        self.shims_dir().join("frontend-wasm")
     }
 
     /// Root of the cached language runtimes: `runtime/<language>/<version>/`.
