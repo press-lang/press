@@ -74,6 +74,7 @@ fn dispatch(args: &[String]) {
         "build" => cmd_build(&args[1..]),
         "init" => cmd_init(),
         "code" => cmd_code(&args[1..]),
+        "wiki" => cmd_wiki(&args[1..]),
         other => {
             eprintln!("Unknown command: {other}");
             print_usage();
@@ -108,6 +109,9 @@ fn print_usage() {
     println!("  rho code [<prompt>] Write Press code with a coding agent that reads the Press");
     println!("                      dictionary (language plus installed plugins); with no prompt");
     println!("                      in a terminal, type the prompt in a full-screen prompt view");
+    println!("  rho wiki <page>     Print one page of the press wiki as markdown to stdout;");
+    println!("                      `rho wiki --list` lists all page names. Page names match");
+    println!("                      without regard to case, spaces or dashes.");
     println!("  rho help            Show this guide");
     println!("  rho                 (in a terminal) Choose init, build, code, manage, or help from a menu");
     println!("                      Plugins and language environments are managed only from the");
@@ -131,6 +135,8 @@ mod manage;
 mod project;
 #[path = "rho/toolchains.rs"]
 mod toolchains;
+#[path = "rho/wiki.rs"]
+mod wiki;
 
 use agent::*;
 use build::*;
@@ -138,6 +144,7 @@ use code::*;
 use manage::*;
 use project::*;
 use toolchains::*;
+use wiki::*;
 
 fn cmd_help() {
     print_usage();
