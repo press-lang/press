@@ -17,8 +17,12 @@ workspace member. Its dependencies are:
 | `pollster` | 0.4.x | Apache-2.0/MIT | Tiny blocking executor for wgpu async adapter/device setup. |
 
 All three are permissively licensed and compatible with Press's MIT licence.
-Their verbatim licence texts are collected under `license/crates/` by the
-generator. `egui` and font libraries are deliberately not dependencies: the
+Their transitive `*-sys` crates in `Cargo.lock` are target-gated platform
+bindings only (`core-foundation-sys`, `jni-sys`, `js-sys`, `ndk-sys`,
+`objc-sys`, `renderdoc-sys`, `wayland-sys`, `web-sys`). They use permissive
+licences (MIT and/or Apache-2.0) and are on the no-C gate reviewed list in
+`.github/scripts/check-no-c.sh`. Their verbatim licence texts are collected
+under `license/crates/` by the generator. `egui` and font libraries are deliberately not dependencies: the
 host is a raw winit + wgpu pixel canvas with no text shaping or layout.
 
 ## Main press crate

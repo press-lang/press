@@ -90,7 +90,10 @@ fi
 
 # 4. *-sys crates must be on the reviewed list.
 say "check 4: *-sys dependencies"
-reviewed="llvm-sys libc linux-raw-sys windows-sys"
+# Target-gated transitive crates of the press-window host dependencies
+# (winit/wgpu); all are permissively licensed, see
+# docs/dependency-licence-review.md.
+reviewed="llvm-sys libc linux-raw-sys windows-sys core-foundation-sys jni-sys js-sys ndk-sys objc-sys renderdoc-sys wayland-sys web-sys"
 if command -v cargo >/dev/null 2>&1 && [ -f Cargo.lock ]; then
   sys_pkgs=$(grep -E '^name = ".*-sys"' Cargo.lock | sed -E 's/^name = "(.*)"$/\1/' | sort -u || true)
   unreviewed=""
