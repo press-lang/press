@@ -1,0 +1,17 @@
+# Standalone guest demo crate: built for wasm32-unknown-unknown.
+[workspace]
+
+[package]
+name = "window_demo"
+version = "0.1.0"
+edition = "2021"
+description = "Press window demo guest: creates a window, draws a frame, reads events, drags and closes."
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+press-guest = { path = "../../src/press-guest" }

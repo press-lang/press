@@ -1,0 +1,16 @@
+[package]
+name = "press-window"
+version = "0.1.0"
+edition = "2021"
+description = "Press pixel window host: frameless transparent window that renders RGBA8 frames from press-rt."
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "press-window"
+path = "src/main.rs"
+
+[dependencies]
+winit = "0.30"
+wgpu = "24"
+pollster = "0.4"

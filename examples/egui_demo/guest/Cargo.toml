@@ -1,0 +1,20 @@
+# Guest crate for the egui demo. This crate is installed into the Rust
+# sandbox by the steal() command in pressSRC/main.pressl. The package is named
+# `egui` so the Press Rust frontend picks it as the crate for
+# `steal( egui @ rust ... )`; it wraps the real egui crate (renamed here).
+[workspace]
+
+[package]
+name = "egui"
+version = "0.1.0"
+edition = "2021"
+description = "Press egui demo guest: lays out an egui UI, rasterizes it and presents it on a press:window canvas."
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+egui_real = { package = "egui", version = "=0.38.1", features = ["default_fonts"] }

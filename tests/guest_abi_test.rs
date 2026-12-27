@@ -333,3 +333,323 @@ long long call_press_add(long long a, long long b) {
     assert_eq!(stdout.trim(), "5", "unexpected callback output: {stdout}{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// press:window capabilities (Rust guest crate fixtures only)
+// ---------------------------------------------------------------------------
+
+const WINDOW_FIXTURE_LIB: &str = r#"
+use press_guest::*;
+
+#[no_mangle]
+pub extern "C" fn headless_probe() -> i32 {
+    let Some(w) = Window::create(64, 64) else { return 1; };
+    let mut failures = 0;
+    let pixels = [0u8; 64 * 64 * 4];
+    if w.present(&pixels, 64, 64) != NO_WINDOW { failures += 1; }
+    if w.begin_drag() != NO_WINDOW { failures += 1; }
+    if w.set_title("demo") != NO_WINDOW { failures += 1; }
+    if w.set_cursor(CURSOR_DEFAULT) != NO_WINDOW { failures += 1; }
+    if w.begin_resize(EDGE_RIGHT) != NO_WINDOW { failures += 1; }
+    if w.set_click_through(true) != NO_WINDOW { failures += 1; }
+    let rects = [[0i32, 0, 10, 10]];
+    if w.set_hit_rects(&rects) != NO_WINDOW { failures += 1; }
+    if w.set_ime_allowed(true) != NO_WINDOW { failures += 1; }
+    if w.set_ime_area(0, 0, 10, 10) != NO_WINDOW { failures += 1; }
+    let mut text = [0u8; 16];
+    if w.get_text(&mut text) != NO_WINDOW { failures += 1; }
+    let mut ev = [0i32; 5];
+    if w.poll_code(&mut ev) != 0 { failures += 1; }
+    if w.destroy() != 1 { failures += 1; }
+    failures
+}
+
+#[no_mangle]
+pub extern "C" fn pointer_probe() -> i32 {
+    let Some(w) = Window::create(32, 32) else { return 1; };
+    let mut failures = 0;
+    if w.set_title("hello") != 0 { failures += 1; }
+    let rects = [[1i32, 2, 3, 4], [5i32, 6, 7, 8]];
+    if w.set_hit_rects(&rects) != 0 { failures += 1; }
+    let mut text = [0u8; 8];
+    let n = w.get_text(&mut text);
+    if n != 2 || &text[..2] != b"hi" { failures += 1; }
+    if w.close() != 0 { failures += 1; }
+    failures
+}
+"#;
+
+fn build_rust_wasm(name: &str, dep_press_guest: bool, lib_rs: &str) -> Vec<u8> {
+    let dir = temp_project(name);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let dep = if dep_press_guest {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/press-guest");
+        format!(
+            "press-guest = {{ path = \"{}\" }}\n",
+            path.display()
+        )
+    } else {
+        String::new()
+    };
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[workspace]\n[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n{dep}"
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/lib.rs"), lib_rs).unwrap();
+    let target_dir = dir.join("target");
+    let out = Command::new("cargo")
+        .args(["build", "--release", "--target", "wasm32-unknown-unknown"])
+        .arg("--manifest-path")
+        .arg(dir.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .output()
+        .expect("run cargo for Rust guest fixture");
+    assert!(
+        out.status.success(),
+        "Rust guest build failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let wasm = target_dir
+        .join(format!("wasm32-unknown-unknown/release/{name}.wasm"));
+    let bytes = std::fs::read(&wasm).unwrap_or_else(|e| panic!("read {}: {e}", wasm.display()));
+    let _ = std::fs::remove_dir_all(&dir);
+    bytes
+}
+
+fn press_rt_archive() -> PathBuf {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/press-rt/Cargo.toml");
+    let target_dir = test_cache_dir().join("press-rt-fixture");
+    let out = Command::new("cargo")
+        .args(["build", "--release", "--manifest-path"])
+        .arg(&manifest)
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .output()
+        .expect("run cargo for press-rt");
+    assert!(
+        out.status.success(),
+        "press-rt build failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    target_dir.join("release/libpress_rt.a")
+}
+
+/// Lower a Rust guest module with wasm_lower, link it with press-rt and run
+/// one export. Returns `(success, stdout+stderr)`.
+fn run_lowered_export(
+    wasm: &[u8],
+    export: &str,
+    envs: &[(&str, &str)],
+) -> (bool, String) {
+    let dir = temp_project("window_run");
+    let object = dir.join("guest.o");
+    press::wasm_lower::lower_to_object(wasm, &press::wasm_lower::LowerOptions::default(), &object)
+        .expect("lower guest");
+    let archive = press_rt_archive();
+    let harness = dir.join("harness.rs");
+    std::fs::write(
+        &harness,
+        format!(
+            r#"#![allow(non_camel_case_types, dead_code)]
+use std::ffi::{{CStr, c_char}};
+#[repr(C)]
+struct FnEntry {{ name: *const c_char, f: usize }}
+#[repr(C)]
+struct Shim {{ language: *const c_char, nfns: u32, _pad: u32, fns: *const FnEntry, _init: usize, _fini: usize }}
+type PressFn = unsafe extern "C" fn(*const u64, u32, *mut u64) -> u32;
+extern "C" {{ fn press_shim_wasm_aot() -> *const Shim; }}
+fn main() {{
+    unsafe {{
+        let shim = press_shim_wasm_aot();
+        let fns = std::slice::from_raw_parts((*shim).fns, (*shim).nfns as usize);
+        for e in fns {{
+            if CStr::from_ptr(e.name).to_str().unwrap() == "{export}" {{
+                let f: PressFn = std::mem::transmute(e.f);
+                let mut out: u64 = 0;
+                let status = f(std::ptr::null(), 0, &mut out as *mut u64);
+                println!("status={{status}} result={{}}", out as i64);
+                std::process::exit(if status == 0 {{ 0 }} else {{ 1 }});
+            }}
+        }}
+        panic!("export not found");
+    }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let exe = dir.join("harness");
+    let compiled = Command::new("rustc")
+        .args(["--edition", "2021", "-C", "relocation-model=static"])
+        .arg(&harness)
+        .arg("-o")
+        .arg(&exe)
+        .arg("-C")
+        .arg(format!("link-arg={}", object.display()))
+        .arg("-C")
+        .arg(format!("link-arg={}", archive.display()))
+        .output()
+        .expect("rustc harness");
+    assert!(
+        compiled.status.success(),
+        "harness compile failed:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let mut cmd = Command::new(&exe);
+    cmd.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let run = cmd.output().expect("run harness");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    (run.status.success(), combined)
+}
+
+#[test]
+fn rust_guest_window_imports_are_accepted_and_pointer_thunks_generated() {
+    let wasm = build_rust_wasm("window_good", true, WINDOW_FIXTURE_LIB);
+    let ctx = inkwell::context::Context::create();
+    let module = press::wasm_lower::lower_module(&ctx, &wasm, &press::wasm_lower::LowerOptions::default())
+        .expect("Rust guest with press:window imports must lower");
+    let ir = module.print_to_string().to_string();
+    for symbol in [
+        "press_guest_window_create",
+        "press_guest_window_destroy",
+        "press_guest_window_present",
+        "press_guest_window_poll",
+        "press_guest_window_begin_drag",
+        "press_guest_window_close",
+        "press_guest_window_set_title",
+        "press_guest_window_set_cursor",
+        "press_guest_window_begin_resize",
+        "press_guest_window_set_click_through",
+        "press_guest_window_set_hit_rects",
+        "press_guest_window_set_ime_allowed",
+        "press_guest_window_set_ime_area",
+        "press_guest_window_get_text",
+    ] {
+        assert!(ir.contains(symbol), "lowered IR must declare {symbol}");
+    }
+    // Five pointer-taking imports: present, poll, set_title, set_hit_rects,
+    // get_text. Each thunk must translate its guest offset with a GEP.
+    let translates = ir.matches("abi_ptr").count();
+    assert!(
+        translates >= 5,
+        "expected at least 5 capability pointer translations, got {translates}"
+    );
+}
+
+#[test]
+fn rust_guest_window_bad_signature_is_a_named_error() {
+    let source = r#"
+#[link(wasm_import_module = "press:window")]
+extern "C" { fn begin_resize(win: i64) -> i32; }
+#[no_mangle]
+pub extern "C" fn call_it(win: i64) -> i32 { unsafe { begin_resize(win) } }
+"#;
+    let wasm = build_rust_wasm("window_bad_sig", false, source);
+    let ctx = inkwell::context::Context::create();
+    let err = press::wasm_lower::lower_module(&ctx, &wasm, &press::wasm_lower::LowerOptions::default())
+        .err()
+        .expect("bad signature must be rejected");
+    assert_eq!(err.stage, "lower", "got: {err}");
+    assert!(err.message.contains("press:window.begin_resize"), "got: {err}");
+    assert!(err.message.contains("expected"), "got: {err}");
+}
+
+#[test]
+fn rust_guest_window_headless_fallback_returns_right_codes() {
+    let wasm = build_rust_wasm("window_headless", true, WINDOW_FIXTURE_LIB);
+    let (ok, out) = run_lowered_export(
+        &wasm,
+        "headless_probe",
+        &[("PRESS_WINDOW", "/nonexistent/press-window")],
+    );
+    assert!(ok, "headless probe failed: {out}");
+    assert!(
+        out.lines().any(|l| l.contains("result=0")),
+        "headless fallback returned wrong codes: {out}"
+    );
+}
+
+#[test]
+fn rust_guest_window_pointer_translation_reaches_host() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+    let dir = temp_project("fake_window_host");
+    let host = dir.join("fake_press_window.py");
+    std::fs::write(
+        &host,
+        r#"#!/usr/bin/env python3
+import struct, sys
+
+def rd(n):
+    data = b''
+    while len(data) < n:
+        c = sys.stdin.buffer.read(n - len(data))
+        if not c:
+            sys.exit(0)
+        data += c
+    return data
+
+def frame(p):
+    sys.stdout.buffer.write(struct.pack('>I', len(p)) + p)
+    sys.stdout.buffer.flush()
+
+while True:
+    n = struct.unpack('>I', rd(4))[0]
+    p = rd(n)
+    k = p[0]
+    if k == 1:
+        frame(bytes([0x81]) + struct.pack('>iq', 0, 1))
+    elif k == 6:
+        win, ln = struct.unpack('>qI', p[1:13])
+        title = p[13:13 + ln]
+        assert title == b'hello', title
+        frame(bytes([0x80]) + struct.pack('>i', 0))
+    elif k == 10:
+        win, cnt = struct.unpack('>qI', p[1:13])
+        vals = struct.unpack('>8i', p[13:13 + 32])
+        assert cnt == 2 and vals == (1, 2, 3, 4, 5, 6, 7, 8), (cnt, vals)
+        frame(bytes([0x80]) + struct.pack('>i', 0))
+    elif k == 13:
+        frame(bytes([0x83]) + struct.pack('>iI', 0, 2) + b'hi')
+    elif k == 5 or k == 14:
+        frame(bytes([0x80]) + struct.pack('>i', 0))
+        break
+    else:
+        frame(bytes([0x80]) + struct.pack('>i', 0))
+"#,
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&host).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&host, perms).unwrap();
+    }
+    let wasm = build_rust_wasm("window_pointer", true, WINDOW_FIXTURE_LIB);
+    let (ok, out) = run_lowered_export(
+        &wasm,
+        "pointer_probe",
+        &[("PRESS_WINDOW", host.to_str().unwrap())],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ok, "pointer probe failed: {out}");
+    assert!(
+        out.lines().any(|l| l.contains("result=0")),
+        "pointer translation did not reach the host: {out}"
+    );
+}

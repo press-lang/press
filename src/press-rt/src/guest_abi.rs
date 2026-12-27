@@ -283,7 +283,13 @@ pub unsafe extern "C" fn press_guest_press_callback(
 // table while keeping the same imported signatures. They are deliberately
 // named as capabilities, not as a claim that an OS window or GPU was created.
 #[no_mangle]
-pub extern "C" fn press_guest_window_create(_base: *const u8, _width: i32, _height: i32) -> u64 {
+pub extern "C" fn press_guest_window_create(_base: *const u8, width: i32, height: i32) -> u64 {
+    // Use the `press-window` host when it can start; otherwise keep the
+    // existing deterministic headless handle behaviour.
+    if let Some(id) = crate::window::create(width, height) {
+        lock_capabilities().windows.insert(id);
+        return id;
+    }
     let mut st = lock_capabilities();
     st.next_window = st.next_window.wrapping_add(1).max(1);
     let id = st.next_window;
@@ -293,8 +299,165 @@ pub extern "C" fn press_guest_window_create(_base: *const u8, _width: i32, _heig
 
 #[no_mangle]
 pub extern "C" fn press_guest_window_destroy(_base: *const u8, window: u64) -> i32 {
-    let mut st = lock_capabilities();
-    st.windows.remove(&window) as i32
+    let removed = lock_capabilities().windows.remove(&window);
+    if removed {
+        let code = crate::window::destroy(window);
+        // Headless windows have no host process; removing them is success.
+        if code == crate::window::NO_WINDOW {
+            return 1;
+        }
+    }
+    removed as i32
+}
+
+fn window_known(window: u64) -> bool {
+    lock_capabilities().windows.contains(&window)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_window_present(
+    _base: *const u8,
+    window: u64,
+    pixels: *const u8,
+    width: i32,
+    height: i32,
+) -> i32 {
+    if !window_known(window) {
+        return -1;
+    }
+    crate::window::present(window, pixels, width, height)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_window_poll(
+    _base: *const u8,
+    window: u64,
+    out: *mut i32,
+) -> i32 {
+    if !window_known(window) {
+        return -1;
+    }
+    if out.is_null() {
+        return -1;
+    }
+    match crate::window::poll(window) {
+        Ok(Some(ev)) => {
+            for (i, v) in ev.iter().enumerate() {
+                *out.add(i) = *v;
+            }
+            1
+        }
+        Ok(None) => 0,
+        Err(crate::window::NO_WINDOW) => 0,
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn press_guest_window_begin_drag(_base: *const u8, window: u64) -> i32 {
+    if !window_known(window) {
+        return -1;
+    }
+    crate::window::begin_drag(window)
+}
+
+#[no_mangle]
+pub extern "C" fn press_guest_window_close(_base: *const u8, window: u64) -> i32 {
+    if !window_known(window) {
+        return -1;
+    }
+    lock_capabilities().windows.remove(&window);
+    let code = crate::window::close(window);
+    if code == crate::window::NO_WINDOW {
+        return 0;
+    }
+    code
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_window_set_title(
+    _base: *const u8,
+    window: u64,
+    title: *const u8,
+    len: u32,
+) -> i32 {
+    if !window_known(window) {
+        return -1;
+    }
+    crate::window::set_title(window, title, len)
+}
+
+#[no_mangle]
+pub extern "C" fn press_guest_window_set_cursor(_base: *const u8, window: u64, id: i32) -> i32 {
+    if !window_known(window) {
+        return -1;
+    }
+    crate::window::set_cursor(window, id)
+}
+
+#[no_mangle]
+pub extern "C" fn press_guest_window_begin_resize(_base: *const u8, window: u64, edge: i32) -> i32 {
+    if !window_known(window) {
+        return -1;
+    }
+    crate::window::begin_resize(window, edge)
+}
+
+#[no_mangle]
+pub extern "C" fn press_guest_window_set_click_through(_base: *const u8, window: u64, on: i32) -> i32 {
+    if !window_known(window) {
+        return -1;
+    }
+    crate::window::set_click_through(window, on)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_window_set_hit_rects(
+    _base: *const u8,
+    window: u64,
+    rects: *const i32,
+    count: u32,
+) -> i32 {
+    if !window_known(window) {
+        return -1;
+    }
+    crate::window::set_hit_rects(window, rects, count)
+}
+
+#[no_mangle]
+pub extern "C" fn press_guest_window_set_ime_allowed(_base: *const u8, window: u64, on: i32) -> i32 {
+    if !window_known(window) {
+        return -1;
+    }
+    crate::window::set_ime_allowed(window, on)
+}
+
+#[no_mangle]
+pub extern "C" fn press_guest_window_set_ime_area(
+    _base: *const u8,
+    window: u64,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> i32 {
+    if !window_known(window) {
+        return -1;
+    }
+    crate::window::set_ime_area(window, x, y, w, h)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_window_get_text(
+    _base: *const u8,
+    window: u64,
+    out: *mut u8,
+    cap: u32,
+) -> i32 {
+    if !window_known(window) {
+        return -1;
+    }
+    crate::window::get_text(window, out, cap)
 }
 
 #[no_mangle]

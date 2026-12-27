@@ -1,5 +1,5 @@
 [workspace]
-members = ["."]
+members = [".", "src/press-window"]
 default-members = ["."]
 
 [package]

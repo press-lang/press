@@ -1,0 +1,16 @@
+# Standalone guest crate: not part of the host workspace.
+[workspace]
+
+[package]
+name = "press-guest"
+version = "0.1.0"
+edition = "2021"
+description = "Safe Rust wrappers over the press:window guest imports for wasm32-unknown-unknown."
+license = "MIT"
+publish = false
+
+[lib]
+name = "press_guest"
+path = "src/lib.rs"
+
+[dependencies]

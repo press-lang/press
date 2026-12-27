@@ -78,6 +78,7 @@ press-dictionary.md
 /rho
 /press_wasm_frontend
 /press_bench
+/press-window
 /wasm_frontend_default
 *.exe
 

@@ -36,6 +36,7 @@ mod plugin;
 mod plugin_server;
 mod sys;
 mod value;
+mod window;
 mod wire;
 
 pub use value::{press_u32, press_val};

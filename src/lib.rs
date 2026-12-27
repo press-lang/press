@@ -17,6 +17,7 @@ pub mod sha256;
 pub mod types;
 pub mod value;
 pub mod wasm_compilers;
+pub mod window_demo;
 pub mod wasm_lower;
 pub mod wasm_runtime;
 

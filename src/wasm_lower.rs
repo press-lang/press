@@ -1190,13 +1190,15 @@ fn guest_abi_names() -> String {
 }
 
 /// Explicit native capability imports. The first argument added by the
-/// generated thunk is the guest memory base (null for these handle-only
-/// operations); the guest-visible signature remains the signature below.
+/// generated thunk is the guest memory base (null for handle-only
+/// operations); `ptrs` lists wasm parameters that carry guest linear-memory
+/// offsets, which the thunk translates to host pointers.
 struct CapabilityImport {
     module: &'static str,
     name: &'static str,
     params: &'static [WTy],
     results: &'static [WTy],
+    ptrs: &'static [usize],
     symbol: &'static str,
 }
 
@@ -1206,6 +1208,7 @@ const CAPABILITY_IMPORTS: &[CapabilityImport] = &[
         name: "create",
         params: &[WTy::I32, WTy::I32],
         results: &[WTy::I64],
+        ptrs: &[],
         symbol: "press_guest_window_create",
     },
     CapabilityImport {
@@ -1213,13 +1216,111 @@ const CAPABILITY_IMPORTS: &[CapabilityImport] = &[
         name: "destroy",
         params: &[WTy::I64],
         results: &[WTy::I32],
+        ptrs: &[],
         symbol: "press_guest_window_destroy",
+    },
+    CapabilityImport {
+        module: "press:window",
+        name: "present",
+        params: &[WTy::I64, WTy::I32, WTy::I32, WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[1],
+        symbol: "press_guest_window_present",
+    },
+    CapabilityImport {
+        module: "press:window",
+        name: "poll",
+        params: &[WTy::I64, WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[1],
+        symbol: "press_guest_window_poll",
+    },
+    CapabilityImport {
+        module: "press:window",
+        name: "begin_drag",
+        params: &[WTy::I64],
+        results: &[WTy::I32],
+        ptrs: &[],
+        symbol: "press_guest_window_begin_drag",
+    },
+    CapabilityImport {
+        module: "press:window",
+        name: "close",
+        params: &[WTy::I64],
+        results: &[WTy::I32],
+        ptrs: &[],
+        symbol: "press_guest_window_close",
+    },
+    CapabilityImport {
+        module: "press:window",
+        name: "set_title",
+        params: &[WTy::I64, WTy::I32, WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[1],
+        symbol: "press_guest_window_set_title",
+    },
+    CapabilityImport {
+        module: "press:window",
+        name: "set_cursor",
+        params: &[WTy::I64, WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[],
+        symbol: "press_guest_window_set_cursor",
+    },
+    CapabilityImport {
+        module: "press:window",
+        name: "begin_resize",
+        params: &[WTy::I64, WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[],
+        symbol: "press_guest_window_begin_resize",
+    },
+    CapabilityImport {
+        module: "press:window",
+        name: "set_click_through",
+        params: &[WTy::I64, WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[],
+        symbol: "press_guest_window_set_click_through",
+    },
+    CapabilityImport {
+        module: "press:window",
+        name: "set_hit_rects",
+        params: &[WTy::I64, WTy::I32, WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[1],
+        symbol: "press_guest_window_set_hit_rects",
+    },
+    CapabilityImport {
+        module: "press:window",
+        name: "set_ime_allowed",
+        params: &[WTy::I64, WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[],
+        symbol: "press_guest_window_set_ime_allowed",
+    },
+    CapabilityImport {
+        module: "press:window",
+        name: "set_ime_area",
+        params: &[WTy::I64, WTy::I32, WTy::I32, WTy::I32, WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[],
+        symbol: "press_guest_window_set_ime_area",
+    },
+    CapabilityImport {
+        module: "press:window",
+        name: "get_text",
+        params: &[WTy::I64, WTy::I32, WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[1],
+        symbol: "press_guest_window_get_text",
     },
     CapabilityImport {
         module: "press:gpu",
         name: "create_context",
         params: &[WTy::I64],
         results: &[WTy::I64],
+        ptrs: &[],
         symbol: "press_guest_gpu_create_context",
     },
     CapabilityImport {
@@ -1227,6 +1328,7 @@ const CAPABILITY_IMPORTS: &[CapabilityImport] = &[
         name: "destroy_context",
         params: &[WTy::I64],
         results: &[WTy::I32],
+        ptrs: &[],
         symbol: "press_guest_gpu_destroy_context",
     },
 ];
@@ -1801,6 +1903,15 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                             imp.name,
                             fmt_sig(&sig.params, &sig.results),
                             fmt_sig(spec.params, spec.results)
+                        ),
+                    );
+                }
+                if !spec.ptrs.is_empty() && self.info.memories.is_empty() {
+                    return type_err(
+                        "lower",
+                        format!(
+                            "capability import {}.{} takes a guest memory pointer but module has no linear memory",
+                            imp.module, imp.name
                         ),
                     );
                 }
@@ -3513,7 +3624,7 @@ impl<'ctx, 'a> Lowerer<'ctx, 'a> {
                 };
                 (format!("press_guest_{}", imp.name), spec.ptrs)
             } else if let Some(spec) = capability_import(&imp.module, &imp.name) {
-                (spec.symbol.to_string(), &[])
+                (spec.symbol.to_string(), spec.ptrs)
             } else {
                 continue;
             };

@@ -13,6 +13,7 @@ press is a small ahead-of-time compiled language. It compiles through LLVM 21 an
 | `press_bench` | Benchmark harness used by `bench/run.sh` |
 | `press_wasm_frontend` | Build-time WASM guest generator used by `rho build` |
 | `wasm_frontend_default` | Minimal fallback frontend for empty libraries |
+| `press-window` | Window host for `press:window`: opens a native window and presents RGBA8 frames. `rho build` embeds it in the produced executable |
 
 ## Quick start
 
@@ -23,7 +24,7 @@ LLVM_SYS_211_PREFIX=/usr/lib/llvm-21 cargo build --release
 ./press
 ```
 
-`rho build` scans `.pressl` files for `steal()`/`use()` (including `steal(*AUTO*)`), writes `rho.list` and `pressINDEX/`, prepares language environments under `$HOME/.rho` (or `PRESS_RHO_HOME`), installs missing packages, lowers foreign calls through the WASM → LLVM lane (no host bridge), and links the executable with `ld.lld`. Missing host toolchains are installed into the language sandbox without root when possible; otherwise `rho` asks before using the system package manager.
+`rho build` scans `.pressl` files for `steal()`/`use()` (including `steal(*AUTO*)`), writes `rho.list` and `pressINDEX/`, prepares language environments under `$HOME/.rho` (or `PRESS_RHO_HOME`), installs missing packages, lowers foreign calls through the WASM → LLVM lane (no host bridge), and links the executable with `ld.lld`. Missing host toolchains are installed into the language sandbox without root when possible; otherwise `rho` asks before using the system package manager. When the `press-window` host is available, `rho build` embeds it in the produced executable, so `./press` opens the window with no separate host file.
 
 ## Example
 
@@ -46,6 +47,7 @@ update(x = add(1, 2))
 - `steal()` and `use()` for libraries from C, C++, C#, Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript and WebAssembly. `steal(*AUTO*)` infers modules from calls.
 - Compiling each library from any ecosystem to WASM at build time. C and Rust compile through clang and cargo; JavaScript, TypeScript, Lua, Ruby, Python, PHP, Go and Swift run their real language runtimes in the guest; Java and Kotlin compile through TeaVM 0.10.0; C# publishes through .NET 10 WASI/Mono. Native C/C++ extensions compile for wasm32-wasi for Python, PHP, JavaScript, Lua and Ruby. `contref`/component-model binaries are rejected with named validate errors. See `FULL-WASM-LLVM-INTEGRATION-PLAN.md`.
 - Plugins with the `@tag` call form, plus the pressUI UI plugin.
+- Graphics windows through the `press:window` guest import module and the `press-window` host. [`examples/egui_demo`](examples/egui_demo) draws an egui window with a changing-colour "test passed" label; [`examples/window_demo`](examples/window_demo) is a minimal guest.
 - A REPL interpreter (`presslang`) and agent tooling (`rho code`, `rho --agent`).
 
 ## Wiki
@@ -61,7 +63,7 @@ Read a wiki page from the terminal with `rho wiki <page>` (for example `rho wiki
 - [Ecosystems](https://github.com/press-lang/press/wiki/Ecosystems)
 - [Host Bridge](https://github.com/press-lang/press/wiki/Host-Bridge)
 - [Plugins](https://github.com/press-lang/press/wiki/Plugins)
-- [rho and tools](https://github.com/press-lang/press/wiki/rho)
+- [Press Window](https://github.com/press-lang/press/wiki/Press-Window)\n- [Guest ABI](https://github.com/press-lang/press/wiki/Guest-ABI)\n- [rho and tools](https://github.com/press-lang/press/wiki/rho)
 - [Environment Store](https://github.com/press-lang/press/wiki/Environment-Store)
 - [Building](https://github.com/press-lang/press/wiki/Building)
 

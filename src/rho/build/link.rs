@@ -465,5 +465,84 @@ pub(crate) fn build_with_llvm(
         ));
     }
 
+    if let Some(host) =
+        progress.step("Embed press-window host", || embed_window_host(&out, root))?
+    {
+        progress.log(format!(
+            "embedded {} in {}",
+            host.display(),
+            out.display()
+        ));
+    }
+
     Ok(out)
+}
+
+/// Footer marker appended after the embedded `press-window` host. `press-rt`
+/// reads the last 16 bytes of its own executable to find it.
+const WINDOW_HOST_MAGIC: &[u8; 8] = b"PRESSWIN";
+
+/// Find the built `press-window` host binary: `PRESS_WINDOW_BIN`, a sibling
+/// of the `rho` executable (cargo target dir), or `target/release` in the
+/// press checkout.
+fn find_window_host(root: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "press-window.exe"
+    } else {
+        "press-window"
+    };
+    if let Some(v) = std::env::var_os("PRESS_WINDOW_BIN") {
+        let path = PathBuf::from(v);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(name));
+            candidates.push(dir.join("debug").join(name));
+        }
+    }
+    if let Some(crate_dir) = locate_shim_dir(root, "src/press-rt") {
+        if let Some(press_root) = crate_dir.parent().and_then(|p| p.parent()) {
+            candidates.push(press_root.join("target/release").join(name));
+            candidates.push(press_root.join("target/debug").join(name));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Append the `press-window` host binary to the produced executable, followed
+/// by the footer (`PRESSWIN` + host size as `u64` LE). `press-rt` then extracts
+/// the host to a temp file at run time and starts it, so running `./press`
+/// opens the window with no separate binary and no environment variable.
+fn embed_window_host(out: &Path, root: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(host) = find_window_host(root) else {
+        return Ok(None);
+    };
+    let bytes = fs::read(&host)
+        .map_err(|e| format!("cannot read {}: {}", host.display(), e))?;
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(out)
+        .map_err(|e| {
+            format!(
+                "cannot open {} to embed press-window: {}",
+                out.display(),
+                e
+            )
+        })?;
+    file.write_all(&bytes)
+        .and_then(|_| file.write_all(WINDOW_HOST_MAGIC))
+        .and_then(|_| file.write_all(&(bytes.len() as u64).to_le_bytes()))
+        .map_err(|e| {
+            format!(
+                "cannot embed press-window in {}: {}",
+                out.display(),
+                e
+            )
+        })?;
+    Ok(Some(host))
 }

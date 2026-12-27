@@ -296,6 +296,40 @@ pub(super) fn run_build(
     arc: bool,
     debug: bool,
 ) -> Result<PathBuf, String> {
+    // Standalone Rust guest crate project: a Cargo.toml with no Press source
+    // entry point is built for wasm32-unknown-unknown and wrapped in a native
+    // harness (the window demo path).
+    if root.join("Cargo.toml").is_file()
+        && !root.join("pressSRC/main.pressl").exists()
+        && !root.join("main.pressl").exists()
+        && entry.is_none()
+    {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!(
+            "press_guest_build_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let exe = press::window_demo::build_demo_exe(root, &tmp)?;
+        let out = root.join(if cfg!(windows) { "press.exe" } else { "press" });
+        fs::copy(&exe, &out)
+            .map_err(|e| format!("cannot publish {}: {e}", out.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&out)
+                .map_err(|e| format!("cannot stat {}: {e}", out.display()))?
+                .permissions();
+            perms.set_mode(0o755);
+            let _ = fs::set_permissions(&out, perms);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+        progress.log(format!("built guest demo -> {}", out.display()));
+        return Ok(out);
+    }
     let store = EnvironmentStore::from_env();
     fs::create_dir_all(store.root())
         .map_err(|e| format!("failed to create {}: {}", store.root().display(), e))?;
