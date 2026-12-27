@@ -65,4 +65,5 @@ ENV PATH=/usr/local/go/bin:/usr/local/cargo/bin:$PATH
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal \
         --default-toolchain "$RUST_VERSION" --component rustfmt --component clippy \
     && rustup default "$RUST_VERSION" \
+    && rustup target add --toolchain "$RUST_VERSION" wasm32-unknown-unknown \
     && cargo --version

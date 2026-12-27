@@ -184,6 +184,10 @@ jobs:
             press-lane-cache-Linux-shard-${{ matrix.shard }}-${{ hashFiles('Cargo.lock') }}-
             press-lane-cache-Linux-shard-${{ matrix.shard }}-
 
+      # guest_abi_test (shard 1) builds Rust guest fixtures for wasm32.
+      - name: Install wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+
       - name: WASM lane coverage gate (shard ${{ matrix.shard }})
         run: |
           set -euo pipefail
@@ -261,6 +265,10 @@ jobs:
       - name: Check
         run: cargo check --all-targets --features llvm-force-dynamic
 
+      # guest_abi_test builds Rust guest fixtures for wasm32.
+      - name: Install wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+
       - name: Run tests
         run: cargo test --no-fail-fast --features llvm-force-dynamic
 
@@ -293,6 +301,10 @@ jobs:
       - name: Check
         run: cargo check --all-targets --features llvm-force-dynamic
 
+      # guest_abi_test builds Rust guest fixtures for wasm32.
+      - name: Install wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+
       - name: Run tests
         run: cargo test --no-fail-fast --features llvm-force-dynamic
 
@@ -323,6 +335,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      # guest_abi_test builds Rust guest fixtures for wasm32-unknown-unknown.
+      - name: Install wasm32 target
+        run: rustup target add --toolchain 1.100.1 wasm32-unknown-unknown
 
       - name: Cache cargo registry
         uses: actions/cache@v4
