@@ -12,11 +12,10 @@
 #
 # The package architecture is $DEB_ARCH when set, else it comes from
 # `uname -m`. The package installs all five binaries into /usr/bin, the
-# .pressl MIME definition into /usr/share/mime/packages/press.xml and the
-# Press icon for .pressl files into
-# /usr/share/icons/hicolor/scalable/mimetypes/text-x-pressl.svg. The
-# ecosystems registry is compiled into `rho`, so no other data files are
-# needed.
+# MIME definitions into /usr/share/mime/packages/press.xml and the Press
+# icons for .pressl, .Rhoplugin and rho.list files into
+# /usr/share/icons/hicolor/scalable/mimetypes/. The ecosystems registry is
+# compiled into `rho`, so no other data files are needed.
 #
 # Needs `dpkg-deb`, which Ubuntu and Debian runners have.
 set -eu
@@ -68,7 +67,7 @@ for bin in presslang rho press_wasm_compiler wasm_frontend_default press-window;
         exit 1
     fi
 done
-for asset in press.xml press.svg; do
+for asset in press.xml press.svg rhoplugin.svg rho-list.svg; do
     if [ ! -f "$asset_dir/$asset" ]; then
         echo "error: $asset_dir/$asset not found" >&2
         exit 1
@@ -87,6 +86,10 @@ done
 install -m 644 "$asset_dir/press.xml" "$stage/usr/share/mime/packages/press.xml"
 install -m 644 "$asset_dir/press.svg" \
     "$stage/usr/share/icons/hicolor/scalable/mimetypes/text-x-pressl.svg"
+install -m 644 "$asset_dir/rhoplugin.svg" \
+    "$stage/usr/share/icons/hicolor/scalable/mimetypes/application-x-rhoplugin.svg"
+install -m 644 "$asset_dir/rho-list.svg" \
+    "$stage/usr/share/icons/hicolor/scalable/mimetypes/text-x-rho-list.svg"
 
 # dpkg wants the installed size in KiB.
 installed_kb=$(du -sk "$stage/usr" | cut -f1)
@@ -108,8 +111,8 @@ Description: presslang interpreter and rho package tool
  projects. press_wasm_compiler and wasm_frontend_default compile stolen
  libraries to WASM at build time, and press-window is the window host that
  rho embeds in produced binaries. A rho build needs LLVM 21 and lld, hence
- the recommends above. The package also registers the .pressl file type and
- installs the Press icon for .pressl files.
+ the recommends above. The package also registers the .pressl, .Rhoplugin and
+ rho.list file types and installs the Press icons for them.
 EOF
 
 cat > "$stage/DEBIAN/postinst" << 'EOF'

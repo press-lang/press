@@ -13,9 +13,9 @@
 #      press-window host for this platform.
 #   4. Install rho (the TUI app), presslang, press_wasm_compiler,
 #      wasm_frontend_default and press-window into $PREFIX/bin
-#      (default: $HOME/.local/bin). On Linux, also install the Press icon
-#      and the .pressl MIME type so file managers show .pressl files
-#      with the Press icon.
+#      (default: $HOME/.local/bin). On Linux, also install the Press icons
+#      and the .pressl, .Rhoplugin and rho.list MIME types so file managers
+#      show those files with the Press icons.
 #   5. Remove every dependency this script installed that did not exist
 #      before. Dependencies that existed before are left unchanged.
 #
@@ -824,7 +824,9 @@ build_and_install() {
         install_file "$src" "$dst" || return 1
         say "  installed $dst"
     done
-    if [ "$os" = linux ] && [ -f assets/press.xml ] && [ -f assets/press.svg ]; then
+    if [ "$os" = linux ] && [ -f assets/press.xml ] &&
+        [ -f assets/press.svg ] && [ -f assets/rhoplugin.svg ] &&
+        [ -f assets/rho-list.svg ]; then
         mime_dir="$prefix/share/mime"
         icon_dir="$prefix/share/icons/hicolor"
         install_data assets/press.xml "$mime_dir/packages/press.xml" || return 1
@@ -832,9 +834,23 @@ build_and_install() {
         install_data assets/press.svg \
             "$icon_dir/scalable/mimetypes/text-x-pressl.svg" || return 1
         say "  installed $icon_dir/scalable/mimetypes/text-x-pressl.svg"
+        install_data assets/rhoplugin.svg \
+            "$icon_dir/scalable/mimetypes/application-x-rhoplugin.svg" || return 1
+        say "  installed $icon_dir/scalable/mimetypes/application-x-rhoplugin.svg"
+        install_data assets/rho-list.svg \
+            "$icon_dir/scalable/mimetypes/text-x-rho-list.svg" || return 1
+        say "  installed $icon_dir/scalable/mimetypes/text-x-rho-list.svg"
         if have_cmd update-mime-database; then
             update-mime-database "$mime_dir" >/dev/null 2>&1 ||
                 warn "could not refresh the MIME database in $mime_dir"
+        fi
+        # Keep the new text types openable in the same text editor as .txt.
+        if have_cmd xdg-mime; then
+            editor=$(xdg-mime query default text/plain 2>/dev/null || true)
+            if [ -n "$editor" ]; then
+                xdg-mime default "$editor" text/x-pressl >/dev/null 2>&1 || true
+                xdg-mime default "$editor" text/x-rho-list >/dev/null 2>&1 || true
+            fi
         fi
         if have_cmd gtk-update-icon-cache && [ -f "$icon_dir/index.theme" ]; then
             gtk-update-icon-cache -q -f -t "$icon_dir" >/dev/null 2>&1 ||

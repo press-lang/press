@@ -48,7 +48,7 @@ for tool in bsdtar zstd; do
         exit 1
     fi
 done
-for asset in press.xml press.svg; do
+for asset in press.xml press.svg rhoplugin.svg rho-list.svg; do
     if [ ! -f "$asset_dir/$asset" ]; then
         echo "error: $asset_dir/$asset not found" >&2
         exit 1
@@ -66,6 +66,10 @@ done
 install -m644 "$asset_dir/press.xml" "$stage/usr/share/mime/packages/press.xml"
 install -m644 "$asset_dir/press.svg" \
     "$stage/usr/share/icons/hicolor/scalable/mimetypes/text-x-pressl.svg"
+install -m644 "$asset_dir/rhoplugin.svg" \
+    "$stage/usr/share/icons/hicolor/scalable/mimetypes/application-x-rhoplugin.svg"
+install -m644 "$asset_dir/rho-list.svg" \
+    "$stage/usr/share/icons/hicolor/scalable/mimetypes/text-x-rho-list.svg"
 size=$(du -sb "$stage/usr" | cut -f1)
 
 cat > "$stage/.PKGINFO" <<EOF

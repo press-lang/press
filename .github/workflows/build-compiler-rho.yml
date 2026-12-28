@@ -147,6 +147,8 @@ jobs:
           dpkg-deb --contents presslang.deb | grep -q '\./usr/bin/press-window$'
           dpkg-deb --contents presslang.deb | grep -q '\./usr/share/mime/packages/press\.xml$'
           dpkg-deb --contents presslang.deb | grep -q '\./usr/share/icons/hicolor/scalable/mimetypes/text-x-pressl\.svg$'
+          dpkg-deb --contents presslang.deb | grep -q '\./usr/share/icons/hicolor/scalable/mimetypes/application-x-rhoplugin\.svg$'
+          dpkg-deb --contents presslang.deb | grep -q '\./usr/share/icons/hicolor/scalable/mimetypes/text-x-rho-list\.svg$'
 
       - name: Upload .deb package
         uses: actions/upload-artifact@v4
@@ -226,6 +228,8 @@ jobs:
           rpm -qlp presslang.rpm | grep -q '/usr/bin/press-window$'
           rpm -qlp presslang.rpm | grep -q '/usr/share/mime/packages/press\.xml$'
           rpm -qlp presslang.rpm | grep -q '/usr/share/icons/hicolor/scalable/mimetypes/text-x-pressl\.svg$'
+          rpm -qlp presslang.rpm | grep -q '/usr/share/icons/hicolor/scalable/mimetypes/application-x-rhoplugin\.svg$'
+          rpm -qlp presslang.rpm | grep -q '/usr/share/icons/hicolor/scalable/mimetypes/text-x-rho-list\.svg$'
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4
@@ -317,6 +321,8 @@ jobs:
           pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/bin/press-window'
           pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/share/mime/packages/press.xml'
           pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/share/icons/hicolor/scalable/mimetypes/text-x-pressl.svg'
+          pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/share/icons/hicolor/scalable/mimetypes/application-x-rhoplugin.svg'
+          pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/share/icons/hicolor/scalable/mimetypes/text-x-rho-list.svg'
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4

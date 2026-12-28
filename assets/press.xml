@@ -3,6 +3,20 @@
   <mime-type type="text/x-pressl">
     <comment>Press source file</comment>
     <sub-class-of type="text/plain"/>
+    <generic-icon name="text-x-generic"/>
     <glob pattern="*.pressl"/>
+  </mime-type>
+  <mime-type type="application/x-rhoplugin">
+    <comment>Press plugin executable</comment>
+    <sub-class-of type="application/x-executable"/>
+    <generic-icon name="application-x-executable"/>
+    <glob pattern="*.Rhoplugin"/>
+    <glob pattern="*.rhoplugin"/>
+  </mime-type>
+  <mime-type type="text/x-rho-list">
+    <comment>rho dependency list</comment>
+    <sub-class-of type="text/plain"/>
+    <generic-icon name="text-x-generic"/>
+    <glob pattern="rho.list"/>
   </mime-type>
 </mime-info>

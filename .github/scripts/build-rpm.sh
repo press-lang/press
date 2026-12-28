@@ -46,7 +46,7 @@ if ! command -v rpmbuild >/dev/null 2>&1; then
     echo "error: rpmbuild not found (Fedora: dnf install rpm-build)" >&2
     exit 1
 fi
-for asset in press.xml press.svg; do
+for asset in press.xml press.svg rhoplugin.svg rho-list.svg; do
     if [ ! -f "$asset_dir/$asset" ]; then
         echo "error: $asset_dir/$asset not found" >&2
         exit 1
@@ -72,7 +72,8 @@ Requires: llvm21-libs
 The Press language compiler (presslang), the rho build and package tool, the
 press_wasm_compiler and wasm_frontend_default build-time WASM tools, the
 press-window host, and their runtime support. The package also registers the
-.pressl file type and installs the Press icon for .pressl files.
+.pressl, .Rhoplugin and rho.list file types and installs the Press icons for
+them.
 
 %install
 install -Dm755 %{bin_dir}/presslang %{buildroot}/usr/bin/presslang
@@ -82,6 +83,8 @@ install -Dm755 %{bin_dir}/wasm_frontend_default %{buildroot}/usr/bin/wasm_fronte
 install -Dm755 %{bin_dir}/press-window %{buildroot}/usr/bin/press-window
 install -Dm644 %{asset_dir}/press.xml %{buildroot}/usr/share/mime/packages/press.xml
 install -Dm644 %{asset_dir}/press.svg %{buildroot}/usr/share/icons/hicolor/scalable/mimetypes/text-x-pressl.svg
+install -Dm644 %{asset_dir}/rhoplugin.svg %{buildroot}/usr/share/icons/hicolor/scalable/mimetypes/application-x-rhoplugin.svg
+install -Dm644 %{asset_dir}/rho-list.svg %{buildroot}/usr/share/icons/hicolor/scalable/mimetypes/text-x-rho-list.svg
 
 %post
 if command -v update-mime-database >/dev/null 2>&1; then
@@ -107,6 +110,8 @@ fi
 /usr/bin/press-window
 /usr/share/mime/packages/press.xml
 /usr/share/icons/hicolor/scalable/mimetypes/text-x-pressl.svg
+/usr/share/icons/hicolor/scalable/mimetypes/application-x-rhoplugin.svg
+/usr/share/icons/hicolor/scalable/mimetypes/text-x-rho-list.svg
 EOF
 
 rpmbuild -bb \

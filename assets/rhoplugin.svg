@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- movement -->
+  <g stroke="#9AA3AD" stroke-width="14" stroke-linecap="round">
+    <path d="M92 150 L150 208"/>
+    <path d="M130 92 L188 150"/>
+    <path d="M72 196 L118 242"/>
+  </g>
+  <g stroke="#2F80D0" stroke-width="14" stroke-linecap="round">
+    <path d="M420 362 L362 304"/>
+    <path d="M382 420 L324 362"/>
+    <path d="M440 316 L394 270"/>
+  </g>
+
+  <!-- shockwave -->
+  <g fill="none" stroke="#6B7280" stroke-width="12" stroke-linecap="round">
+    <path d="M330 150 A118 118 0 0 1 362 182"/>
+    <path d="M182 362 A118 118 0 0 1 150 330"/>
+  </g>
+
+  <!-- particles -->
+  <circle cx="212" cy="212" r="96" fill="#C7CDD6"/>
+  <circle cx="300" cy="300" r="96" fill="#3D9BF0"/>
+
+  <!-- cracks -->
+  <g fill="none" stroke="#FFFFFF" stroke-width="11" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M248 248 L222 228 L232 202 L204 190"/>
+    <path d="M240 262 L210 262 L196 238"/>
+    <path d="M264 264 L292 286 L282 312 L310 326"/>
+    <path d="M272 250 L302 250 L316 276"/>
+  </g>
+
+  <!-- gear on the blue particle -->
+  <path
+    d="M288.1 255.6 L289.4 232.8 L310.6 232.8 L311.9 255.6 A46 46 0 0 1 323.0 260.2 L340.0 245.0 L355.0 260.0 L339.8 277.0 A46 46 0 0 1 344.4 288.1 L367.2 289.4 L367.2 310.6 L344.4 311.9 A46 46 0 0 1 339.8 323.0 L355.0 340.0 L340.0 355.0 L323.0 339.8 A46 46 0 0 1 311.9 344.4 L310.6 367.2 L289.4 367.2 L288.1 344.4 A46 46 0 0 1 277.0 339.8 L260.0 355.0 L245.0 340.0 L260.2 323.0 A46 46 0 0 1 255.6 311.9 L232.8 310.6 L232.8 289.4 L255.6 288.1 A46 46 0 0 1 260.2 277.0 L245.0 260.0 L260.0 245.0 L277.0 260.2 A46 46 0 0 1 288.1 255.6 Z"
+    fill="#FFFFFF" stroke="#1B4F72" stroke-width="6" stroke-linejoin="round"/>
+  <circle cx="300" cy="300" r="17" fill="#3D9BF0"/>
+</svg>
