@@ -20,6 +20,9 @@ impl<'ctx> Codegen<'ctx> {
         if matches!(name, "tidy" | "gc") {
             return self.compile_tidy_builtin(args);
         }
+        if name == "host_callback" {
+            return self.compile_host_callback(args);
+        }
         // Native array builtins are lowered directly, no foreign call.
         if matches!(name, "arr" | "len" | "get" | "set" | "free") {
             return self.compile_array_builtin(name, args);

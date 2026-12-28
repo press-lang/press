@@ -604,9 +604,21 @@ pub(super) fn install_toolchain(def: &LanguageDef, check: &str) -> Result<(), St
 
 pub(super) fn tool_present(check: &str) -> bool {
     let trimmed = check.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
     for prefix in ["command -v ", "which "] {
         if let Some(bin) = trimmed.strip_prefix(prefix) {
-            return command_exists(bin.trim());
+            let bin = bin.trim();
+            // Only use the direct PATH lookup for a bare command name. Compound
+            // shell lines such as `which cc || which clang` must run through sh.
+            if !bin.is_empty()
+                && !bin
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '|' | '&' | ';' | '<' | '>' | '(' | ')'))
+            {
+                return command_exists(bin);
+            }
         }
     }
     press::shell_command(trimmed)
@@ -620,7 +632,24 @@ pub(super) fn tool_present(check: &str) -> bool {
 pub(super) fn command_exists(bin: &str) -> bool {
     #[cfg(not(windows))]
     {
-        tool_present(&format!("command -v {}", bin))
+        use std::os::unix::fs::PermissionsExt;
+        let bin = bin.trim();
+        if bin.is_empty() {
+            return false;
+        }
+        let executable = |path: &Path| {
+            fs::metadata(path)
+                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        };
+        if bin.contains('/') {
+            return executable(Path::new(bin));
+        }
+        let path = match std::env::var_os("PATH") {
+            Some(p) => p,
+            None => return false,
+        };
+        std::env::split_paths(&path).any(|dir| executable(&dir.join(bin)))
     }
     #[cfg(windows)]
     {

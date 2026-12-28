@@ -59,16 +59,23 @@ AutoReqProv: no
 Requires: llvm21-libs
 
 %description
-The Press language compiler (presslang), the rho build and package tool,
-and their runtime support.
+The Press language compiler (presslang), the rho build and package tool, the
+press_wasm_compiler and wasm_frontend_default build-time WASM tools, the
+press-window host, and their runtime support.
 
 %install
 install -Dm755 %{bin_dir}/presslang %{buildroot}/usr/bin/presslang
 install -Dm755 %{bin_dir}/rho %{buildroot}/usr/bin/rho
+install -Dm755 %{bin_dir}/press_wasm_compiler %{buildroot}/usr/bin/press_wasm_compiler
+install -Dm755 %{bin_dir}/wasm_frontend_default %{buildroot}/usr/bin/wasm_frontend_default
+install -Dm755 %{bin_dir}/press-window %{buildroot}/usr/bin/press-window
 
 %files
 /usr/bin/presslang
 /usr/bin/rho
+/usr/bin/press_wasm_compiler
+/usr/bin/wasm_frontend_default
+/usr/bin/press-window
 EOF
 
 rpmbuild -bb \

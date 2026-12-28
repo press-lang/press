@@ -1164,6 +1164,18 @@ const GUEST_ABI_IMPORTS: &[GuestAbiImport] = &[
         ptrs: &[0],
     },
     GuestAbiImport {
+        name: "press_string_len",
+        params: &[WTy::I64],
+        results: &[WTy::I32],
+        ptrs: &[],
+    },
+    GuestAbiImport {
+        name: "press_string_read",
+        params: &[WTy::I64, WTy::I32, WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[1],
+    },
+    GuestAbiImport {
         name: "press_array",
         params: &[WTy::I32],
         results: &[WTy::I64],

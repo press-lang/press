@@ -27,7 +27,7 @@ pub struct AgentOption {
 
 /// Descriptions of the native builtins, keyed by name. Must cover every name
 /// in `press::resolve::builtin_names()`; the unit test checks that.
-const BUILTIN_DOCS: [(&str, &str); 16] = [
+const BUILTIN_DOCS: [(&str, &str); 17] = [
     ("arr", "`arr(n)` — allocate an array of `n` zero-filled slots."),
     ("len", "`len(a)` — number of slots in an array or entries in an object."),
     ("get", "`get(a, i)` — slot `i` of an array, or the string key `i` of an object (null if missing)."),
@@ -44,6 +44,7 @@ const BUILTIN_DOCS: [(&str, &str); 16] = [
     ("hash", "`hash(v)` — deterministic 53-bit hash of any value, returned as a number."),
     ("spawn", "`spawn(f, arg)` — run zero-argument function `f(arg)` on a new thread; returns a handle."),
     ("join", "`join(h)` — wait for a handle from `spawn`."),
+    ("host_callback", "`host_callback(name)` — call the host Press function `name` from a plugin."),
 ];
 
 const LANGUAGE_REFERENCE: &str = r#"# Press dictionary

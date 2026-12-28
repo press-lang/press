@@ -401,6 +401,11 @@ impl Checker {
                 arity(1)?;
                 self.any_ty()
             }
+            "host_callback" => {
+                arity(1)?;
+                self.require_string(arg_tys[0], "argument of `host_callback`")?;
+                self.any_ty()
+            }
             _ => return Ok(None),
         };
         Ok(Some(result))

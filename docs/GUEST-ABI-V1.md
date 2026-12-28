@@ -33,6 +33,8 @@ Every guest that needs more than WASI imports only the fixed, versioned module
 | `press_make_handle` | `(i64 value) -> i64` | Put a long-lived guest object in the handle table; returns a `TAG_FOREIGN` handle value whose payload is a 1-based table index. |
 | `press_release` | `(i64 handle) -> i64` | Remove a handle table entry; returns `1` when released, `0` for an unknown or already-released handle. |
 | `press_string` | `(i32 ptr, i32 len) -> i64` | Build a string value from `len` guest memory bytes (copied into an ARC string block, NUL-terminated). |
+| `press_string_len` | `(i64 value) -> i32` | Byte length of a string `press_val` (0 for non-strings). |
+| `press_string_read` | `(i64 value, i32 ptr, i32 cap) -> i32` | Copy up to `cap` bytes of a string `press_val` into guest memory; returns bytes copied, or -1 for a non-string. |
 | `press_array` | `(i32 len) -> i64` | Allocate an array value with `len` null elements. |
 | `press_object` | `() -> i64` | Allocate an empty object value. |
 
@@ -72,6 +74,15 @@ plus the ABI helpers `print`, `concat`, `raise`, `release` when the library
 itself does not define them. `wasm_lower` creates one shim entry per function
 export. Dotted call spellings (`lib.member`, `module.member`) alias the final
 symbol in the aggregate shim descriptor.
+
+## Host callbacks
+
+A plugin export can ask the host Press program to run a zero-argument
+function while the call is in flight with the `host_callback(name)` builtin
+(the pressUI `run("view")` frame loop uses this). The function must be a
+top-level Press `def` with no arguments; the host runs it and returns its
+value to the plugin. A callback call may start nested plugin calls, and the
+plugin must service them.
 
 ## Capabilities and WASI
 

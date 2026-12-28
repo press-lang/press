@@ -62,9 +62,9 @@ pub struct Scope {
 /// bind e.g. `spawn(...)` to the library, which cannot even compile (its
 /// first argument is a function name, not a value). Keep this list in sync
 /// with codegen's builtin dispatch.
-const BUILTINS: [&str; 16] = [
+const BUILTINS: [&str; 17] = [
     "arr", "len", "get", "set", "free", "tidy", "gc", "band", "bor", "bxor", "bnot", "shl", "shr",
-    "hash", "spawn", "join",
+    "hash", "spawn", "join", "host_callback",
 ];
 
 /// Native press builtins, in declaration order. Public so agent-facing

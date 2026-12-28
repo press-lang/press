@@ -353,9 +353,9 @@ mod tests {
         };
         let (progress, updates) = rho_ui::Progress::new();
 
-        install_entry(&progress, &store, "demo", &sandbox, &def, &entry)
+        install_entry(&progress, &store, &root, "demo", &sandbox, &def, &entry)
             .expect("first installation");
-        install_entry(&progress, &store, "demo", &sandbox, &def, &entry)
+        install_entry(&progress, &store, &root, "demo", &sandbox, &def, &entry)
             .expect("reuse installation");
 
         let installs = fs::read_to_string(sandbox.join("installs.log")).expect("read install log");

@@ -5,7 +5,7 @@
 //! the host cannot be started (no display, missing binary) every call falls
 //! back to headless mode and returns a defined error code without blocking.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -91,34 +91,33 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 
 /// Extract an embedded `press-window` host from this executable to a cache
 /// file in the temp directory and return its path.
+///
+/// The host footer is normally at the end of the file, but a plugin-build
+/// executable appends its manifest after it. Search backwards for the magic
+/// so the host is found in either layout.
 fn embedded_host() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let len = std::fs::metadata(&exe).ok()?.len();
-    if len < 16 {
+    let contents = std::fs::read(&exe).ok()?;
+    let pos = contents
+        .windows(EMBED_MAGIC.len())
+        .rposition(|w| w == EMBED_MAGIC)?;
+    if pos + 16 > contents.len() {
         return None;
     }
-    let mut file = std::fs::File::open(&exe).ok()?;
-    file.seek(SeekFrom::End(-16)).ok()?;
-    let mut footer = [0u8; 16];
-    file.read_exact(&mut footer).ok()?;
-    if &footer[..8] != EMBED_MAGIC {
+    let size = u64::from_le_bytes(contents[pos + 8..pos + 16].try_into().ok()?);
+    if size == 0 || size > pos as u64 {
         return None;
     }
-    let size = u64::from_le_bytes(footer[8..].try_into().ok()?);
-    if size == 0 || size > len - 16 {
-        return None;
-    }
-    file.seek(SeekFrom::Start(len - 16 - size)).ok()?;
-    let mut bytes = vec![0u8; size as usize];
-    file.read_exact(&mut bytes).ok()?;
-    let hash = fnv1a64(&bytes);
+    let start = pos - size as usize;
+    let bytes = &contents[start..pos];
+    let hash = fnv1a64(bytes);
     let dir = std::env::temp_dir();
     let path = dir.join(format!("press-window-{hash:016x}"));
     if path.is_file() {
         return Some(path);
     }
     let tmp = dir.join(format!("press-window-{hash:016x}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, &bytes).ok()?;
+    std::fs::write(&tmp, bytes).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

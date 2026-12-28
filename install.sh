@@ -9,8 +9,10 @@
 #   1. Print the status of every dependency before installation.
 #   2. Install the missing dependencies (rustup, LLVM 21, lld, a C linker, git
 #      and curl/wget). A missing rustup is installed into a temporary home.
-#   3. Build presslang and rho for this platform.
-#   4. Install rho (the TUI app) and presslang into $PREFIX/bin
+#   3. Build presslang, rho, the companion WASM compiler tools and the
+#      press-window host for this platform.
+#   4. Install rho (the TUI app), presslang, press_wasm_compiler,
+#      wasm_frontend_default and press-window into $PREFIX/bin
 #      (default: $HOME/.local/bin).
 #   5. Remove every dependency this script installed that did not exist
 #      before. Dependencies that existed before are left unchanged.
@@ -759,7 +761,7 @@ install_file() {
 }
 
 build_and_install() {
-    local version short ext bin src dst prefix bin_dir
+    local version short ext bin src dst prefix bin_dir bins
     version="${PRESS_VERSION:-}"
     if [ -z "$version" ]; then
         version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
@@ -782,12 +784,15 @@ build_and_install() {
     export PATH="$llvm_prefix/bin:$PATH"
 
     say
-    say "== Building presslang and rho $version for $triple =="
-    cargo build --release --bin presslang --bin rho
+    say "== Building presslang, rho and tools $version for $triple =="
+    cargo build --release --bin presslang --bin rho \
+        --bin press_wasm_compiler --bin wasm_frontend_default
+    cargo build --release -p press-window
 
     ext=""
     [ "$os" = windows ] && ext=".exe"
-    for bin in presslang rho; do
+    bins="presslang rho press_wasm_compiler wasm_frontend_default press-window"
+    for bin in $bins; do
         if [ ! -f "target/release/$bin$ext" ]; then
             echo "error: target/release/$bin$ext was not built" >&2
             return 1
@@ -798,7 +803,7 @@ build_and_install() {
     bin_dir="$prefix/bin"
     say
     say "== Installing into $bin_dir =="
-    for bin in rho presslang; do
+    for bin in $bins; do
         src="target/release/$bin$ext"
         dst="$bin_dir/$bin$ext"
         install_file "$src" "$dst" || return 1

@@ -5,8 +5,21 @@
 license/.gen-cache/
 license/__pycache__/
 
-# IDE / OS
+# IDE / editor / agent tooling / OS
 .idea/
+.openidea/
 .vscode/
+.zed/
+.fleet/
+*.iml
+.freebuff/
+.codebuff/
+.kilo/
+.agents/
+*~
+*.swp
+*.swo
+*.bak
 .DS_Store
 Thumbs.db
+desktop.ini

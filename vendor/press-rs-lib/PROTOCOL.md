@@ -29,7 +29,7 @@ and copies it next to the installed executable.
   "protocol": 1,
   "tag": "pressUI",
   "version": "0.1.0",
-  "executable": "target/release/pressui",
+  "executable": "bin/pressui-plugin.Rhoplugin",
   "functions": [
     { "name": "button", "timeout": "default" },
     { "name": "run", "timeout": "none" }
@@ -143,11 +143,13 @@ A project tracks plugin dependencies in `press-plugins.json` at its root:
 }
 ```
 
-- `rho plugin pin <tag> [version]` records the installed version, the sha256 of
-  the installed executable, and the source path recorded at install time.
-- `rho build` uses only pinned versions. It rejects a pinned plugin that is not
-  installed, or whose executable hash differs from the pin.
-- A plugin tag used in source without a pin is a build error.
+- After an install, the Manage view prints a pin hint. Add the tag, version
+  and the sha256 of the installed executable to `press-plugins.json` by hand
+  (there is no `rho plugin pin` command).
+- `rho build` uses the pinned version when a pin exists. It rejects a pinned
+  plugin that is not installed, or whose executable hash differs from the pin.
+- An installed plugin used through `@tag` without a pin joins the build at its
+  installed version.
 - `rho.list` is generated from `steal()` forms and does not touch the pin file.
 
 ## Installation and trust
@@ -155,9 +157,16 @@ A project tracks plugin dependencies in `press-plugins.json` at its root:
 Installing a plugin runs third-party code with the user's permissions, so it is
 an explicit action:
 
-- `rho plugin install <dir|plugin.json> --yes` is required. Without `--yes` it
-  prints the tag, version, executable path and sha256, then exits without
-  installing.
-- `rho build` never fetches or builds plugins, and never installs one.
+- Only the interactive Manage view of `rho` installs plugins; the command line
+  has no install command. Choose Manage -> Plugins, pick a plugin directory,
+  a `plugin.json`, or a built `*.Rhoplugin` file, review the plan, and confirm.
+- The review prints the tag, version, executable path and sha256, then waits
+  for confirmation before running anything.
+- A built `*.Rhoplugin` file carries its manifest at the end, so the single
+  file installs by itself.
+- `rho build` builds a project into a `*.Rhoplugin` file when `rho.list` has
+  `"plugins": true`, but it never installs a plugin and never fetches plugin
+  sources.
 - Installs are atomic. The executable is staged in a temporary directory,
-  handshaked, then renamed into place. Replacing a version requires `--force`.
+  handshaked, then renamed into place. Replacing an installed version is
+  confirmed in the review.

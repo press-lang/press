@@ -387,7 +387,9 @@ pub(crate) fn infer_kind(
         }
         Expr::FunctionCall(name, _) => match name.as_str() {
             "len" => ReprKind::Num,
-            "arr" | "get" | "set" | "free" | "tidy" | "gc" | "spawn" | "join" => ReprKind::Boxed,
+            "arr" | "get" | "set" | "free" | "tidy" | "gc" | "spawn" | "join" | "host_callback" => {
+                ReprKind::Boxed
+            }
             _ => function_returns.get(name).copied().unwrap_or(ReprKind::Num),
         },
         Expr::Let { bindings, body } => {
@@ -475,6 +477,7 @@ fn visit_calls(
                     | "hash"
                     | "spawn"
                     | "join"
+                    | "host_callback"
             ) {
                 return;
             }

@@ -66,11 +66,15 @@ jobs:
           key: cargo-compiler-rho-Linux-${{ hashFiles('Cargo.lock') }}
 
       - name: Build release binaries
-        run: cargo build --release --quiet
+        run: |
+          cargo build --release --quiet
+          cargo build --release --quiet -p press-window
 
       - name: Verify binaries (Unix)
         run: |
-          ls -la target/release/presslang target/release/rho
+          ls -la target/release/presslang target/release/rho \
+            target/release/press_wasm_compiler target/release/wasm_frontend_default \
+            target/release/press-window
           ./target/release/rho help
           printf '%s\n' "$GITHUB_SHA" > target/release/press-binaries.commit
 
@@ -98,6 +102,9 @@ jobs:
           path: |
             target/release/presslang
             target/release/rho
+            target/release/press_wasm_compiler
+            target/release/wasm_frontend_default
+            target/release/press-window
             target/release/press-binaries.commit
           if-no-files-found: error
           retention-days: 7
@@ -121,7 +128,7 @@ jobs:
 
       # Uploaded artifacts do not keep the executable bit.
       - name: Make binaries executable
-        run: chmod +x binaries/presslang binaries/rho
+        run: chmod +x binaries/presslang binaries/rho binaries/press_wasm_compiler binaries/wasm_frontend_default binaries/press-window
 
       - name: Build .deb package
         run: |
@@ -132,9 +139,12 @@ jobs:
         run: |
           dpkg-deb --info presslang.deb
           dpkg-deb --contents presslang.deb
-          # The package must contain both binaries at their final paths.
+          # The package must contain all five binaries at their final paths.
           dpkg-deb --contents presslang.deb | grep -q '\./usr/bin/presslang$'
           dpkg-deb --contents presslang.deb | grep -q '\./usr/bin/rho$'
+          dpkg-deb --contents presslang.deb | grep -q '\./usr/bin/press_wasm_compiler$'
+          dpkg-deb --contents presslang.deb | grep -q '\./usr/bin/wasm_frontend_default$'
+          dpkg-deb --contents presslang.deb | grep -q '\./usr/bin/press-window$'
 
       - name: Upload .deb package
         uses: actions/upload-artifact@v4
@@ -173,11 +183,15 @@ jobs:
           key: cargo-compiler-rho-fedora-${{ hashFiles('Cargo.lock') }}
 
       - name: Build release binaries
-        run: cargo build --release --quiet --features llvm-force-dynamic
+        run: |
+          cargo build --release --quiet --features llvm-force-dynamic
+          cargo build --release --quiet -p press-window
 
       - name: Verify binaries
         run: |
-          ls -la target/release/presslang target/release/rho
+          ls -la target/release/presslang target/release/rho \
+            target/release/press_wasm_compiler target/release/wasm_frontend_default \
+            target/release/press-window
           ./target/release/rho help
           printf '%s\n' "$GITHUB_SHA" > target/release/press-binaries.commit
 
@@ -205,6 +219,9 @@ jobs:
           rpm -qlp presslang.rpm
           rpm -qlp presslang.rpm | grep -q '/usr/bin/presslang$'
           rpm -qlp presslang.rpm | grep -q '/usr/bin/rho$'
+          rpm -qlp presslang.rpm | grep -q '/usr/bin/press_wasm_compiler$'
+          rpm -qlp presslang.rpm | grep -q '/usr/bin/wasm_frontend_default$'
+          rpm -qlp presslang.rpm | grep -q '/usr/bin/press-window$'
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4
@@ -213,6 +230,9 @@ jobs:
           path: |
             target/release/presslang
             target/release/rho
+            target/release/press_wasm_compiler
+            target/release/wasm_frontend_default
+            target/release/press-window
             target/release/press-binaries.commit
           if-no-files-found: error
           retention-days: 7
@@ -252,11 +272,15 @@ jobs:
           key: cargo-compiler-rho-arch-${{ hashFiles('Cargo.lock') }}
 
       - name: Build release binaries
-        run: cargo build --release --quiet --features llvm-force-dynamic
+        run: |
+          cargo build --release --quiet --features llvm-force-dynamic
+          cargo build --release --quiet -p press-window
 
       - name: Verify binaries
         run: |
-          ls -la target/release/presslang target/release/rho
+          ls -la target/release/presslang target/release/rho \
+            target/release/press_wasm_compiler target/release/wasm_frontend_default \
+            target/release/press-window
           ./target/release/rho help
           printf '%s\n' "$GITHUB_SHA" > target/release/press-binaries.commit
 
@@ -284,6 +308,9 @@ jobs:
           pacman -Qlp presslang.pkg.tar.zst
           pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/bin/presslang'
           pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/bin/rho'
+          pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/bin/press_wasm_compiler'
+          pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/bin/wasm_frontend_default'
+          pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/bin/press-window'
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4
@@ -292,6 +319,9 @@ jobs:
           path: |
             target/release/presslang
             target/release/rho
+            target/release/press_wasm_compiler
+            target/release/wasm_frontend_default
+            target/release/press-window
             target/release/press-binaries.commit
           if-no-files-found: error
           retention-days: 7

@@ -1,7 +1,7 @@
-# Guest crate for the egui demo. This crate is installed into the Rust
-# sandbox by the steal() command in pressSRC/main.pressl. The package is named
-# `egui` so the Press Rust frontend picks it as the crate for
-# `steal( egui @ rust ... )`; it wraps the real egui crate (renamed here).
+# Guest crate for the egui demo. `rho build` copies this local crate into the
+# Rust sandbox for `steal( egui @ rust )` in pressSRC/main.pressl. The package
+# is named `egui` so the Rust frontend picks it as that crate; it wraps the
+# real egui crate (renamed here).
 [workspace]
 
 [package]
