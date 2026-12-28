@@ -1,4 +1,19 @@
-# press
+<table align="center">
+  <tr>
+    <td><img src="assets/press.svg" alt="Press icon" width="180"></td>
+    <td><h1>PRESS</h1></td>
+  </tr>
+</table>
+
+
+
+<table>
+  <tr>
+    <td align="center"><img src="assets/press.svg" alt=".pressl icon" width="64"><br><code>.pressl</code></td>
+    <td align="center"><img src="assets/rhoplugin.svg" alt=".Rhoplugin icon" width="64"><br><code>.Rhoplugin</code></td>
+    <td align="center"><img src="assets/rho-list.svg" alt="rho.list icon" width="64"><br><code>rho.list</code></td>
+  </tr>
+</table>
 
 press is a small ahead-of-time compiled language. It compiles through LLVM 21 and connects to libraries from other language ecosystems with the `rho` package tool.
 
