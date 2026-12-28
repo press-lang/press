@@ -11,8 +11,12 @@
 #              short commit, so every build is distinguishable)
 #
 # The package architecture is $DEB_ARCH when set, else it comes from
-# `uname -m`. The package installs all five binaries into /usr/bin, and the
-# ecosystems registry is compiled into `rho`, so no data files are needed.
+# `uname -m`. The package installs all five binaries into /usr/bin, the
+# .pressl MIME definition into /usr/share/mime/packages/press.xml and the
+# Press icon for .pressl files into
+# /usr/share/icons/hicolor/scalable/mimetypes/text-x-pressl.svg. The
+# ecosystems registry is compiled into `rho`, so no other data files are
+# needed.
 #
 # Needs `dpkg-deb`, which Ubuntu and Debian runners have.
 set -eu
@@ -24,6 +28,10 @@ fi
 
 bin_dir=$1
 version=$2
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd)
+asset_dir=${PRESS_ASSET_DIR:-$repo_root/assets}
 
 case "$(uname -m)" in
     x86_64 | amd64) default_arch=amd64 ;;
@@ -60,14 +68,25 @@ for bin in presslang rho press_wasm_compiler wasm_frontend_default press-window;
         exit 1
     fi
 done
+for asset in press.xml press.svg; do
+    if [ ! -f "$asset_dir/$asset" ]; then
+        echo "error: $asset_dir/$asset not found" >&2
+        exit 1
+    fi
+done
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
-mkdir -p "$stage/DEBIAN" "$stage/usr/bin"
+mkdir -p "$stage/DEBIAN" "$stage/usr/bin" \
+    "$stage/usr/share/mime/packages" \
+    "$stage/usr/share/icons/hicolor/scalable/mimetypes"
 for bin in presslang rho press_wasm_compiler wasm_frontend_default press-window; do
     install -m 755 "$bin_dir/$bin" "$stage/usr/bin/$bin"
 done
+install -m 644 "$asset_dir/press.xml" "$stage/usr/share/mime/packages/press.xml"
+install -m 644 "$asset_dir/press.svg" \
+    "$stage/usr/share/icons/hicolor/scalable/mimetypes/text-x-pressl.svg"
 
 # dpkg wants the installed size in KiB.
 installed_kb=$(du -sk "$stage/usr" | cut -f1)
@@ -89,12 +108,20 @@ Description: presslang interpreter and rho package tool
  projects. press_wasm_compiler and wasm_frontend_default compile stolen
  libraries to WASM at build time, and press-window is the window host that
  rho embeds in produced binaries. A rho build needs LLVM 21 and lld, hence
- the recommends above.
+ the recommends above. The package also registers the .pressl file type and
+ installs the Press icon for .pressl files.
 EOF
 
 cat > "$stage/DEBIAN/postinst" << 'EOF'
 #!/bin/sh
 set -e
+if command -v update-mime-database >/dev/null 2>&1; then
+    update-mime-database /usr/share/mime >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1 &&
+    [ -f /usr/share/icons/hicolor/index.theme ]; then
+    gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
 echo "presslang and rho installed successfully."
 EOF
 chmod 755 "$stage/DEBIAN/postinst"
@@ -105,6 +132,19 @@ set -e
 echo "Removing presslang and rho."
 EOF
 chmod 755 "$stage/DEBIAN/prerm"
+
+cat > "$stage/DEBIAN/postrm" << 'EOF'
+#!/bin/sh
+set -e
+if command -v update-mime-database >/dev/null 2>&1; then
+    update-mime-database /usr/share/mime >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1 &&
+    [ -f /usr/share/icons/hicolor/index.theme ]; then
+    gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
+EOF
+chmod 755 "$stage/DEBIAN/postrm"
 
 dpkg-deb --root-owner-group --build "$stage" "$out_deb"
 

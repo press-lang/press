@@ -13,7 +13,9 @@
 #      press-window host for this platform.
 #   4. Install rho (the TUI app), presslang, press_wasm_compiler,
 #      wasm_frontend_default and press-window into $PREFIX/bin
-#      (default: $HOME/.local/bin).
+#      (default: $HOME/.local/bin). On Linux, also install the Press icon
+#      and the .pressl MIME type so file managers show .pressl files
+#      with the Press icon.
 #   5. Remove every dependency this script installed that did not exist
 #      before. Dependencies that existed before are left unchanged.
 #
@@ -760,6 +762,19 @@ install_file() {
     fi
 }
 
+install_data() {
+    local src=$1 dst=$2 dir
+    dir=$(dirname "$dst")
+    if mkdir -p "$dir" 2>/dev/null && [ -w "$dir" ] &&
+        { [ ! -e "$dst" ] || [ -w "$dst" ]; }; then
+        cp "$src" "$dst" && chmod 644 "$dst"
+    elif [ "$os" != windows ] && have_cmd sudo; then
+        sudo mkdir -p "$dir" && sudo cp "$src" "$dst" && sudo chmod 644 "$dst"
+    else
+        cp "$src" "$dst" && chmod 644 "$dst"
+    fi
+}
+
 build_and_install() {
     local version short ext bin src dst prefix bin_dir bins
     version="${PRESS_VERSION:-}"
@@ -809,6 +824,23 @@ build_and_install() {
         install_file "$src" "$dst" || return 1
         say "  installed $dst"
     done
+    if [ "$os" = linux ] && [ -f assets/press.xml ] && [ -f assets/press.svg ]; then
+        mime_dir="$prefix/share/mime"
+        icon_dir="$prefix/share/icons/hicolor"
+        install_data assets/press.xml "$mime_dir/packages/press.xml" || return 1
+        say "  installed $mime_dir/packages/press.xml"
+        install_data assets/press.svg \
+            "$icon_dir/scalable/mimetypes/text-x-pressl.svg" || return 1
+        say "  installed $icon_dir/scalable/mimetypes/text-x-pressl.svg"
+        if have_cmd update-mime-database; then
+            update-mime-database "$mime_dir" >/dev/null 2>&1 ||
+                warn "could not refresh the MIME database in $mime_dir"
+        fi
+        if have_cmd gtk-update-icon-cache && [ -f "$icon_dir/index.theme" ]; then
+            gtk-update-icon-cache -q -f -t "$icon_dir" >/dev/null 2>&1 ||
+                warn "could not refresh the icon cache in $icon_dir"
+        fi
+    fi
     case ":$PATH:" in
         *":$bin_dir:"*) ;;
         *)

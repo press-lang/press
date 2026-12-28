@@ -25,7 +25,7 @@ LLVM_SYS_211_PREFIX=/usr/lib/llvm-21 cargo build --release -p press-window
 ./press
 ```
 
-Or install `rho`, `presslang`, `press_wasm_compiler`, `wasm_frontend_default` and `press-window` into `$PREFIX/bin` with `./install.sh`.
+Or install `rho`, `presslang`, `press_wasm_compiler`, `wasm_frontend_default` and `press-window` into `$PREFIX/bin` with `./install.sh`. On Linux, `./install.sh` and the packages also install the Press icon (`assets/press.svg`) and the `text/x-pressl` MIME type, so file managers show `.pressl` files with the Press icon.
 
 `rho build` scans `.pressl` files for `steal()`/`use()` (including `steal(*AUTO*)`), writes `rho.list` and `pressINDEX/`, prepares language environments under `$HOME/.rho` (or `PRESS_RHO_HOME`), installs missing packages, lowers foreign calls through the WASM → LLVM lane (no host bridge), and links the executable with `ld.lld`. Missing host toolchains are installed into the language sandbox without root when possible; otherwise `rho` asks before using the system package manager. A Rust guest crate in the project's `guest/` directory is copied into the Rust sandbox for a matching `steal( crate @ rust )`. When the `press-window` host is available, `rho build` embeds it in the produced executable, so `./press` opens the window with no separate host file.
 

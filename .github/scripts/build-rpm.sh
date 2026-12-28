@@ -13,6 +13,10 @@ fi
 bin_dir=$(cd "$1" && pwd)
 version=$2
 
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd)
+asset_dir=${PRESS_ASSET_DIR:-$repo_root/assets}
+
 case "$(uname -m)" in
     x86_64 | amd64) arch=x86_64 ;;
     aarch64 | arm64) arch=aarch64 ;;
@@ -42,6 +46,12 @@ if ! command -v rpmbuild >/dev/null 2>&1; then
     echo "error: rpmbuild not found (Fedora: dnf install rpm-build)" >&2
     exit 1
 fi
+for asset in press.xml press.svg; do
+    if [ ! -f "$asset_dir/$asset" ]; then
+        echo "error: $asset_dir/$asset not found" >&2
+        exit 1
+    fi
+done
 
 top=$(mktemp -d)
 trap 'rm -rf "$top"' EXIT
@@ -61,7 +71,8 @@ Requires: llvm21-libs
 %description
 The Press language compiler (presslang), the rho build and package tool, the
 press_wasm_compiler and wasm_frontend_default build-time WASM tools, the
-press-window host, and their runtime support.
+press-window host, and their runtime support. The package also registers the
+.pressl file type and installs the Press icon for .pressl files.
 
 %install
 install -Dm755 %{bin_dir}/presslang %{buildroot}/usr/bin/presslang
@@ -69,6 +80,24 @@ install -Dm755 %{bin_dir}/rho %{buildroot}/usr/bin/rho
 install -Dm755 %{bin_dir}/press_wasm_compiler %{buildroot}/usr/bin/press_wasm_compiler
 install -Dm755 %{bin_dir}/wasm_frontend_default %{buildroot}/usr/bin/wasm_frontend_default
 install -Dm755 %{bin_dir}/press-window %{buildroot}/usr/bin/press-window
+install -Dm644 %{asset_dir}/press.xml %{buildroot}/usr/share/mime/packages/press.xml
+install -Dm644 %{asset_dir}/press.svg %{buildroot}/usr/share/icons/hicolor/scalable/mimetypes/text-x-pressl.svg
+
+%post
+if command -v update-mime-database >/dev/null 2>&1; then
+    update-mime-database /usr/share/mime >/dev/null 2>&1 || :
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -f /usr/share/icons/hicolor/index.theme ]; then
+    gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || :
+fi
+
+%postun
+if command -v update-mime-database >/dev/null 2>&1; then
+    update-mime-database /usr/share/mime >/dev/null 2>&1 || :
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -f /usr/share/icons/hicolor/index.theme ]; then
+    gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || :
+fi
 
 %files
 /usr/bin/presslang
@@ -76,11 +105,14 @@ install -Dm755 %{bin_dir}/press-window %{buildroot}/usr/bin/press-window
 /usr/bin/press_wasm_compiler
 /usr/bin/wasm_frontend_default
 /usr/bin/press-window
+/usr/share/mime/packages/press.xml
+/usr/share/icons/hicolor/scalable/mimetypes/text-x-pressl.svg
 EOF
 
 rpmbuild -bb \
     --define "_topdir $top" \
     --define "bin_dir $bin_dir" \
+    --define "asset_dir $asset_dir" \
     "$top/SPECS/presslang.spec"
 
 built=$(find "$top/RPMS" -name '*.rpm' | head -n 1)
