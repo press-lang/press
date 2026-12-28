@@ -353,7 +353,7 @@ pub(super) fn run_build(
         ));
         environments.par_iter().try_for_each(|(lang, vec)| {
             progress.step(format!("Prepare {} environment", lang), || {
-                install_language_sandbox(progress, &store, lang, vec)
+                install_language_sandbox(progress, &store, &root, lang, vec)
             })
         })?;
     }

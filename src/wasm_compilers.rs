@@ -900,22 +900,18 @@ fn compile_rust_with_wrapper(sandbox: &Path) -> Result<Vec<u8>, String> {
     let crate_dir = manifest.parent().unwrap().to_path_buf();
     let package = rust_package_name(&manifest);
     let ident = package.replace('-', "_");
-    let (wrappers, count) = rust_wrapper(&ident, &rs_sources(&crate_dir));
-    if count == 0 {
-        return Err(format!(
-            "no callable `pub fn` members found in Rust crate `{package}`"
-        ));
-    }
-    let mut source = wrappers;
-    source.push_str(
-        "#[link(wasm_import_module = \"env\")]\nextern \"C\" {\n    \
-         fn press_rt_put_raw(v: i64) -> i64;\n    fn press_rt_concat_raw(a: i64, b: i64) -> i64;\n}\n\n\
-         #[unsafe(no_mangle)]\npub extern \"C\" fn print(v: i64) -> i64 { unsafe { press_rt_put_raw(v) } }\n\
-         #[unsafe(no_mangle)]\npub extern \"C\" fn concat(a: i64, b: i64) -> i64 { unsafe { press_rt_concat_raw(a, b) } }\n\
-         #[unsafe(no_mangle)]\npub extern \"C\" fn release(v: i64) -> i64 { v }\n\
-         #[unsafe(no_mangle)]\npub extern \"C\" fn raise(_v: i64) -> i64 { loop {} }\n",
-    );
-
+    let sources = rs_sources(&crate_dir);
+    // A crate that already declares its own #[no_mangle] extern "C" exports
+    // (and imports the Press guest ABI directly) is built as-is; no wrapper is
+    // generated, so exports that take a press_val string or return one work.
+    let direct = sources.iter().any(|file| {
+        fs::read_to_string(file)
+            .map(|text| {
+                (text.contains("#[no_mangle]") || text.contains("#[unsafe(no_mangle)]"))
+                    && text.contains("extern \"C\"")
+            })
+            .unwrap_or(false)
+    });
     let temp = env::temp_dir().join(format!(
         "press_wasm_rust_{}_{}",
         std::process::id(),
@@ -924,31 +920,54 @@ fn compile_rust_with_wrapper(sandbox: &Path) -> Result<Vec<u8>, String> {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    let src = temp.join("src");
-    fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
-    let dep_path = fs::canonicalize(&crate_dir)
-        .unwrap_or(crate_dir)
-        .display()
-        .to_string()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    fs::write(
-        temp.join("Cargo.toml"),
-        format!(
-            "[package]\nname = \"press_wasm_wrapper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-             [lib]\ncrate-type = [\"cdylib\"]\n\n\
-             [dependencies]\n{package} = {{ path = \"{dep_path}\" }}\n"
-        ),
-    )
-    .map_err(|e| format!("cannot write wrapper manifest: {e}"))?;
-    fs::write(src.join("lib.rs"), source)
-        .map_err(|e| format!("cannot write Rust wrapper: {e}"))?;
+    fs::create_dir_all(&temp).map_err(|e| format!("cannot create {}: {e}", temp.display()))?;
+    let build_dir;
+    if direct {
+        build_dir = crate_dir.clone();
+    } else {
+        let (wrappers, count) = rust_wrapper(&ident, &sources);
+        if count == 0 {
+            let _ = fs::remove_dir_all(&temp);
+            return Err(format!(
+                "no callable `pub fn` members found in Rust crate `{package}`"
+            ));
+        }
+        let mut source = wrappers;
+        source.push_str(
+            "#[link(wasm_import_module = \"env\")]\nextern \"C\" {\n    \
+             fn press_rt_put_raw(v: i64) -> i64;\n    fn press_rt_concat_raw(a: i64, b: i64) -> i64;\n}\n\n\
+             #[unsafe(no_mangle)]\npub extern \"C\" fn print(v: i64) -> i64 { unsafe { press_rt_put_raw(v) } }\n\
+             #[unsafe(no_mangle)]\npub extern \"C\" fn concat(a: i64, b: i64) -> i64 { unsafe { press_rt_concat_raw(a, b) } }\n\
+             #[unsafe(no_mangle)]\npub extern \"C\" fn release(v: i64) -> i64 { v }\n\
+             #[unsafe(no_mangle)]\npub extern \"C\" fn raise(_v: i64) -> i64 { loop {} }\n",
+        );
+        let src = temp.join("src");
+        fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
+        let dep_path = fs::canonicalize(&crate_dir)
+            .unwrap_or(crate_dir)
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        fs::write(
+            temp.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"press_wasm_wrapper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [lib]\ncrate-type = [\"cdylib\"]\n\n\
+                 [dependencies]\n{package} = {{ path = \"{dep_path}\" }}\n"
+            ),
+        )
+        .map_err(|e| format!("cannot write wrapper manifest: {e}"))?;
+        fs::write(src.join("lib.rs"), source)
+            .map_err(|e| format!("cannot write Rust wrapper: {e}"))?;
+        build_dir = temp.clone();
+    }
 
     let target_dir = temp.join("target");
     let output = Command::new("cargo")
         .args(["build", "--release", "--target", "wasm32-wasip1", "--target-dir"])
         .arg(&target_dir)
-        .current_dir(&temp)
+        .current_dir(&build_dir)
         .output()
         .map_err(|e| format!("failed to start cargo for Rust wrapper: {e}"))?;
     if !output.status.success() {

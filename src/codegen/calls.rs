@@ -524,6 +524,35 @@ impl<'ctx> Codegen<'ctx> {
         ))
     }
 
+    /// `host_callback(name)`: ask the host to run a zero-argument Press
+    /// function while a plugin export is in flight (the pressUI frame loop).
+    pub(super) fn compile_host_callback(&mut self, args: &[Expr]) -> Result<Repr<'ctx>, String> {
+        if args.len() != 1 {
+            return Err(format!(
+                "host_callback() takes 1 arg, got {}",
+                args.len()
+            ));
+        }
+        let r = self.compile_expr(&args[0])?;
+        let value = self.as_boxed(r);
+        let callback_ty = self.i64.fn_type(&[self.i64.into()], false);
+        let callback = self
+            .module
+            .get_function("press_plugin_host_callback_value")
+            .unwrap_or_else(|| {
+                self.module
+                    .add_function("press_plugin_host_callback_value", callback_ty, None)
+            });
+        let call = self
+            .builder
+            .build_call(callback, &[value.into()], "host_callback")
+            .map_err(|e| e.to_string())?;
+        match call.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::IntValue(v)) => Ok(Repr::Boxed(v)),
+            _ => Err("press_plugin_host_callback_value did not return a press_val".to_string()),
+        }
+    }
+
     pub(super) fn compile_tidy_builtin(&mut self, args: &[Expr]) -> Result<Repr<'ctx>, String> {
         if !args.is_empty() {
             return Err("tidy() takes no arguments".to_string());

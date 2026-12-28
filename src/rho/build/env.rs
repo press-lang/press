@@ -21,6 +21,7 @@ pub(crate) fn canonical_environments(list: &RhoList) -> BTreeMap<String, Vec<Rho
 pub(crate) fn install_language_sandbox(
     progress: &rho_ui::Progress,
     store: &EnvironmentStore,
+    root: &Path,
     environment: &str,
     entries: &[RhoEntry],
 ) -> Result<(), String> {
@@ -44,7 +45,7 @@ pub(crate) fn install_language_sandbox(
     // Toolchains were already detected and installed by `ensure_toolchains`
     // before the build UI started, so only the libraries are handled here.
     for e in entries {
-        install_entry(progress, store, environment, &lang_sandbox, &def, e)?;
+        install_entry(progress, store, root, environment, &lang_sandbox, &def, e)?;
     }
     Ok(())
 }
@@ -52,6 +53,7 @@ pub(crate) fn install_language_sandbox(
 pub(crate) fn install_entry(
     progress: &rho_ui::Progress,
     store: &EnvironmentStore,
+    root: &Path,
     environment: &str,
     sandbox: &Path,
     def: &LanguageDef,
@@ -59,6 +61,32 @@ pub(crate) fn install_entry(
 ) -> Result<(), String> {
     let lib = &entry.library;
     let lang = &entry.language;
+
+    // A plugin project can ship its guest crate in the project itself (for
+    // example `guest/Cargo.toml`). rho copies that crate into the language
+    // sandbox, so the project needs no install command and no helper script.
+    if entry.command.is_none() {
+        if let Some(crate_dir) = local_guest_crate(root, lib) {
+            let signature = local_guest_signature(&crate_dir)?;
+            if store.is_installed(environment, lib, Some(&signature)) {
+                progress.log(format!(
+                    "using local guest {}@{} from global environment",
+                    lib, lang
+                ));
+                return Ok(());
+            }
+            copy_local_guest(&crate_dir, sandbox)?;
+            store.mark_installed(environment, lib, Some(&signature))?;
+            progress.log(format!(
+                "installed {}@{} from local guest {}",
+                lib,
+                lang,
+                crate_dir.display()
+            ));
+            return Ok(());
+        }
+    }
+
     let automatic_install = def.install_command(lib, sandbox);
 
     // The recorded command is the installation signature. If the registry's
@@ -143,6 +171,140 @@ pub(crate) fn install_entry(
         lang,
         sandbox.display()
     ));
+    Ok(())
+}
+
+/// Package name declared in a Cargo.toml (`name = "..."` under `[package]`).
+fn cargo_package_name(text: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name") {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim();
+                if let Some(value) = rest.strip_prefix('\"') {
+                    if let Some(end) = value.find('\"') {
+                        return Some(value[..end].to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn normalized_crate_name(name: &str) -> String {
+    name.replace('-', "_").to_ascii_lowercase()
+}
+
+/// Find a crate shipped in the project whose package name matches `library`.
+/// `guest/` is the conventional location; any directory directly under the
+/// project root is accepted.
+fn local_guest_crate(root: &Path, library: &str) -> Option<PathBuf> {
+    let wanted = normalized_crate_name(library);
+    let mut candidates = Vec::new();
+    let guest = root.join("guest");
+    if guest.join("Cargo.toml").is_file() {
+        candidates.push(guest);
+    }
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join("Cargo.toml").is_file() && !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+    }
+    candidates.sort();
+    candidates.into_iter().find(|dir| {
+        fs::read_to_string(dir.join("Cargo.toml"))
+            .ok()
+            .and_then(|text| cargo_package_name(&text))
+            .is_some_and(|name| normalized_crate_name(&name) == wanted)
+    })
+}
+
+/// Relative files of a project-local guest crate, skipping build output and
+/// version-control metadata so the signature covers only source inputs.
+fn local_guest_files(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if name == "target" || name == ".git" {
+                    continue;
+                }
+                pending.push(path);
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(dir)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| path.to_string_lossy().to_string());
+                files.push((rel, path));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+fn local_guest_signature(dir: &Path) -> Result<String, String> {
+    let files = local_guest_files(dir);
+    if files.is_empty() {
+        return Err(format!("local guest {} has no files", dir.display()));
+    }
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    for (rel, path) in &files {
+        let mut part = rel.as_bytes().to_vec();
+        part.push(0);
+        part.extend_from_slice(
+            &fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?,
+        );
+        parts.push(part);
+    }
+    let slices: Vec<&[u8]> = parts.iter().map(|part| part.as_slice()).collect();
+    let digest = sha256_of_parts(&slices)?;
+    Ok(format!("local-guest:{digest}"))
+}
+
+fn copy_local_guest(dir: &Path, sandbox: &Path) -> Result<(), String> {
+    fs::create_dir_all(sandbox)
+        .map_err(|e| format!("cannot create {}: {}", sandbox.display(), e))?;
+    // Replace the crate files recorded by an earlier build; leave shared
+    // toolchain and cargo cache directories alone.
+    for name in ["Cargo.toml", "Cargo.lock", "build.rs"] {
+        let path = sandbox.join(name);
+        if path.is_file() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    let src = sandbox.join("src");
+    if src.is_dir() {
+        let _ = fs::remove_dir_all(&src);
+    }
+    for (rel, path) in local_guest_files(dir) {
+        let target = sandbox.join(&rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+        }
+        fs::copy(&path, &target)
+            .map_err(|e| format!("cannot copy {} to {}: {}", path.display(), target.display(), e))?;
+    }
     Ok(())
 }
 

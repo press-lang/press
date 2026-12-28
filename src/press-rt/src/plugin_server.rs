@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::ptr;
 
 use crate::sys::c_str;
-use crate::value::{error_value, press_val};
+use crate::value::{error_value, payload_of, press_val, tag_of, TAG_STR};
 use crate::wire::{
     Buf, Cursor, MAX_FRAME, M_CALL, M_CALLBACK, M_CALLBACK_RESULT, M_HELLO, M_HELLO_REPLY, M_RESULT,
     M_SHUTDOWN, PROTOCOL_VERSION,
@@ -266,6 +266,21 @@ pub unsafe extern "C" fn press_plugin_host_callback(name: *const c_char) -> pres
             _ => return error_value("unexpected message from the host during a callback"),
         }
     }
+}
+
+/// Press builtin `host_callback(name)`: call a zero-argument Press function in
+/// the host program by name while the plugin serves `run`. `value` must be a
+/// string `press_val`; any other value is an error, never a bad pointer.
+#[no_mangle]
+pub unsafe extern "C" fn press_plugin_host_callback_value(value: press_val) -> press_val {
+    if tag_of(value) != TAG_STR {
+        return error_value("host_callback: expected a string function name");
+    }
+    let p = payload_of(value) as *const c_char;
+    if p.is_null() {
+        return error_value("host_callback: empty function name");
+    }
+    unsafe { press_plugin_host_callback(p) }
 }
 
 /// Serve protocol version 1 until SHUTDOWN or EOF. Returns the process exit

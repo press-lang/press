@@ -74,6 +74,16 @@ pub(super) fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String>
         let entry = entry.map_err(|e| format!("dir entry error: {}", e))?;
         let path = entry.path();
         if path.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // Hidden/tool/build directories and nested projects (a directory
+            // with its own rho.list) are not part of this project's sources.
+            if name.starts_with('.') || name == "target" || name == "node_modules" {
+                continue;
+            }
+            if path.join("rho.list").is_file() {
+                continue;
+            }
             walk_dir(&path, out)?;
         } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             if name.ends_with(".pressl") {

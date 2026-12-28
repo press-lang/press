@@ -510,6 +510,61 @@ pub unsafe extern "C" fn press_guest_press_string(
     encode(TAG_STR, out as u64)
 }
 
+/// `press_string_len(value) -> i32`: byte length of a string `press_val`
+/// (0 for a non-string, a null payload, or an empty string).
+///
+/// # Safety
+/// Called from lowered guest code with any `press_val` bit pattern.
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_press_string_len(_base: *const u8, value: u64) -> i32 {
+    if tag_of(value) != TAG_STR {
+        return 0;
+    }
+    let p = payload_of(value) as *const u8;
+    if p.is_null() {
+        return 0;
+    }
+    let mut len = 0usize;
+    while *p.add(len) != 0 {
+        len += 1;
+    }
+    len.min(i32::MAX as usize) as i32
+}
+
+/// `press_string_read(value, ptr, cap) -> i32`: copy up to `cap` bytes of a
+/// string `press_val` into guest memory at `ptr`; returns the bytes copied, or
+/// -1 when `value` is not a string with a payload.
+///
+/// # Safety
+/// `ptr` must point to `cap` writable guest bytes (after translation).
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_press_string_read(
+    _base: *const u8,
+    value: u64,
+    out: *mut u8,
+    cap: u32,
+) -> i32 {
+    if tag_of(value) != TAG_STR {
+        return -1;
+    }
+    let p = payload_of(value) as *const u8;
+    if p.is_null() {
+        return -1;
+    }
+    if out.is_null() {
+        return 0;
+    }
+    let mut len = 0usize;
+    while *p.add(len) != 0 {
+        len += 1;
+    }
+    let n = len.min(cap as usize);
+    if n > 0 {
+        std::ptr::copy_nonoverlapping(p, out, n);
+    }
+    n as i32
+}
+
 /// `press_array(len) -> value`: allocate a Press array block of `len`
 /// elements initialised to null.
 ///

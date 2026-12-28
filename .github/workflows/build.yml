@@ -48,14 +48,19 @@ jobs:
           key: cargo-build-Linux-${{ hashFiles('Cargo.lock') }}
 
       - name: Build release binaries
-        run: cargo build --release --quiet 2>&1
+        run: |
+          cargo build --release --quiet 2>&1
+          cargo build --release --quiet -p press-window 2>&1
 
       - name: Verify binaries (Linux)
         run: |
-          ls -la target/release/presslang target/release/rho
+          ls -la target/release/presslang target/release/rho \
+            target/release/press_wasm_compiler target/release/wasm_frontend_default \
+            target/release/press-window
           readelf -S target/release/presslang | grep -q '\.debug_info'
           readelf -S target/release/rho | grep -q '\.debug_info'
           target/release/presslang --help 2>&1 || true
+          target/release/press_wasm_compiler --version
           echo "---"
           printf 'def (f(x))(x)\nf(2)\n' | target/release/presslang 2>&1
 
@@ -66,6 +71,9 @@ jobs:
           path: |
             target/release/presslang
             target/release/rho
+            target/release/press_wasm_compiler
+            target/release/wasm_frontend_default
+            target/release/press-window
           retention-days: 7
 
   package-deb:
@@ -83,7 +91,7 @@ jobs:
           path: binaries
 
       - name: Make binaries executable
-        run: chmod +x binaries/presslang binaries/rho
+        run: chmod +x binaries/presslang binaries/rho binaries/press_wasm_compiler binaries/wasm_frontend_default binaries/press-window
 
       # A tag such as `v0.1.0` names the package version; dpkg does not accept
       # the leading `v`, so strip it. A manual run has no tag and gets the
@@ -105,9 +113,12 @@ jobs:
         run: |
           dpkg-deb --info presslang.deb
           dpkg-deb --contents presslang.deb
-          # The package must contain both binaries at their final paths.
+          # The package must contain all five binaries at their final paths.
           dpkg-deb --contents presslang.deb | grep -q '\./usr/bin/presslang$'
           dpkg-deb --contents presslang.deb | grep -q '\./usr/bin/rho$'
+          dpkg-deb --contents presslang.deb | grep -q '\./usr/bin/press_wasm_compiler$'
+          dpkg-deb --contents presslang.deb | grep -q '\./usr/bin/wasm_frontend_default$'
+          dpkg-deb --contents presslang.deb | grep -q '\./usr/bin/press-window$'
 
       - name: Upload .deb package
         uses: actions/upload-artifact@v4
@@ -143,7 +154,9 @@ jobs:
           key: cargo-build-fedora-${{ hashFiles('Cargo.lock') }}
 
       - name: Build release binaries
-        run: cargo build --release --quiet --features llvm-force-dynamic
+        run: |
+          cargo build --release --quiet --features llvm-force-dynamic
+          cargo build --release --quiet -p press-window
 
       - name: Determine package version
         id: version
@@ -166,6 +179,9 @@ jobs:
           rpm -qlp presslang.rpm
           rpm -qlp presslang.rpm | grep -q '/usr/bin/presslang$'
           rpm -qlp presslang.rpm | grep -q '/usr/bin/rho$'
+          rpm -qlp presslang.rpm | grep -q '/usr/bin/press_wasm_compiler$'
+          rpm -qlp presslang.rpm | grep -q '/usr/bin/wasm_frontend_default$'
+          rpm -qlp presslang.rpm | grep -q '/usr/bin/press-window$'
 
       - name: Upload .rpm package
         uses: actions/upload-artifact@v4
@@ -201,7 +217,9 @@ jobs:
           key: cargo-build-arch-${{ hashFiles('Cargo.lock') }}
 
       - name: Build release binaries
-        run: cargo build --release --quiet --features llvm-force-dynamic
+        run: |
+          cargo build --release --quiet --features llvm-force-dynamic
+          cargo build --release --quiet -p press-window
 
       - name: Determine package version
         id: version
@@ -224,6 +242,9 @@ jobs:
           pacman -Qlp presslang.pkg.tar.zst
           pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/bin/presslang'
           pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/bin/rho'
+          pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/bin/press_wasm_compiler'
+          pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/bin/wasm_frontend_default'
+          pacman -Qlp presslang.pkg.tar.zst | grep -q 'usr/bin/press-window'
 
       - name: Upload Arch package
         uses: actions/upload-artifact@v4

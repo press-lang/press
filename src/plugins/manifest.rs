@@ -40,44 +40,29 @@ pub fn embed_manifest(path: &Path, manifest: &PluginManifest) -> Result<(), Stri
 }
 
 /// Read the manifest embedded in a `.Rhoplugin` binary.
+///
+/// The manifest footer is normally at the end of the file, but a plugin-build
+/// executable can have the `press-window` host appended after it. Search
+/// backwards for the magic so the manifest is found in either layout.
 pub fn read_embedded_manifest(path: &Path) -> Result<PluginManifest, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file =
-        fs::File::open(path).map_err(|e| format!("failed to read {}: {e}", display(path)))?;
-    let total = file
-        .metadata()
-        .map_err(|e| format!("failed to read {}: {e}", display(path)))?
-        .len();
-    let footer_len = 8 + EMBEDDED_MANIFEST_MAGIC.len() as u64;
-    if total < footer_len {
-        return Err(format!(
-            "{} is not a valid {} file (too small for an embedded manifest)",
-            display(path),
-            PLUGIN_EXTENSION.trim_start_matches('.')
-        ));
-    }
-    file.seek(SeekFrom::End(-(footer_len as i64)))
-        .map_err(|e| format!("failed to read {}: {e}", display(path)))?;
-    let mut footer = [0u8; 18];
-    file.read_exact(&mut footer)
-        .map_err(|e| format!("failed to read {}: {e}", display(path)))?;
-    if &footer[8..] != EMBEDDED_MANIFEST_MAGIC {
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read {}: {e}", display(path)))?;
+    let magic = EMBEDDED_MANIFEST_MAGIC;
+    let Some(pos) = bytes.windows(magic.len()).rposition(|w| w == magic) else {
         return Err(format!(
             "{} has no embedded plugin manifest; rebuild it with `rho build`",
             display(path)
         ));
-    }
-    let json_len = u64::from_le_bytes(footer[..8].try_into().expect("8 bytes"));
-    if json_len == 0 || json_len > total - footer_len {
+    };
+    if pos < 8 {
         return Err(format!("{} has a corrupt embedded manifest", display(path)));
     }
-    let json_start = total - footer_len - json_len;
-    file.seek(SeekFrom::Start(json_start))
-        .map_err(|e| format!("failed to read {}: {e}", display(path)))?;
-    let mut json = vec![0u8; json_len as usize];
-    file.read_exact(&mut json)
-        .map_err(|e| format!("failed to read {}: {e}", display(path)))?;
-    let text = String::from_utf8(json)
+    let json_len = u64::from_le_bytes(bytes[pos - 8..pos].try_into().expect("8 bytes"));
+    if json_len == 0 || json_len > (pos - 8) as u64 {
+        return Err(format!("{} has a corrupt embedded manifest", display(path)));
+    }
+    let json_start = pos - 8 - json_len as usize;
+    let text = String::from_utf8(bytes[json_start..pos - 8].to_vec())
         .map_err(|e| format!("{} has a non-UTF-8 embedded manifest: {e}", display(path)))?;
     PluginManifest::parse(&text, path)
 }

@@ -48,15 +48,16 @@ done
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/usr/bin"
-install -m755 "$bin_dir/presslang" "$stage/usr/bin/presslang"
-install -m755 "$bin_dir/rho" "$stage/usr/bin/rho"
+for bin in presslang rho press_wasm_compiler wasm_frontend_default press-window; do
+    install -m755 "$bin_dir/$bin" "$stage/usr/bin/$bin"
+done
 size=$(du -sb "$stage/usr" | cut -f1)
 
 cat > "$stage/.PKGINFO" <<EOF
 pkgname = presslang
 pkgbase = presslang
 pkgver = ${pkgver}-1
-pkgdesc = Press language compiler and rho tool
+pkgdesc = Press language compiler, rho tool, WASM compiler tools and press-window host
 url = https://github.com/jason/press
 builddate = $(date +%s)
 packager = Press Maintainers
