@@ -130,11 +130,7 @@ press itself is MIT — see `../LICENSE` (not duplicated here).
 - Nested crates (`src/press-rt/`) have their own Cargo.lock files and
   are not part of the root lock above; the old Rust shim crates under
   `src/backends/` were deleted and are documented in
-  `docs/dependency-licence-review.md`. The sibling `pressUI/`
-  plugin repo carries its own `license/` tree (generated from its
-  own lock by its own `license/tools/generate_licenses.py`); it is a
-  separate repo checkout, not part of this one. (The deprecated
-  nested `pressui/` crate was deleted in rev 16.)
+  `docs/dependency-licence-review.md`.
 - Build tools invoked by `rho build` (language package managers and
   `ld.lld`) are external programs, not linked libraries; their
   licences govern those tools, not binaries press produces (other

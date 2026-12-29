@@ -64,7 +64,7 @@ update(x = add(1, 2))
 - Native arrays and objects, mandatory automatic reference counting (ARC) with cycle collection, `tidy()`/`gc()`, `try`, and `spawn`/`join`.
 - `steal()` and `use()` for libraries from C, C++, C#, Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript and WebAssembly. `steal(*AUTO*)` infers modules from calls.
 - Compiling each library from any ecosystem to WASM at build time. C and Rust compile through clang and cargo; JavaScript, TypeScript, Lua, Ruby, Python, PHP, Go and Swift run their real language runtimes in the guest; Java and Kotlin compile through TeaVM 0.10.0; C# publishes through .NET 10 WASI/Mono. Native C/C++ extensions compile for wasm32-wasi for Python, PHP, JavaScript, Lua and Ruby. `contref`/component-model binaries are rejected with named validate errors. See `FULL-WASM-LLVM-INTEGRATION-PLAN.md`.
-- Plugins with the `@tag` call form, plus the pressUI UI plugin. Set `"plugins": true` in `rho.list` and run `rho build` to build a single installable `*.Rhoplugin` binary with its manifest and `press-window` host embedded.
+- Plugins with the `@tag` call form. Set `"plugins": true` in `rho.list` and run `rho build` to build a single installable `*.Rhoplugin` binary with its manifest and `press-window` host embedded.
 - Graphics windows through the `press:window` guest import module and the `press-window` host. [`examples/egui_demo`](examples/egui_demo) draws an egui window with a changing-colour "test passed" label; [`examples/window_demo`](examples/window_demo) is a minimal guest.
 - A REPL interpreter (`presslang`) and agent tooling (`rho code`, `rho --agent`).
 
@@ -89,7 +89,7 @@ Read a wiki page from the terminal with `rho wiki <page>` (for example `rho wiki
 
 ## Ecosystem
 
-press has two sibling repositories: `press` (compiler, `rho`, `presslang`) and `pressUI` (UI plugin). Plugins are written in Press itself: set `"plugins": true` in `rho.list` and run `rho build` to write one `.Rhoplugin` file with the manifest and `press-window` host embedded. The interactive Manage view in `rho` installs and removes them. Dependency licence texts live in `license/`.
+press is one repository: the compiler, `rho`, `presslang`, and the `press-window` host. Plugins are written in Press itself: set `"plugins": true` in `rho.list` and run `rho build` to write one `.Rhoplugin` file with the manifest and `press-window` host embedded. The interactive Manage view in `rho` installs and removes them. Dependency licence texts live in `license/`.
 
 ## License
 

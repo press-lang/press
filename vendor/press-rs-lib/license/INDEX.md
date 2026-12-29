@@ -20,7 +20,7 @@ they are not the author's own file (holder is in crate metadata).
 
 ## Not included (sibling repos / separate locks)
 
-- Consumers that depend on `press-plugin` (e.g. `pressUI/`) carry their
+- Consumers that depend on `press-plugin` (e.g. plugin projects) carry their
   own license/ collections including it as a path dependency.
 - The `press` compiler repo and `press-test` suite likewise carry their
   own collections; see their license/README.md files.

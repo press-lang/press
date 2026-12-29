@@ -78,8 +78,8 @@ symbol in the aggregate shim descriptor.
 ## Host callbacks
 
 A plugin export can ask the host Press program to run a zero-argument
-function while the call is in flight with the `host_callback(name)` builtin
-(the pressUI `run("view")` frame loop uses this). The function must be a
+function while the call is in flight with the `host_callback(name)` builtin.
+The function must be a
 top-level Press `def` with no arguments; the host runs it and returns its
 value to the plugin. A callback call may start nested plugin calls, and the
 plugin must service them.

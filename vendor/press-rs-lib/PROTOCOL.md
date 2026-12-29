@@ -4,7 +4,7 @@ A plugin is an executable that owns one **tag** and exports a set of
 **functions**. Press code calls them with the existing syntax:
 
 ```press
-button("go", "Go", 20, 30)@pressUI
+greet("world")@hello
 ```
 
 The part after `@` is the tag. Rho installs the executable under the rho root
@@ -27,12 +27,11 @@ and copies it next to the installed executable.
 {
   "manifest_version": 1,
   "protocol": 1,
-  "tag": "pressUI",
+  "tag": "hello",
   "version": "0.1.0",
-  "executable": "bin/pressui-plugin.Rhoplugin",
+  "executable": "bin/hello-plugin.Rhoplugin",
   "functions": [
-    { "name": "button", "timeout": "default" },
-    { "name": "run", "timeout": "none" }
+    { "name": "greet", "timeout": "default" }
   ]
 }
 ```
@@ -41,7 +40,7 @@ and copies it next to the installed executable.
 - `timeout`: `"default"` applies the host idle timeout. `"none"` disables it, for
   functions that block for a long time such as an event loop.
 - Tags match `[A-Za-z][A-Za-z0-9_]{0,63}`. Tags are compared
-  case-insensitively, so `@pressUI` and `@pressui` are the same plugin.
+  case-insensitively, so `@hello` and `@Hello` are the same plugin.
 - A tag must not equal an ecosystem key or alias (`python`, `node`, ...), a
   shim language name, another installed plugin's tag (case-insensitive), or a
   reserved word: `press`, `rho`, `shim`, `shims`, `plugin`, `plugins`, `steal`,
@@ -138,7 +137,7 @@ A project tracks plugin dependencies in `press-plugins.json` at its root:
 ```json
 {
   "plugins": {
-    "pressUI": { "version": "0.1.0", "sha256": "<hex>", "source": "../pressUI" }
+    "hello": { "version": "0.1.0", "sha256": "<hex>", "source": "optional note" }
   }
 }
 ```

@@ -17,9 +17,7 @@ Scope (root package `press`, i.e. press/Cargo.lock):
 press's own licence stays at press/LICENSE (MIT) and is referenced, not
 duplicated. The nested crate under src/press-rt and the old backend crates
 src/press-rt each carry their own Cargo.lock and are NOT part of the root
-lock — they are flagged in INDEX.md, not collected here. (The deprecated
-nested pressui/ crate was deleted in rev 16; pressUI's canonical plugin
-repo carries its own license/ tree.)
+lock — they are flagged in INDEX.md, not collected here.
 
 Sources per crate, in order:
   1. local cargo registry src cache (~/.cargo/registry/src/*/<crate>-<ver>),
@@ -461,11 +459,7 @@ def main(argv: list[str]) -> int:
         "- Nested crates (`src/press-rt/`) have their own Cargo.lock files and\n"
         "  are not part of the root lock above; the old Rust shim crates under\n"
         "  `src/backends/` were deleted and are documented in\n"
-        "  `docs/dependency-licence-review.md`. The sibling `pressUI/`\n"
-        "  plugin repo carries its own `license/` tree (generated from its\n"
-        "  own lock by its own `license/tools/generate_licenses.py`); it is a\n"
-        "  separate repo checkout, not part of this one. (The deprecated\n"
-        "  nested `pressui/` crate was deleted in rev 16.)\n"
+        "  `docs/dependency-licence-review.md`.\n"
         "- Build tools invoked by `rho build` (language package managers and\n"
         "  `ld.lld`) are external programs, not linked libraries; their\n"
         "  licences govern those tools, not binaries press produces (other\n"

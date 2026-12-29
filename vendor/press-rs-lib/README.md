@@ -38,7 +38,7 @@ messages `HELLO`/`CALL`/`CALLBACK_RESULT`/`SHUTDOWN` (host→plugin) and
 `HELLO_REPLY`/`RESULT`/`CALLBACK` (plugin→host). Values are
 null/bool/`f64`/string/error only — arrays, foreign handles and cells are
 not representable in v1 and the host errors before calling. Callbacks are
-zero-argument named press functions (the `view` pattern pressUI uses).
+zero-argument named press functions.
 Idle timeout 10 s default (`PRESS_PLUGIN_TIMEOUT_MS`), reset on any frame;
 `Timeout::None` disables it for event loops. Details, manifest validation,
 tag rules, pinning (`press-plugins.json`) and the install trust model are
@@ -64,7 +64,6 @@ cargo test
 
 - [press](https://github.com/press-lang/press) — compiler + `rho` (host side:
   `src/plugins.rs`, pinning, `runtime/press_plugin_host.c`)
-- [pressUI](https://github.com/press-lang/pressUI) — the reference plugin
 - [press-test](https://github.com/press-lang/press-test) — end-to-end suite
   (`plugin_test` on the press side installs the `hello_plugin` example)
 

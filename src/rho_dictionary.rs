@@ -162,7 +162,7 @@ A plugin owns one tag and exports functions. Call a plugin function with the
 tag after the call:
 
 ```
-button("go", "Go", 20, 30)@pressUI
+greet("world")@hello
 ```
 
 - The tag after `@` must be an installed plugin tag or a language key.
