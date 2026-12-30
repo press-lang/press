@@ -30,10 +30,10 @@ fn main() {
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         match rho_ui::run_menu() {
             Ok(Some(argv)) => {
-                if argv.first().map(String::as_str) == Some("manage") {
-                    cmd_manage();
-                } else {
-                    dispatch(&argv);
+                match argv.first().map(String::as_str) {
+                    Some("manage") => cmd_manage(),
+                    Some("update") => cmd_update(),
+                    _ => dispatch(&argv),
                 }
             }
             Ok(None) => {}
@@ -111,7 +111,7 @@ fn print_usage() {
     println!("                      `rho wiki --list` lists all page names. Page names match");
     println!("                      without regard to case, spaces or dashes.");
     println!("  rho help            Show this guide");
-    println!("  rho                 (in a terminal) Choose init, build, code, manage, or help from a menu");
+    println!("  rho                 (in a terminal) Choose init, build, code, manage, update, or help from a menu");
     println!("                      Plugins and language environments are managed only from the");
     println!("                      interactive menu; there is no `rho manage` command.");
     println!();
@@ -123,6 +123,8 @@ fn print_usage() {
 
 #[path = "rho/agent.rs"]
 mod agent;
+#[path = "rho/update.rs"]
+mod update;
 #[path = "rho/build/mod.rs"]
 mod build;
 #[path = "rho/code.rs"]
@@ -137,6 +139,7 @@ mod toolchains;
 mod wiki;
 
 use agent::*;
+use update::*;
 use build::*;
 use code::*;
 use manage::*;

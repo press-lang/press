@@ -663,6 +663,24 @@ pub(super) fn command_exists(bin: &str) -> bool {
     }
 }
 
+/// Verify the system (sudo) password up front, so the following privileged
+/// step does not stall on a prompt. `action` names the operation in the error.
+pub(super) fn require_system_password(action: &str) -> Result<(), String> {
+    if is_root() {
+        return Ok(());
+    }
+    let status = Command::new("sudo")
+        .arg("-v")
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        _ => Err(format!("`{action}` requires the system password")),
+    }
+}
+
 pub(super) fn is_root() -> bool {
     #[cfg(windows)]
     {

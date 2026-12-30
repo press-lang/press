@@ -9,7 +9,7 @@ pub(super) struct MenuCommand {
     description: &'static str,
 }
 
-pub(super) const COMMANDS: [MenuCommand; 6] = [
+pub(super) const COMMANDS: [MenuCommand; 7] = [
     MenuCommand {
         name: "init",
         arg: None,
@@ -29,6 +29,11 @@ pub(super) const COMMANDS: [MenuCommand; 6] = [
         name: "manage",
         arg: None,
         description: "Manage plugins and language environments",
+    },
+    MenuCommand {
+        name: "update",
+        arg: None,
+        description: "Check for a new press release and install it (needs password)",
     },
     MenuCommand {
         name: "help",
@@ -83,11 +88,21 @@ pub(super) struct Menu {
     search: Option<ProjectSearch>,
     /// Command to run after the search picks a project.
     search_command: Option<String>,
+    /// Latest release tag when a newer press release is available.
+    update: Option<String>,
+    /// Background release check, filled in when GitHub answers.
+    update_rx: Receiver<Option<crate::update::ReleaseInfo>>,
+    /// True once the background release check has answered.
+    update_checked: bool,
 }
 
 pub(super) fn menu_loop(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec<String>>> {
     let mut commands = ListState::default();
     commands.select(Some(0));
+    let (update_tx, update_rx) = channel();
+    std::thread::spawn(move || {
+        let _ = update_tx.send(crate::update::check_for_update());
+    });
     let mut menu = Menu {
         commands,
         project: std::env::current_dir()?,
@@ -95,11 +110,27 @@ pub(super) fn menu_loop(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec
         input: None,
         search: None,
         search_command: None,
+        update: None,
+        update_rx,
+        update_checked: false,
     };
 
     loop {
+        if !menu.update_checked {
+            match menu.update_rx.try_recv() {
+                Ok(found) => {
+                    menu.update = found.map(|release| release.tag);
+                    menu.update_checked = true;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => menu.update_checked = true,
+            }
+        }
         terminal.draw(|frame| draw(frame, &mut menu))?;
 
+        if !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
         let Event::Key(key) = event::read()? else {
             continue;
         };
@@ -381,6 +412,7 @@ pub(super) fn draw(frame: &mut Frame, menu: &mut Menu) {
             &menu.project,
             &menu.home,
             menu.input.as_deref(),
+            menu.update.as_deref(),
         );
     }
 }
@@ -398,6 +430,7 @@ pub(super) fn draw_menu(
     project: &Path,
     home: &Path,
     input: Option<&str>,
+    update: Option<&str>,
 ) {
     let [header, list_area, footer] = Layout::vertical([
         Constraint::Length(3),
@@ -429,8 +462,22 @@ pub(super) fn draw_menu(
                 format!("{:<12}", c.arg.unwrap_or_default()),
                 Style::new().fg(Color::Cyan),
             ));
+            let has_update = c.name == "update" && update.is_some();
+            if has_update {
+                spans.push(Span::styled(
+                    "● ",
+                    Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                spans.push(Span::raw("  "));
+            }
+            let description = if has_update {
+                format!("New release {} is available - install it", update.unwrap_or_default())
+            } else {
+                c.description.to_string()
+            };
             spans.push(Span::styled(
-                c.description,
+                description,
                 Style::new().add_modifier(Modifier::DIM),
             ));
             ListItem::new(Line::from(spans))
