@@ -62,7 +62,7 @@ update(x = add(1, 2))
 ## What press provides
 
 - In-process LLVM 21 optimization and object emission, with direct `ld.lld` linking; no C compiler driver is required.
-- Native arrays and objects, mandatory automatic reference counting (ARC) with cycle collection, `tidy()`/`gc()`, `try`, and `spawn`/`join`.
+- Native arrays and objects, mandatory automatic reference counting (ARC) with cycle collection, `tidy()`, `try`, and `spawn`/`join`.
 - A standard library with math builtins (`sqrt`, `abs`, `floor`, `ceil`, `min`, `max`) and string builtins (`str_concat`, `str_upper`, `str_lower`, `str_trim`, `str_contains`, `str_starts`, `str_ends`, `str_substr`).
 - `steal()` and `use()` for libraries from C, C++, C#, Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript and WebAssembly. `steal(@language)` includes only the language's builtins; `steal(library @ language)` includes that library as well.
 - Compiling each library from any ecosystem to WASM at build time. C and Rust compile through clang and cargo; JavaScript, TypeScript, Lua, Ruby, Python, PHP, Go and Swift run their real language runtimes in the guest; Java and Kotlin compile through TeaVM 0.10.0; C# publishes through .NET 10 WASI/Mono. Native C/C++ extensions compile for wasm32-wasi for Python, PHP, JavaScript, Lua and Ruby. `contref`/component-model binaries are rejected with named validate errors. See `FULL-WASM-LLVM-INTEGRATION-PLAN.md`.

@@ -17,7 +17,7 @@ impl<'ctx> Codegen<'ctx> {
         if matches!(name, "spawn" | "join") {
             return self.compile_thread_builtin(name, args);
         }
-        if matches!(name, "tidy" | "gc") {
+        if name == "tidy" {
             return self.compile_tidy_builtin(args);
         }
         if name == "host_callback" {

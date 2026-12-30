@@ -70,7 +70,7 @@ const HEADER_OFFSET: usize = (std::mem::size_of::<Header>() + 15) & !15;
 
 /// Block registry for automatic cycle reclamation (§20.6). Every ARC block
 /// is recorded here on allocation and removed on free. The collector runs
-/// by itself from the allocation path (no user-visible `gc()`), using trial
+/// by itself from the allocation path (no user-visible collection call), using trial
 /// deletion: blocks whose strong count equals the number of references
 /// they receive from other tracked blocks have no external root and are a
 /// reference cycle (or feed one), so they are freed together.

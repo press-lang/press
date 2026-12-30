@@ -27,14 +27,13 @@ pub struct AgentOption {
 
 /// Descriptions of the native builtins, keyed by name. Must cover every name
 /// in `press::resolve::builtin_names()`; the unit test checks that.
-const BUILTIN_DOCS: [(&str, &str); 31] = [
+const BUILTIN_DOCS: [(&str, &str); 30] = [
     ("arr", "`arr(n)` — allocate an array of `n` zero-filled slots."),
     ("len", "`len(a)` — number of slots in an array or entries in an object."),
     ("get", "`get(a, i)` — slot `i` of an array, or the string key `i` of an object (null if missing)."),
     ("set", "`set(a, i, v)` — store `v` at slot `i` of an array or key `i` of an object; returns it."),
     ("free", "`free(a)` — release an array or object early."),
     ("tidy", "`tidy()` — run one manual non-recursive mark-and-sweep pass and return null."),
-    ("gc", "`gc()` — run one manual non-recursive mark-and-sweep pass and return null (same as `tidy()`)."),
     ("band", "`band(a, b)` — integer bitwise AND (numbers truncate to i64)."),
     ("bor", "`bor(a, b)` — integer bitwise OR."),
     ("bxor", "`bxor(a, b)` — integer bitwise XOR."),
@@ -137,7 +136,7 @@ add(1, 2)
 - `return(expr)` returns from a function early.
 - `try(body)(handler)` evaluates `handler` when `body` produces an error value;
   `handler` receives the error message as `err`.
-- `tidy()` and `gc()` run one manual mark-and-sweep pass and return null.
+- `tidy()` runs one manual mark-and-sweep pass and returns null.
 
 ## Arrays
 

@@ -345,7 +345,7 @@ impl Interp {
                 if matches!(n.as_str(), "arr" | "len" | "get" | "set" | "free") {
                     return self.eval_array_builtin(n, args);
                 }
-                if matches!(n.as_str(), "tidy" | "gc") {
+                if n == "tidy" {
                     return self.eval_gc_builtin(args);
                 }
                 if matches!(
@@ -639,7 +639,7 @@ impl Interp {
     /// exactly one such pass and returns Null.
     fn eval_gc_builtin(&mut self, args: &[Expr]) -> Result<Value, String> {
         if !args.is_empty() {
-            return Err("tidy()/gc() takes no arguments".to_string());
+            return Err("tidy() takes no arguments".to_string());
         }
         let mut roots: Vec<Value> = self.env.variables.values().cloned().collect();
         roots.extend(self.roots.iter().cloned());

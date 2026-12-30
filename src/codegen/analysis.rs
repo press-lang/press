@@ -324,11 +324,8 @@ impl Analysis {
         let uses_free =
             fn_defs.iter().any(|(_, _, b)| calls_named(b, "free"))
                 || body_lines.iter().any(|e| calls_named(e, "free"));
-        let uses_tidy = fn_defs.iter().any(|(_, _, b)| {
-            calls_named(b, "tidy") || calls_named(b, "gc")
-        }) || body_lines
-            .iter()
-            .any(|e| calls_named(e, "tidy") || calls_named(e, "gc"));
+        let uses_tidy = fn_defs.iter().any(|(_, _, b)| calls_named(b, "tidy"))
+            || body_lines.iter().any(|e| calls_named(e, "tidy"));
         let arc_atomic = !spawn_targets.is_empty();
         Ok(Analysis {
             spawn_targets,
@@ -387,7 +384,7 @@ pub(crate) fn infer_kind(
         }
         Expr::FunctionCall(name, _) => match name.as_str() {
             "len" => ReprKind::Num,
-            "arr" | "get" | "set" | "free" | "tidy" | "gc" | "spawn" | "join" | "host_callback" => {
+            "arr" | "get" | "set" | "free" | "tidy" | "spawn" | "join" | "host_callback" => {
                 ReprKind::Boxed
             }
             _ => function_returns.get(name).copied().unwrap_or(ReprKind::Num),
@@ -467,7 +464,6 @@ fn visit_calls(
                     | "set"
                     | "free"
                     | "tidy"
-                    | "gc"
                     | "band"
                     | "bor"
                     | "bxor"

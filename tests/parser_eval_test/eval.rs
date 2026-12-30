@@ -632,14 +632,6 @@ fn test_eval_def_function_call_syntax() {
 }
 
 #[test]
-fn test_eval_gc_builtin() {
-    // `gc()` is a builtin alias for `tidy()`: one mark-and-sweep pass.
-    let mut interp = new_interp();
-    let (gc, _) = press::parse_expr("gc()", 0).expect("parse_expr failed");
-    assert_eq!(interp.eval(&gc).unwrap(), Value::Null);
-}
-
-#[test]
 fn test_eval_cycles_reclaimed_automatically() {
     let mut interp = new_interp();
     // Make one self-referential object, remember a weak handle, then drop it
