@@ -1,7 +1,7 @@
-//! Agent detection for `rho --agent` (ACP first steps). It looks for known
-//! coding agents on `PATH` and in their well-known config directories, then
-//! records the result as `agents.json` under the store root. Nothing here
-//! starts an agent or talks to one.
+//! Agent detection for `rho code` and `rho --agent`. It looks for known coding
+//! agents on `PATH` and in their well-known config directories, then records
+//! the result as `agents.json` under the store root. Nothing here starts an
+//! agent or talks to one.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -22,10 +22,8 @@ struct KnownAgent {
     config_dir: &'static str,
 }
 
-/// Coding agents that speak both MCP (Model Context Protocol) and ACP (Agent
-/// Client Protocol). Agents that support only one of the two are not listed.
-/// An agent is detected when one of its binaries is on `PATH` or its config
-/// directory exists.
+/// Known coding agents. An agent is detected when one of its binaries is on
+/// `PATH` or its config directory exists.
 const KNOWN_AGENTS: &[KnownAgent] = &[
     KnownAgent {
         id: "claude",
@@ -436,8 +434,8 @@ mod tests {
     }
 
     #[test]
-    fn known_agents_cover_mcp_and_acp_agents() {
-        // Only agents that support both MCP and ACP are listed.
+    fn known_agents_cover_expected_list() {
+        // The known agent list covers the supported coding agents.
         let ids: Vec<&str> = KNOWN_AGENTS.iter().map(|a| a.id).collect();
         for want in [
             "claude", "codex", "cursor", "cline", "gemini", "opencode", "qwen", "kilo", "kiro",
@@ -448,14 +446,14 @@ mod tests {
         ] {
             assert!(
                 ids.contains(&want),
-                "missing MCP+ACP agent `{want}` in KNOWN_AGENTS"
+                "missing agent `{want}` in KNOWN_AGENTS"
             );
         }
         assert_eq!(KNOWN_AGENTS.len(), 42);
         for unwanted in ["aider", "corust"] {
             assert!(
                 !ids.contains(&unwanted),
-                "agent `{unwanted}` does not support both MCP and ACP"
+                "agent `{unwanted}` must not be in KNOWN_AGENTS"
             );
         }
     }

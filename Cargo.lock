@@ -1465,7 +1465,6 @@ version = "0.1.0"
 dependencies = [
  "arbitrary",
  "inkwell",
- "press-plugin",
  "ratatui",
  "rayon",
  "serde",
@@ -1474,10 +1473,6 @@ dependencies = [
  "wasmparser",
  "wat",
 ]
-
-[[package]]
-name = "press-plugin"
-version = "0.1.0"
 
 [[package]]
 name = "press-window"

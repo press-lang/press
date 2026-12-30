@@ -3,9 +3,7 @@ use press::environment::EnvironmentStore;
 use press::rho_scan::collect_steals_from_text;
 use rayon::prelude::*;
 mod rho_agent;
-mod rho_bridge;
 mod rho_dictionary;
-mod rho_permissions;
 mod rho_plugin;
 mod rho_ui;
 

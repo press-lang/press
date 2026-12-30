@@ -41,8 +41,6 @@
 //! }
 //! ```
 
-pub mod acp;
-pub mod bridge;
 pub mod protocol;
 
 mod call;

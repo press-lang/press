@@ -278,9 +278,9 @@ pub fn supported_agents() -> Vec<AgentOption> {
 /// Command-line arguments that start `agent_id` with `prompt` as its initial
 /// request. `None` when the agent has no known interactive initial prompt.
 ///
-/// Only agents that support both MCP and ACP and whose command line documents
-/// an interactive prompt are listed; other known agents stay detectable by
-/// `rho --agent agents scan` but are not offered by `rho code`.
+/// Only agents whose command line documents an interactive prompt are listed;
+/// other known agents stay detectable by `rho --agent agents scan` but are
+/// not offered by `rho code`.
 pub fn agent_prompt_args(agent_id: &str, prompt: &str) -> Option<Vec<String>> {
     let pair = |flag: &str| Some(vec![flag.to_string(), prompt.to_string()]);
     let bare = || Some(vec![prompt.to_string()]);
@@ -398,7 +398,7 @@ mod tests {
             agent_prompt_args("gemini", "hi"),
             Some(vec!["-i".to_string(), "hi".to_string()])
         );
-        // Aider supports neither MCP nor ACP, so it is not a supported agent.
+        // Aider has no known interactive prompt, so it is not a supported agent.
         assert_eq!(agent_prompt_args("aider", "hi"), None);
         // opencode v2 reads a bare argument as a directory or subcommand.
         assert_eq!(
