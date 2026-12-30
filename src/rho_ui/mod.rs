@@ -18,14 +18,15 @@ use crate::rho_plugin::pin_hint;
 use press::environment::{EnvironmentStore, LanguageEnvironment};
 use press::plugins::{self, InstallPlan};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 
 mod agent_browser;
+mod confirm;
 mod environment;
 mod manage;
 mod menu;
@@ -35,6 +36,7 @@ mod progress;
 mod prompt;
 
 pub use agent_browser::*;
+pub use confirm::*;
 pub use environment::*;
 pub use manage::*;
 pub use menu::*;

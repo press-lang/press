@@ -563,7 +563,7 @@ pub fn compile_to_wasm(
     output: &Path,
     root: &Path,
 ) -> Result<Vec<u8>, String> {
-    if sandbox_is_empty(sandbox) {
+    if crate::modules::is_builtins_library(lib) || sandbox_is_empty(sandbox) {
         return Ok(minimal_module());
     }
     let canonical = match compiler_for(language) {
@@ -2493,7 +2493,7 @@ fn compile_go_with_wrapper(sandbox: &Path, toolchain: &Path) -> Result<Vec<u8>, 
 /// Pure-WASM module for an empty library: builtins, `dispatch`, and the
 /// common numeric surface (`inc`, `add`, `concat`, `print`, `raise`,
 /// `release`). No compiler is invoked for an empty library.
-fn minimal_module() -> Vec<u8> {
+pub fn minimal_module() -> Vec<u8> {
     let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 
     // types: 0 = (i64,i64)->i64, 1 = (i64)->i64, 2 = ()->(), 3 = ()->i64

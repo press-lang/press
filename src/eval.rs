@@ -354,6 +354,22 @@ impl Interp {
                 ) {
                     return self.eval_int_builtin(n, args);
                 }
+                if matches!(n.as_str(), "sqrt" | "abs" | "floor" | "ceil" | "min" | "max") {
+                    return self.eval_math_builtin(n, args);
+                }
+                if matches!(
+                    n.as_str(),
+                    "str_concat"
+                        | "str_upper"
+                        | "str_lower"
+                        | "str_trim"
+                        | "str_contains"
+                        | "str_starts"
+                        | "str_ends"
+                        | "str_substr"
+                ) {
+                    return self.eval_string_builtin(n, args);
+                }
                 if let Some(f) = self.env.functions.get(n) {
                     self.call_function(f.clone(), args)
                 } else if let Some((tag, _)) = self
@@ -414,13 +430,11 @@ impl Interp {
                 alias,
                 ..
             } => {
-                if !crate::auto_steal::is_auto_library(library)
-                    && !self.scope.steals.iter().any(|s| {
-                        s.library == *library
-                            && crate::resolve::language_key(&s.language)
-                                == crate::resolve::language_key(language)
-                    })
-                {
+                if !self.scope.steals.iter().any(|s| {
+                    s.library == *library
+                        && crate::resolve::language_key(&s.language)
+                            == crate::resolve::language_key(language)
+                }) {
                     self.scope.steals.push(crate::resolve::StealBinding {
                         library: library.clone(),
                         language: language.clone(),
@@ -857,6 +871,91 @@ impl Interp {
             _ => unreachable!(),
         };
         Ok(Value::Number(result as f64))
+    }
+
+    fn eval_math_builtin(&mut self, name: &str, args: &[Expr]) -> Result<Value, String> {
+        let arity = if matches!(name, "min" | "max") { 2 } else { 1 };
+        if args.len() != arity {
+            return Err(format!(
+                "{}() takes {} arg(s), got {}",
+                name,
+                arity,
+                args.len()
+            ));
+        }
+        let a = to_f64(&self.eval(&args[0])?);
+        let result = match name {
+            "sqrt" => a.sqrt(),
+            "abs" => a.abs(),
+            "floor" => a.floor(),
+            "ceil" => a.ceil(),
+            "min" => {
+                let b = to_f64(&self.eval(&args[1])?);
+                a.min(b)
+            }
+            "max" => {
+                let b = to_f64(&self.eval(&args[1])?);
+                a.max(b)
+            }
+            _ => unreachable!(),
+        };
+        Ok(Value::Number(result))
+    }
+
+    fn eval_string_builtin(&mut self, name: &str, args: &[Expr]) -> Result<Value, String> {
+        let want = match name {
+            "str_concat" | "str_contains" | "str_starts" | "str_ends" => 2,
+            "str_substr" => 3,
+            _ => 1,
+        };
+        if args.len() != want {
+            return Err(format!(
+                "{}() takes {} arg(s), got {}",
+                name,
+                want,
+                args.len()
+            ));
+        }
+        let first = self.eval(&args[0])?;
+        let s = match &first {
+            Value::String(s) => s.clone(),
+            _ => return Err(format!("{}() expects a string as its first argument", name)),
+        };
+        let result = match name {
+            "str_upper" => Value::String(s.to_uppercase()),
+            "str_lower" => Value::String(s.to_lowercase()),
+            "str_trim" => Value::String(s.trim().to_string()),
+            "str_concat" | "str_contains" | "str_starts" | "str_ends" => {
+                let second = self.eval(&args[1])?;
+                let t = match &second {
+                    Value::String(t) => t.clone(),
+                    _ => return Err(format!("{}() expects a string as its second argument", name)),
+                };
+                match name {
+                    "str_concat" => Value::String(format!("{s}{t}")),
+                    "str_contains" => Value::Boolean(s.contains(&t)),
+                    "str_starts" => Value::Boolean(s.starts_with(&t)),
+                    _ => Value::Boolean(s.ends_with(&t)),
+                }
+            }
+            "str_substr" => {
+                let start = to_f64(&self.eval(&args[1])?).max(0.0) as usize;
+                let len = to_f64(&self.eval(&args[2])?).max(0.0) as usize;
+                let start = start.min(s.len());
+                let end = start.saturating_add(len).min(s.len());
+                let mut a = start;
+                while a < s.len() && !s.is_char_boundary(a) {
+                    a += 1;
+                }
+                let mut b = end;
+                while b > a && !s.is_char_boundary(b) {
+                    b -= 1;
+                }
+                Value::String(s[a..b].to_string())
+            }
+            _ => unreachable!(),
+        };
+        Ok(result)
     }
 
     pub fn is_truthy(v: &Value) -> bool {

@@ -10,6 +10,51 @@ fn test_eval_number() {
 }
 
 #[test]
+fn test_eval_stdlib_math_and_string_builtins() {
+    assert_eq!(
+        eval_str("sqrt(9)"),
+        Value::Number(3.0)
+    );
+    assert_eq!(eval_str("abs(-2)"), Value::Number(2.0));
+    assert_eq!(eval_str("floor(1.7)"), Value::Number(1.0));
+    assert_eq!(eval_str("ceil(1.2)"), Value::Number(2.0));
+    assert_eq!(eval_str("min(3, 2)"), Value::Number(2.0));
+    assert_eq!(eval_str("max(3, 2)"), Value::Number(3.0));
+    assert_eq!(
+        eval_str("str_concat(\"ab\", \"cd\")"),
+        Value::String("abcd".to_string())
+    );
+    assert_eq!(
+        eval_str("str_upper(\"ab\")"),
+        Value::String("AB".to_string())
+    );
+    assert_eq!(
+        eval_str("str_lower(\"AB\")"),
+        Value::String("ab".to_string())
+    );
+    assert_eq!(
+        eval_str("str_trim(\"  hi  \")"),
+        Value::String("hi".to_string())
+    );
+    assert_eq!(
+        eval_str("str_contains(\"hello\", \"ell\")"),
+        Value::Boolean(true)
+    );
+    assert_eq!(
+        eval_str("str_starts(\"hello\", \"he\")"),
+        Value::Boolean(true)
+    );
+    assert_eq!(
+        eval_str("str_ends(\"hello\", \"lo\")"),
+        Value::Boolean(true)
+    );
+    assert_eq!(
+        eval_str("str_substr(\"hello\", 1, 3)"),
+        Value::String("ell".to_string())
+    );
+}
+
+#[test]
 fn test_eval_string() {
     let mut interp = new_interp();
     assert_eq!(

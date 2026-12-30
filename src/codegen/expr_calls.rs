@@ -33,6 +33,23 @@ impl<'ctx> Codegen<'ctx> {
         ) {
             return self.compile_int_builtin(name, args);
         }
+        // Press standard library: math and string operations.
+        if matches!(name, "sqrt" | "abs" | "floor" | "ceil" | "min" | "max") {
+            return self.compile_math_builtin(name, args);
+        }
+        if matches!(
+            name,
+            "str_concat"
+                | "str_upper"
+                | "str_lower"
+                | "str_trim"
+                | "str_contains"
+                | "str_starts"
+                | "str_ends"
+                | "str_substr"
+        ) {
+            return self.compile_string_builtin(name, args);
+        }
         if !explicit_tag && !self.untagged_functions.contains(name) {
             if let Some((tag, _)) = self.tagged_functions.iter().find(|(_, f)| f == name) {
                 return Err(format!(
@@ -125,9 +142,6 @@ impl<'ctx> Codegen<'ctx> {
         language: &str,
         command: Option<&str>,
     ) -> Result<Repr<'ctx>, String> {
-        if crate::auto_steal::is_auto_library(library) {
-            return Ok(Repr::Boxed(self.tag_const(value::TAG_NULL, 0)));
-        }
         let lib_ptr = self.string_ptr(library);
         let lang_ptr = self.string_ptr(language);
         let (cmd_ptr, cmd_len) = match command {

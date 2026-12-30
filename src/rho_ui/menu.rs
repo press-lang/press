@@ -9,7 +9,7 @@ pub(super) struct MenuCommand {
     description: &'static str,
 }
 
-pub(super) const COMMANDS: [MenuCommand; 5] = [
+pub(super) const COMMANDS: [MenuCommand; 6] = [
     MenuCommand {
         name: "init",
         arg: None,
@@ -34,6 +34,11 @@ pub(super) const COMMANDS: [MenuCommand; 5] = [
         name: "help",
         arg: None,
         description: "Show the usage guide",
+    },
+    MenuCommand {
+        name: "exit",
+        arg: None,
+        description: "Leave the menu",
     },
 ];
 
@@ -169,6 +174,9 @@ pub(super) fn menu_loop(terminal: &mut DefaultTerminal) -> io::Result<Option<Vec
             }
             KeyCode::Enter => {
                 let command = &COMMANDS[selected];
+                if command.name == "exit" {
+                    return Ok(None);
+                }
                 if command.name == "build" {
                     terminal.draw(|frame| draw_status(frame, "Searching for main.pressl..."))?;
                     menu.search_command = Some(command.name.to_string());

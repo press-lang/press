@@ -406,6 +406,41 @@ impl Checker {
                 self.require_string(arg_tys[0], "argument of `host_callback`")?;
                 self.any_ty()
             }
+            "sqrt" | "abs" | "floor" | "ceil" => {
+                arity(1)?;
+                self.require_num(arg_tys[0], &format!("argument of `{}`", name))?;
+                self.const_ty(Kind::Number)
+            }
+            "min" | "max" => {
+                arity(2)?;
+                self.require_num(arg_tys[0], &format!("first argument of `{}`", name))?;
+                self.require_num(arg_tys[1], &format!("second argument of `{}`", name))?;
+                self.const_ty(Kind::Number)
+            }
+            "str_concat" => {
+                arity(2)?;
+                self.require_string(arg_tys[0], "first argument of `str_concat`")?;
+                self.require_string(arg_tys[1], "second argument of `str_concat`")?;
+                self.const_ty(Kind::String)
+            }
+            "str_upper" | "str_lower" | "str_trim" => {
+                arity(1)?;
+                self.require_string(arg_tys[0], &format!("argument of `{}`", name))?;
+                self.const_ty(Kind::String)
+            }
+            "str_contains" | "str_starts" | "str_ends" => {
+                arity(2)?;
+                self.require_string(arg_tys[0], &format!("first argument of `{}`", name))?;
+                self.require_string(arg_tys[1], &format!("second argument of `{}`", name))?;
+                self.const_ty(Kind::Bool)
+            }
+            "str_substr" => {
+                arity(3)?;
+                self.require_string(arg_tys[0], "first argument of `str_substr`")?;
+                self.require_num(arg_tys[1], "second argument of `str_substr`")?;
+                self.require_num(arg_tys[2], "third argument of `str_substr`")?;
+                self.const_ty(Kind::String)
+            }
             _ => return Ok(None),
         };
         Ok(Some(result))

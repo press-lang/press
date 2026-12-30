@@ -231,11 +231,8 @@ pub fn expr_to_string(expr: &Expr) -> String {
             command,
             alias,
         } => {
-            if crate::auto_steal::is_auto_library(library) {
-                if language.eq_ignore_ascii_case(crate::auto_steal::AUTO_LANGUAGE) {
-                    return "steal(*AUTO*)".to_string();
-                }
-                return format!("steal(*AUTO* @ {})", language);
+            if crate::modules::is_builtins_library(library) {
+                return format!("steal(@{})", language);
             }
             let base = if let Some(a) = alias {
                 format!("steal({}@{} as {})", library, language, a)

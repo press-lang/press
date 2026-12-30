@@ -21,7 +21,7 @@ pub(super) fn init_project(root: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed to create {}: {e}", src_dir.display()))?;
     fs::write(
         &main_file,
-        "steal( builtins @ python \"true\" )\nprint(\"hello world\")@python\n",
+        "steal( @python )\nprint(\"hello world\")@python\n",
     )
         .map_err(|e| format!("failed to write {}: {e}", main_file.display()))?;
     let text = serde_json::to_string_pretty(&RhoList::new())
@@ -102,26 +102,6 @@ pub(super) fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String>
 pub(super) fn write_press_index(root: &Path, entries: &[RhoEntry]) -> Result<(), String> {
     let dir = root.join("pressINDEX");
     fs::create_dir_all(&dir).map_err(|e| format!("failed to create pressINDEX/: {e}"))?;
-    // `steal(*AUTO*)` also tells the build which call spellings belong to each
-    // module, so the bridge exports exactly those members.
-    let mut auto_members: std::collections::BTreeMap<
-        (String, String),
-        std::collections::BTreeMap<String, usize>,
-    > = std::collections::BTreeMap::new();
-    for path in find_pressl_files(root)? {
-        let text = fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-        for (language, module, member, arity) in
-            press::rho_scan::collect_auto_members_from_text(&text)
-                .map_err(|e| format!("{}: {}", path.display(), e))?
-        {
-            auto_members
-                .entry((language, module))
-                .or_default()
-                .entry(member)
-                .or_insert(arity);
-        }
-    }
     let mut seen = std::collections::BTreeSet::new();
     for e in entries {
         if !seen.insert((e.language.clone(), e.library.clone())) {
@@ -135,14 +115,7 @@ pub(super) fn write_press_index(root: &Path, entries: &[RhoEntry]) -> Result<(),
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
-        let auto_map = auto_members
-            .get(&(e.language.clone(), e.library.clone()))
-            .cloned()
-            .unwrap_or_default();
-        let auto_list: Vec<String> = auto_map.keys().cloned().collect();
-        // Never overwrite hand-curated member lists. A file with an empty
-        // member list is a placeholder from an earlier build; fill it when
-        // auto-steal found members.
+        // Never overwrite hand-curated member lists.
         if path.exists() {
             let existing = fs::read_to_string(&path)
                 .ok()
@@ -151,15 +124,14 @@ pub(super) fn write_press_index(root: &Path, entries: &[RhoEntry]) -> Result<(),
                 .as_ref()
                 .and_then(|doc| doc.get("members").and_then(|m| m.as_array()))
                 .is_some_and(|m| !m.is_empty());
-            if already || auto_list.is_empty() {
+            if already {
                 continue;
             }
         }
         let doc = serde_json::json!({
             "library": e.library,
             "language": e.language,
-            "members": auto_list,
-            "member_arities": auto_map,
+            "members": [],
         });
         let text = serde_json::to_string_pretty(&doc)
             .map_err(|e| format!("failed to serialize index: {e}"))?;

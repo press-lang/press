@@ -685,6 +685,152 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Old name kept so the standard-library builtins live beside the other
+    /// call lowering. Math builtins lower to LLVM intrinsics and selects.
+    pub(super) fn compile_math_builtin(&mut self, name: &str, args: &[Expr]) -> Result<Repr<'ctx>, String> {
+        let arity = if matches!(name, "min" | "max") { 2 } else { 1 };
+        if args.len() != arity {
+            return Err(format!("{}() takes {} arg(s), got {}", name, arity, args.len()));
+        }
+        let mut vals = Vec::new();
+        for a in args {
+            let r = self.compile_expr(a)?;
+            vals.push(self.as_num(r));
+        }
+        let out = match name {
+            "min" | "max" => {
+                let cmp = if name == "min" {
+                    FloatPredicate::OLT
+                } else {
+                    FloatPredicate::OGT
+                };
+                let cond = self
+                    .builder
+                    .build_float_compare(cmp, vals[0], vals[1], "math_cmp")
+                    .map_err(|e| e.to_string())?;
+                let picked = self
+                    .builder
+                    .build_select(
+                        cond,
+                        BasicValueEnum::FloatValue(vals[0]),
+                        BasicValueEnum::FloatValue(vals[1]),
+                        "math_pick",
+                    )
+                    .map_err(|e| e.to_string())?;
+                match picked {
+                    BasicValueEnum::FloatValue(v) => v,
+                    _ => return Err(format!("{}() produced a non-number", name)),
+                }
+            }
+            _ => {
+                let intrinsic = match name {
+                    "sqrt" => "llvm.sqrt.f64",
+                    "abs" => "llvm.fabs.f64",
+                    "floor" => "llvm.floor.f64",
+                    "ceil" => "llvm.ceil.f64",
+                    _ => unreachable!(),
+                };
+                let f = self.f64_intrinsic(intrinsic);
+                let call = self
+                    .builder
+                    .build_call(f, &[vals[0].into()], "math_call")
+                    .map_err(|e| e.to_string())?;
+                match call.try_as_basic_value() {
+                    ValueKind::Basic(BasicValueEnum::FloatValue(v)) => v,
+                    _ => return Err(format!("{}() did not return a number", name)),
+                }
+            }
+        };
+        Ok(Repr::Num(out))
+    }
+
+    fn f64_intrinsic(&mut self, name: &str) -> FunctionValue<'ctx> {
+        if let Some(f) = self.module.get_function(name) {
+            return f;
+        }
+        let ty = self.f64.fn_type(&[self.f64.into()], false);
+        self.module.add_function(name, ty, None)
+    }
+
+    fn extern_i64_fn(
+        &mut self,
+        name: &str,
+        params: &[inkwell::types::BasicMetadataTypeEnum<'ctx>],
+    ) -> FunctionValue<'ctx> {
+        if let Some(f) = self.module.get_function(name) {
+            return f;
+        }
+        let ty = self.i64.fn_type(params, false);
+        self.module.add_function(name, ty, None)
+    }
+
+    /// String builtins call the runtime helpers in `press_rt`
+    /// (`press_builtin_str_*`). All string values are shared ARC blocks owned
+    /// by the result, so callers release fresh temporary arguments after the
+    /// call.
+    pub(super) fn compile_string_builtin(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Repr<'ctx>, String> {
+        let want = match name {
+            "str_concat" | "str_contains" | "str_starts" | "str_ends" => 2,
+            "str_substr" => 3,
+            _ => 1,
+        };
+        if args.len() != want {
+            return Err(format!("{}() takes {} arg(s), got {}", name, want, args.len()));
+        }
+        let mut call_args: Vec<BasicMetadataValueEnum> = Vec::new();
+        let mut owned_args: Vec<IntValue<'ctx>> = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let r = self.compile_expr(a)?;
+            if name == "str_substr" && i > 0 {
+                call_args.push(self.as_num(r).into());
+            } else {
+                let b = self.as_boxed(r);
+                call_args.push(b.into());
+                if self.arc_enabled && Self::expr_produces_owned(a) {
+                    owned_args.push(b);
+                }
+            }
+        }
+        let runtime_name = match name {
+            "str_concat" => "press_builtin_str_concat",
+            "str_upper" => "press_builtin_str_upper",
+            "str_lower" => "press_builtin_str_lower",
+            "str_trim" => "press_builtin_str_trim",
+            "str_contains" => "press_builtin_str_contains",
+            "str_starts" => "press_builtin_str_starts",
+            "str_ends" => "press_builtin_str_ends",
+            "str_substr" => "press_builtin_str_substr",
+            _ => unreachable!(),
+        };
+        let fnv = match name {
+            "str_substr" => {
+                self.extern_i64_fn(runtime_name, &[self.i64.into(), self.f64.into(), self.f64.into()])
+            }
+            "str_concat" | "str_contains" | "str_starts" | "str_ends" => {
+                self.extern_i64_fn(runtime_name, &[self.i64.into(), self.i64.into()])
+            }
+            _ => self.extern_i64_fn(runtime_name, &[self.i64.into()]),
+        };
+        let call = self
+            .builder
+            .build_call(fnv, &call_args, "str_call")
+            .map_err(|e| e.to_string())?;
+        let value = match call.try_as_basic_value() {
+            ValueKind::Basic(BasicValueEnum::IntValue(v)) => v,
+            _ => return Err(format!("{}() did not return a press value", name)),
+        };
+        if self.arc_enabled {
+            for b in owned_args {
+                self.emit_release(b);
+            }
+        }
+        Ok(Repr::Boxed(value))
+    }
+
     /// Declare which plugin tags this project may call. Must be set before
     /// `compile_entry` so bare `name(args)@tag` calls lower through the plugin
     /// runtime.

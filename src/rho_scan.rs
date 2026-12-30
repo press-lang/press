@@ -4,7 +4,6 @@
 //! codegen use the same parser. The old line-based scanner in `rho` accepted
 //! only `steal(...)` at the start of a line and could not see nested forms.
 
-use crate::auto_steal::{is_auto_library, scan_auto};
 use crate::ecosystem::RhoEntry;
 use crate::expr::Expr;
 
@@ -13,54 +12,12 @@ use crate::expr::Expr;
 /// balance, so a `steal()` split across lines is seen as one expression, and
 /// comments are skipped before parsing.
 ///
-/// `steal(*AUTO*)` and `steal(*AUTO* @ language)` are expanded here: calls in
-/// the same source decide which modules become normal steals.
 pub fn collect_steals_from_text(text: &str) -> Result<Vec<RhoEntry>, String> {
     let exprs = parse_statements(text)?;
     let mut out = Vec::new();
     for expr in &exprs {
         collect_steals(expr, &mut out);
     }
-    let auto = scan_auto(&exprs);
-    if auto.present {
-        for (language, modules) in &auto.modules {
-            for module in modules.keys() {
-                if !out
-                    .iter()
-                    .any(|e| e.language == *language && e.library == *module)
-                {
-                    out.push(RhoEntry {
-                        language: language.clone(),
-                        library: module.clone(),
-                        command: None,
-                    });
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Return `(language, module, call spelling, arity)` tuples inferred from auto
-/// steals in `text`. `rho` uses these to write `pressINDEX` member lists.
-pub fn collect_auto_members_from_text(
-    text: &str,
-) -> Result<Vec<(String, String, String, usize)>, String> {
-    let exprs = parse_statements(text)?;
-    let auto = scan_auto(&exprs);
-    if !auto.present {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for (language, modules) in auto.modules {
-        for (module, members) in modules {
-            for (member, arity) in members {
-                out.push((language.clone(), module.clone(), member, arity));
-            }
-        }
-    }
-    out.sort();
-    out.dedup();
     Ok(out)
 }
 
@@ -151,15 +108,6 @@ fn collect_call_spellings(expr: &Expr, out: &mut Vec<(String, usize)>) {
     }
 }
 
-/// Go-only compatibility wrapper for `collect_auto_members_from_text`.
-pub fn collect_auto_go_members_from_text(text: &str) -> Result<Vec<(String, String)>, String> {
-    Ok(collect_auto_members_from_text(text)?
-        .into_iter()
-        .filter(|(language, _, _, _)| crate::auto_steal::canonical_language(language) == "go")
-        .map(|(_, module, member, _)| (module, member))
-        .collect())
-}
-
 fn parse_statements(text: &str) -> Result<Vec<Expr>, String> {
     let mut expressions = Vec::new();
     let mut env = crate::parser::Environment {
@@ -190,13 +138,11 @@ fn collect_steals(expr: &Expr, out: &mut Vec<RhoEntry>) {
             command,
             ..
         } => {
-            if !is_auto_library(library) {
-                out.push(RhoEntry {
-                    language: language.clone(),
-                    library: library.clone(),
-                    command: command.clone(),
-                });
-            }
+            out.push(RhoEntry {
+                language: language.clone(),
+                library: library.clone(),
+                command: command.clone(),
+            });
         }
         Expr::Use { library, language } => out.push(RhoEntry {
             language: language.clone(),
@@ -435,17 +381,10 @@ const GUEST_BUILTINS: [&str; 7] = ["inc", "add", "concat", "print", "raise", "re
 /// `print`, ...) are excluded.
 pub fn source_needs_bridge_for_language(text: &str, language: &str) -> Result<bool, String> {
     let exprs = parse_statements(text)?;
-    let canonical = crate::auto_steal::canonical_language(language);
-    let mut has_auto = false;
-    for expr in &exprs {
-        if has_auto_marker(expr, &canonical) {
-            has_auto = true;
-            break;
-        }
-    }
+    let canonical = crate::modules::canonical_language(language);
     let mut needs = false;
     for expr in &exprs {
-        walk_bridge_need(expr, language, &canonical, has_auto, &mut needs);
+        walk_bridge_need(expr, &canonical, &mut needs);
         if needs {
             break;
         }
@@ -453,66 +392,7 @@ pub fn source_needs_bridge_for_language(text: &str, language: &str) -> Result<bo
     Ok(needs)
 }
 
-fn has_auto_marker(expr: &Expr, canonical: &str) -> bool {
-    match expr {
-        Expr::Steal {
-            library, language, ..
-        } => {
-            is_auto_library(library)
-                && crate::auto_steal::canonical_language(language) == canonical
-        }
-        Expr::FunctionDef(_, _, body) | Expr::TaggedFunctionDef { body, .. } => {
-            has_auto_marker(body, canonical)
-        }
-        Expr::Let { bindings, body } => {
-            bindings
-                .iter()
-                .filter_map(|b| b.default.as_ref())
-                .any(|v| has_auto_marker(v, canonical))
-                || has_auto_marker(body, canonical)
-        }
-        Expr::IfCond(c, t, e) => {
-            has_auto_marker(c, canonical)
-                || has_auto_marker(t, canonical)
-                || e.as_ref().is_some_and(|x| has_auto_marker(x, canonical))
-        }
-        Expr::Loop { condition, body } => {
-            has_auto_marker(condition, canonical) || has_auto_marker(body, canonical)
-        }
-        Expr::Try { body, handler } => {
-            has_auto_marker(body, canonical) || has_auto_marker(handler, canonical)
-        }
-        Expr::Block(items) => items.iter().any(|i| has_auto_marker(i, canonical)),
-        Expr::Object(pairs) => pairs.iter().any(|(_, v)| has_auto_marker(v, canonical)),
-        Expr::FunctionCall(_, args) | Expr::ForeignCall { args, .. } => {
-            args.iter().any(|a| has_auto_marker(a, canonical))
-        }
-        Expr::Neg(e) | Expr::Return(e) | Expr::Update { value: e, .. } => {
-            has_auto_marker(e, canonical)
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            has_auto_marker(left, canonical) || has_auto_marker(right, canonical)
-        }
-        Expr::Import { functions, .. } => functions
-            .values()
-            .any(|f| has_auto_marker(&f.body, canonical)),
-        Expr::Use { .. }
-        | Expr::TagDef(_)
-        | Expr::Number(_)
-        | Expr::String(_)
-        | Expr::Boolean(_)
-        | Expr::Null
-        | Expr::Variable(_) => false,
-    }
-}
-
-fn walk_bridge_need(
-    expr: &Expr,
-    language: &str,
-    canonical: &str,
-    has_auto: bool,
-    needs: &mut bool,
-) {
+fn walk_bridge_need(expr: &Expr, canonical: &str, needs: &mut bool) {
     if *needs {
         return;
     }
@@ -522,76 +402,71 @@ fn walk_bridge_need(
             language: call_language,
             args,
         } => {
-            if crate::auto_steal::canonical_language(call_language) == canonical
+            if crate::modules::canonical_language(call_language) == canonical
                 && !GUEST_BUILTINS.contains(&function.as_str())
             {
                 *needs = true;
                 return;
             }
             for a in args {
-                walk_bridge_need(a, language, canonical, has_auto, needs);
+                walk_bridge_need(a, canonical, needs);
             }
         }
         Expr::FunctionCall(name, args) => {
-            if !GUEST_BUILTINS.contains(&name.as_str())
-                && (name.contains('.')
-                    || (has_auto
-                        && crate::auto_steal::module_for_call_in_language(language, name)
-                            .is_some()))
-            {
+            if !GUEST_BUILTINS.contains(&name.as_str()) && name.contains('.') {
                 *needs = true;
                 return;
             }
             for a in args {
-                walk_bridge_need(a, language, canonical, has_auto, needs);
+                walk_bridge_need(a, canonical, needs);
             }
         }
         Expr::FunctionDef(_, _, body) | Expr::TaggedFunctionDef { body, .. } => {
-            walk_bridge_need(body, language, canonical, has_auto, needs)
+            walk_bridge_need(body, canonical, needs)
         }
         Expr::Let { bindings, body } => {
             for b in bindings {
                 if let Some(v) = &b.default {
-                    walk_bridge_need(v, language, canonical, has_auto, needs);
+                    walk_bridge_need(v, canonical, needs);
                 }
             }
-            walk_bridge_need(body, language, canonical, has_auto, needs);
+            walk_bridge_need(body, canonical, needs);
         }
         Expr::IfCond(c, t, e) => {
-            walk_bridge_need(c, language, canonical, has_auto, needs);
-            walk_bridge_need(t, language, canonical, has_auto, needs);
+            walk_bridge_need(c, canonical, needs);
+            walk_bridge_need(t, canonical, needs);
             if let Some(e) = e {
-                walk_bridge_need(e, language, canonical, has_auto, needs);
+                walk_bridge_need(e, canonical, needs);
             }
         }
         Expr::Loop { condition, body } => {
-            walk_bridge_need(condition, language, canonical, has_auto, needs);
-            walk_bridge_need(body, language, canonical, has_auto, needs);
+            walk_bridge_need(condition, canonical, needs);
+            walk_bridge_need(body, canonical, needs);
         }
         Expr::Try { body, handler } => {
-            walk_bridge_need(body, language, canonical, has_auto, needs);
-            walk_bridge_need(handler, language, canonical, has_auto, needs);
+            walk_bridge_need(body, canonical, needs);
+            walk_bridge_need(handler, canonical, needs);
         }
         Expr::Block(items) => {
             for item in items {
-                walk_bridge_need(item, language, canonical, has_auto, needs);
+                walk_bridge_need(item, canonical, needs);
             }
         }
         Expr::Object(pairs) => {
             for (_, v) in pairs {
-                walk_bridge_need(v, language, canonical, has_auto, needs);
+                walk_bridge_need(v, canonical, needs);
             }
         }
         Expr::Neg(e) | Expr::Return(e) | Expr::Update { value: e, .. } => {
-            walk_bridge_need(e, language, canonical, has_auto, needs)
+            walk_bridge_need(e, canonical, needs)
         }
         Expr::BinaryOp { left, right, .. } => {
-            walk_bridge_need(left, language, canonical, has_auto, needs);
-            walk_bridge_need(right, language, canonical, has_auto, needs);
+            walk_bridge_need(left, canonical, needs);
+            walk_bridge_need(right, canonical, needs);
         }
         Expr::Import { functions, .. } => {
             for f in functions.values() {
-                walk_bridge_need(&f.body, language, canonical, has_auto, needs);
+                walk_bridge_need(&f.body, canonical, needs);
             }
         }
         Expr::Steal { .. }

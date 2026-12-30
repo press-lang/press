@@ -1,5 +1,5 @@
 pub mod abi;
-pub mod auto_steal;
+pub mod modules;
 pub mod guest_abi;
 pub mod codegen;
 pub mod ecosystem;

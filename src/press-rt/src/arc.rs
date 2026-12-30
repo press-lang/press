@@ -495,6 +495,116 @@ pub extern "C" fn press_arc_copy_cstr(src: *const u8, kind: u16) -> *mut u8 {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Press standard library: string operations (called from generated code).
+// ---------------------------------------------------------------------------
+
+const NAN_BITS: u64 = 0x7FF8_0000_0000_0000;
+const PAYLOAD_BITS: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+unsafe fn str_bytes<'a>(v: u64) -> &'a [u8] {
+    if tag_of(v) != TAG_STR_RT {
+        return &[];
+    }
+    let p = (v & PAYLOAD_BITS) as *const u8;
+    if p.is_null() {
+        return &[];
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        std::slice::from_raw_parts(p, len)
+    }
+}
+
+fn make_str_value(bytes: &[u8]) -> u64 {
+    let out = arc_alloc(bytes.len() + 1, TAG_STR_RT as u16);
+    if out.is_null() {
+        return 0;
+    }
+    unsafe {
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+        }
+        *out.add(bytes.len()) = 0;
+    }
+    let payload = out as u64 & PAYLOAD_BITS;
+    NAN_BITS | (((TAG_STR_RT + 8) & 0xF) << 48) | payload
+}
+
+fn bool_value(b: bool) -> u64 {
+    let tag: u64 = if b { 3 } else { 2 };
+    NAN_BITS | (((tag + 8) & 0xF) << 48)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn press_builtin_str_concat(a: u64, b: u64) -> u64 {
+    let (sa, sb) = unsafe { (str_bytes(a), str_bytes(b)) };
+    let mut out = Vec::with_capacity(sa.len() + sb.len());
+    out.extend_from_slice(sa);
+    out.extend_from_slice(sb);
+    make_str_value(&out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn press_builtin_str_upper(s: u64) -> u64 {
+    let bytes = unsafe { str_bytes(s) };
+    let text = String::from_utf8_lossy(bytes).to_uppercase();
+    make_str_value(text.as_bytes())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn press_builtin_str_lower(s: u64) -> u64 {
+    let bytes = unsafe { str_bytes(s) };
+    let text = String::from_utf8_lossy(bytes).to_lowercase();
+    make_str_value(text.as_bytes())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn press_builtin_str_trim(s: u64) -> u64 {
+    let bytes = unsafe { str_bytes(s) };
+    let text = String::from_utf8_lossy(bytes);
+    make_str_value(text.trim().as_bytes())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn press_builtin_str_contains(s: u64, sub: u64) -> u64 {
+    let (hay, needle) = unsafe { (str_bytes(s), str_bytes(sub)) };
+    bool_value(hay.windows(needle.len().max(1)).any(|w| w == needle))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn press_builtin_str_starts(s: u64, prefix: u64) -> u64 {
+    let (text, prefix) = unsafe { (str_bytes(s), str_bytes(prefix)) };
+    bool_value(text.starts_with(prefix))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn press_builtin_str_ends(s: u64, suffix: u64) -> u64 {
+    let (text, suffix) = unsafe { (str_bytes(s), str_bytes(suffix)) };
+    bool_value(text.ends_with(suffix))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn press_builtin_str_substr(s: u64, start: f64, len: f64) -> u64 {
+    let bytes = unsafe { str_bytes(s) };
+    let start = if start.is_finite() && start > 0.0 {
+        start as usize
+    } else {
+        0
+    };
+    let len = if len.is_finite() && len > 0.0 {
+        len as usize
+    } else {
+        0
+    };
+    let start = start.min(bytes.len());
+    let end = start.saturating_add(len).min(bytes.len());
+    make_str_value(&bytes[start..end])
+}
+
 /// Deep copy one press value: `press_value_copy(v) -> v`.
 ///
 /// No aliasing is allowed in Press: array and object values (and strings) are

@@ -319,34 +319,25 @@ fn reserved_language_names_are_rejected() {
 }
 
 #[test]
-fn auto_steal_parses_and_resolves_go_calls() {
-    let auto = parse("steal(*AUTO*)");
-    match &auto {
+fn builtins_only_steal_parses_with_the_builtins_marker() {
+    let steal = parse("steal(@python)");
+    match &steal {
         Expr::Steal { library, language, .. } => {
-            assert_eq!(library, "*AUTO*");
-            assert_eq!(language, "go");
+            assert_eq!(library, "builtins");
+            assert_eq!(language, "python");
         }
         other => panic!("unexpected: {:?}", other),
     }
-    let expr = parse("fmt.Println(\"hi\")");
-    let read = parse("ReadFile(\"x\")");
-    let scope = build_scope(&[auto, expr, read], None).expect("scope failed");
-    let target = resolve_call("fmt.Println", &scope, &BTreeSet::new())
-        .expect("resolve")
-        .expect("foreign");
-    assert_eq!(target.language, "go");
-    assert_eq!(target.library, "fmt");
-    let bare = resolve_call("ReadFile", &scope, &BTreeSet::new())
-        .expect("resolve")
-        .expect("foreign");
-    assert_eq!(bare.library, "os");
+    let scope = build_scope(&[steal], None).expect("scope failed");
+    assert_eq!(scope.steals.len(), 1);
+    assert_eq!(scope.steals[0].language, "python");
 }
 
 #[test]
-fn auto_steal_resolves_any_language_calls() {
-    let auto = parse("steal(*AUTO* @ python)");
-    let expr = parse("math.sqrt(9)@python");
-    let scope = build_scope(&[auto, expr], None).expect("scope failed");
+fn module_qualified_call_resolves_to_the_stolen_library() {
+    let steal = parse("steal(math @ python)");
+    let expr = parse("math.sqrt(9)");
+    let scope = build_scope(&[steal, expr], None).expect("scope failed");
     let target = resolve_call("math.sqrt", &scope, &BTreeSet::new())
         .expect("resolve")
         .expect("foreign");

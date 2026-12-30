@@ -1,4 +1,5 @@
 use super::*;
+use std::io::{IsTerminal, Write};
 pub(super) const LOG_CAPACITY: usize = 2000;
 pub(super) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -9,6 +10,12 @@ pub enum Update {
     Done {
         label: String,
         error: Option<String>,
+    },
+    /// The build pipeline needs the user's permission to install something.
+    /// The viewer shows a y/n box and sends the answer back.
+    Confirm {
+        prompt: String,
+        reply: Sender<bool>,
     },
     Finish(Result<PathBuf, String>),
 }
@@ -124,6 +131,22 @@ impl Progress {
 
     pub fn finish(&self, result: Result<PathBuf, String>) {
         self.send(Update::Finish(result));
+    }
+
+    /// Ask the user to allow an install. Returns `None` when stdin is not a
+    /// terminal. In the build TUI the box is drawn by the viewer, so the
+    /// prompt works while the terminal is in raw mode; otherwise the plain
+    /// update printer asks on stdin.
+    pub fn confirm(&self, prompt: &str) -> Option<bool> {
+        if !std::io::stdin().is_terminal() {
+            return None;
+        }
+        let (reply, answer) = channel();
+        self.send(Update::Confirm {
+            prompt: prompt.to_string(),
+            reply,
+        });
+        answer.recv().ok()
     }
 
     /// Run a child process, streaming its stdout and stderr into the log.
@@ -298,8 +321,14 @@ pub fn watch_build(
 /// Used for machine-readable (`--json`) runs.
 pub fn collect_build(rx: Receiver<Update>) -> Result<PathBuf, String> {
     for update in rx {
-        if let Update::Finish(outcome) = update {
-            return outcome;
+        match update {
+            Update::Confirm { reply, .. } => {
+                // Machine-readable builds cannot ask; decline so the build
+                // reports the exact install command instead of waiting.
+                let _ = reply.send(false);
+            }
+            Update::Finish(outcome) => return outcome,
+            _ => {}
         }
     }
     Err("build thread stopped unexpectedly".to_string())
@@ -315,6 +344,19 @@ pub(super) fn print_updates(rx: Receiver<Update>) -> Result<PathBuf, String> {
                 error: Some(e),
             } => eprintln!("==> {} failed: {}", label, e),
             Update::Done { .. } => {}
+            Update::Confirm { prompt, reply } => {
+                let yes = if std::io::stdin().is_terminal() {
+                    println!("{prompt} [Y/n] ");
+                    let _ = std::io::stdout().flush();
+                    let mut answer = String::new();
+                    let _ = std::io::stdin().read_line(&mut answer);
+                    let answer = answer.trim().to_ascii_lowercase();
+                    answer.is_empty() || answer == "y" || answer == "yes"
+                } else {
+                    false
+                };
+                let _ = reply.send(yes);
+            }
             Update::Finish(result) => return result,
         }
     }
@@ -338,6 +380,8 @@ pub(super) struct BuildView {
     log: VecDeque<String>,
     result: Option<Result<PathBuf, String>>,
     frame: usize,
+    /// Open permission question waiting for y/n.
+    confirm: Option<(String, Sender<bool>)>,
 }
 
 impl BuildView {
@@ -348,6 +392,7 @@ impl BuildView {
             log: VecDeque::new(),
             result: None,
             frame: 0,
+            confirm: None,
         }
     }
 
@@ -381,6 +426,7 @@ impl BuildView {
                     self.push_log(format!("failed: {}: {}", label, e));
                 }
             }
+            Update::Confirm { prompt, reply } => self.confirm = Some((prompt, reply)),
             Update::Finish(result) => self.result = Some(result),
         }
     }
@@ -435,7 +481,9 @@ impl BuildView {
             log_area,
         );
 
-        let hint = if self.result.is_some() {
+        let hint = if self.confirm.is_some() {
+            "y allow   n deny"
+        } else if self.result.is_some() {
             "closing"
         } else {
             "q / Esc / Ctrl+C: cancel"
@@ -444,6 +492,10 @@ impl BuildView {
             Paragraph::new(hint).style(Style::new().add_modifier(Modifier::DIM)),
             footer,
         );
+
+        if let Some((prompt, _)) = &self.confirm {
+            draw_confirm_modal(frame, prompt);
+        }
     }
 
     pub(super) fn step_item(&self, step: &Step) -> ListItem<'static> {
@@ -513,6 +565,17 @@ pub(super) fn build_loop(
         }
         if view.result.is_some() {
             return Ok(view.result.take());
+        }
+        if view.confirm.is_some() {
+            let (prompt, reply) = view.confirm.take().unwrap();
+            match confirm_key(key.code) {
+                Some(answer) => {
+                    let _ = reply.send(answer);
+                }
+                // Unrelated key: keep the question open.
+                None => view.confirm = Some((prompt, reply)),
+            }
+            continue;
         }
         let ctrl_c =
             key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);

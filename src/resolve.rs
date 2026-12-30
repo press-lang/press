@@ -62,9 +62,13 @@ pub struct Scope {
 /// bind e.g. `spawn(...)` to the library, which cannot even compile (its
 /// first argument is a function name, not a value). Keep this list in sync
 /// with codegen's builtin dispatch.
-const BUILTINS: [&str; 17] = [
+const BUILTINS: [&str; 31] = [
     "arr", "len", "get", "set", "free", "tidy", "gc", "band", "bor", "bxor", "bnot", "shl", "shr",
     "hash", "spawn", "join", "host_callback",
+    // Press standard library: math and string operations.
+    "sqrt", "abs", "floor", "ceil", "min", "max",
+    "str_concat", "str_upper", "str_lower", "str_trim", "str_contains", "str_starts", "str_ends",
+    "str_substr",
 ];
 
 /// Native press builtins, in declaration order. Public so agent-facing
@@ -80,24 +84,6 @@ pub fn build_scope(exprs: &[Expr], index_dir: Option<&std::path::Path>) -> Resul
     let mut scope = Scope::default();
     for e in exprs {
         collect_bindings(e, &mut scope);
-    }
-    // `steal(*AUTO*)` / `steal(*AUTO* @ lang)` expands to the modules used by
-    // calls in this module.
-    let auto = crate::auto_steal::scan_auto(exprs);
-    if auto.present {
-        for (language, modules) in &auto.modules {
-            for module in modules.keys() {
-                if !scope.steals.iter().any(|s| {
-                    language_key(&s.language) == language_key(language) && s.library == *module
-                }) {
-                    scope.steals.push(StealBinding {
-                        library: module.clone(),
-                        language: language.clone(),
-                        alias: None,
-                    });
-                }
-            }
-        }
     }
     // Duplicate aliases are a compile error: they can never resolve.
     let mut seen_aliases = BTreeSet::new();
@@ -137,13 +123,11 @@ fn collect_bindings(expr: &Expr, scope: &mut Scope) {
             alias,
             ..
         } => {
-            if !crate::auto_steal::is_auto_library(library) {
-                scope.steals.push(StealBinding {
-                    library: library.clone(),
-                    language: language.clone(),
-                    alias: alias.clone(),
-                });
-            }
+            scope.steals.push(StealBinding {
+                library: library.clone(),
+                language: language.clone(),
+                alias: alias.clone(),
+            });
         }
         Expr::Use { library, language } => scope.uses.push(StealBinding {
             library: library.clone(),
@@ -239,7 +223,7 @@ pub fn resolve_call(
     // Calls can name their module directly: `fmt.Println`, `math.sqrt`, and
     // `fs.readFileSync` bind to the matching stolen module for that language.
     let matches = |s: &&StealBinding| {
-        crate::auto_steal::module_for_call_in_language(&s.language, name).is_some_and(
+        crate::modules::module_for_call_in_language(&s.language, name).is_some_and(
             |(module, _)| {
                 module == s.library
                     || s.library.rsplit('/').next() == Some(module.as_str())

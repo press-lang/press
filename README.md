@@ -42,13 +42,14 @@ LLVM_SYS_211_PREFIX=/usr/lib/llvm-21 cargo build --release -p press-window
 
 Or install `rho`, `presslang`, `press_wasm_compiler`, `wasm_frontend_default` and `press-window` into `$PREFIX/bin` with `./install.sh`. On Linux, `./install.sh` and the packages also install the Press icons and the MIME types for `.pressl` source files (`text/x-pressl`, still a text file), `.Rhoplugin` plugin executables (`application/x-rhoplugin`, still executable) and `rho.list` (`text/x-rho-list`), so file managers show them with the Press icons.
 
-`rho build` scans `.pressl` files for `steal()`/`use()` (including `steal(*AUTO*)`), writes `rho.list` and `pressINDEX/`, prepares language environments under `$HOME/.rho` (or `PRESS_RHO_HOME`), installs missing packages, lowers foreign calls through the WASM → LLVM lane (no host bridge), and links the executable with `ld.lld`. Missing host toolchains are installed into the language sandbox without root when possible; otherwise `rho` asks before using the system package manager. A Rust guest crate in the project's `guest/` directory is copied into the Rust sandbox for a matching `steal( crate @ rust )`. When the `press-window` host is available, `rho build` embeds it in the produced executable, so `./press` opens the window with no separate host file.
+`rho build` scans `.pressl` files for `steal()`/`use()`, writes `rho.list` and `pressINDEX/`, prepares language environments under `$HOME/.rho` (or `PRESS_RHO_HOME`), installs missing packages, lowers foreign calls through the WASM → LLVM lane (no host bridge), and links the executable with `ld.lld`. `steal(@language)` includes only the builtins of that language and installs no package; `steal(library @ language)` includes that library too. Missing host toolchains are installed into the language sandbox without root when possible; otherwise `rho` asks before using the system package manager. When an install needs permission in a terminal, `rho` shows a ratatui y/n box. A Rust guest crate in the project's `guest/` directory is copied into the Rust sandbox for a matching `steal( crate @ rust )`. When the `press-window` host is available, `rho build` embeds it in the produced executable, so `./press` opens the window with no separate host file.
 
 ## Example
 
 ```text
-steal(*AUTO* @ python)
-print(math.sqrt(9)@python)@python
+steal(@python)
+print(str_concat(str_upper("hello"), "!"))@python
+print(sqrt(9))@python
 ```
 
 Press also builds without foreign dependencies:
@@ -62,7 +63,8 @@ update(x = add(1, 2))
 
 - In-process LLVM 21 optimization and object emission, with direct `ld.lld` linking; no C compiler driver is required.
 - Native arrays and objects, mandatory automatic reference counting (ARC) with cycle collection, `tidy()`/`gc()`, `try`, and `spawn`/`join`.
-- `steal()` and `use()` for libraries from C, C++, C#, Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript and WebAssembly. `steal(*AUTO*)` infers modules from calls.
+- A standard library with math builtins (`sqrt`, `abs`, `floor`, `ceil`, `min`, `max`) and string builtins (`str_concat`, `str_upper`, `str_lower`, `str_trim`, `str_contains`, `str_starts`, `str_ends`, `str_substr`).
+- `steal()` and `use()` for libraries from C, C++, C#, Go, Java, JavaScript, Kotlin, Lua, PHP, Python, Ruby, Rust, Swift, TypeScript and WebAssembly. `steal(@language)` includes only the language's builtins; `steal(library @ language)` includes that library as well.
 - Compiling each library from any ecosystem to WASM at build time. C and Rust compile through clang and cargo; JavaScript, TypeScript, Lua, Ruby, Python, PHP, Go and Swift run their real language runtimes in the guest; Java and Kotlin compile through TeaVM 0.10.0; C# publishes through .NET 10 WASI/Mono. Native C/C++ extensions compile for wasm32-wasi for Python, PHP, JavaScript, Lua and Ruby. `contref`/component-model binaries are rejected with named validate errors. See `FULL-WASM-LLVM-INTEGRATION-PLAN.md`.
 - Plugins with the `@tag` call form. Set `"plugins": true` in `rho.list` and run `rho build` to build a single installable `*.Rhoplugin` binary with its manifest and `press-window` host embedded.
 - Graphics windows through the `press:window` guest import module and the `press-window` host. [`examples/egui_demo`](examples/egui_demo) draws an egui window with a changing-colour "test passed" label; [`examples/window_demo`](examples/window_demo) is a minimal guest.
@@ -76,6 +78,7 @@ Read a wiki page from the terminal with `rho wiki <page>` (for example `rho wiki
 - [Installation](https://github.com/press-lang/press/wiki/Installation)
 - [Syntax](https://github.com/press-lang/press/wiki/Syntax)
 - [Builtins](https://github.com/press-lang/press/wiki/Builtins) — one page per builtin
+- [Standard Library](https://github.com/press-lang/press/wiki/Stdlib) — math and string builtins
 - [Steal and Use](https://github.com/press-lang/press/wiki/Steal-and-Use)
 - [Foreign Calls](https://github.com/press-lang/press/wiki/Foreign-Calls)
 - [Ecosystems](https://github.com/press-lang/press/wiki/Ecosystems)

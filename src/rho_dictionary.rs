@@ -27,7 +27,7 @@ pub struct AgentOption {
 
 /// Descriptions of the native builtins, keyed by name. Must cover every name
 /// in `press::resolve::builtin_names()`; the unit test checks that.
-const BUILTIN_DOCS: [(&str, &str); 17] = [
+const BUILTIN_DOCS: [(&str, &str); 31] = [
     ("arr", "`arr(n)` — allocate an array of `n` zero-filled slots."),
     ("len", "`len(a)` — number of slots in an array or entries in an object."),
     ("get", "`get(a, i)` — slot `i` of an array, or the string key `i` of an object (null if missing)."),
@@ -45,6 +45,22 @@ const BUILTIN_DOCS: [(&str, &str); 17] = [
     ("spawn", "`spawn(f, arg)` — run zero-argument function `f(arg)` on a new thread; returns a handle."),
     ("join", "`join(h)` — wait for a handle from `spawn`."),
     ("host_callback", "`host_callback(name)` — call the host Press function `name` from a plugin."),
+    // Standard library: math.
+    ("sqrt", "`sqrt(x)` — square root of a number."),
+    ("abs", "`abs(x)` — absolute value of a number."),
+    ("floor", "`floor(x)` — largest integer not greater than `x`, as a number."),
+    ("ceil", "`ceil(x)` — smallest integer not less than `x`, as a number."),
+    ("min", "`min(a, b)` — smaller of two numbers."),
+    ("max", "`max(a, b)` — larger of two numbers."),
+    // Standard library: strings.
+    ("str_concat", "`str_concat(a, b)` — join two strings into a new string."),
+    ("str_upper", "`str_upper(s)` — copy of `s` with letters in upper case."),
+    ("str_lower", "`str_lower(s)` — copy of `s` with letters in lower case."),
+    ("str_trim", "`str_trim(s)` — copy of `s` without leading and trailing whitespace."),
+    ("str_contains", "`str_contains(s, sub)` — true when `s` contains `sub`."),
+    ("str_starts", "`str_starts(s, prefix)` — true when `s` starts with `prefix`."),
+    ("str_ends", "`str_ends(s, suffix)` — true when `s` ends with `suffix`."),
+    ("str_substr", "`str_substr(s, start, len)` — substring of `s` from byte `start` with length `len`."),
 ];
 
 const LANGUAGE_REFERENCE: &str = r#"# Press dictionary
@@ -139,16 +155,14 @@ steal( requests @ python )
 steal( lib @ c "git clone https://example.com/lib.git" )
 steal( numpy @ python as np )
 use( requests @ python )
-steal(*AUTO*)
+steal( @python )
 ```
 
 - The accepted form is `steal( library @ language ["install command"] )`.
   The optional quoted command replaces the language's install template.
-- `steal(*AUTO*)` infers needed Go modules from calls in the module
-  (`fmt.Println`, `json.Marshal`, `ReadFile`, `Split`, ...).
-  `steal(*AUTO* @ language)` does the same for any language
-  (`steal(*AUTO* @ python)` with `math.sqrt`, `steal(*AUTO* @ js)` with
-  `path.join`, ...). It writes normal entries and `pressINDEX` members.
+- `steal( @ language )` includes only the builtins of that language
+  (`steal( @python )` gives `print`, `inc`, `add`, ...). It installs no
+  package. `steal( lib @ language )` includes that library as well.
 - Placeholders in a command: `{lib}` (library name) and `{sandbox}` (the
   language environment directory). Commands run with `sh -c`.
 - An alias (`as np`) binds the library under another name.

@@ -62,6 +62,13 @@ pub(crate) fn install_entry(
     let lib = &entry.library;
     let lang = &entry.language;
 
+    // `steal( @ language )` includes only the language's builtins: no
+    // package is installed and no custom command runs.
+    if press::modules::is_builtins_library(lib) {
+        progress.log(format!("using built-in language {} builtins", lang));
+        return Ok(());
+    }
+
     // A plugin project can ship its guest crate in the project itself (for
     // example `guest/Cargo.toml`). rho copies that crate into the language
     // sandbox, so the project needs no install command and no helper script.
@@ -128,15 +135,6 @@ pub(crate) fn install_entry(
         progress.log(format!(
             "installed {}@{} into global environment",
             lib, lang
-        ));
-        return Ok(());
-    }
-
-    // Built-in/standard-library modules are already available in the host
-    // runtime, so they never run a package-manager install template.
-    if automatic_install.is_some() && def.is_builtin_library(lib) {
-        progress.log(format!(
-            "using built-in {}@{}", lib, lang
         ));
         return Ok(());
     }
@@ -337,25 +335,17 @@ pub(crate) fn ensure_project_runtimes(
             continue;
         }
         let command = press::runtime::install_command(store, language, pin);
-        if !std::io::stdin().is_terminal() {
+        let prompt = format!(
+            "{} runtime {} is missing.\nInstall from {} (sha256 {})?",
+            language, pin.version, pin.url, pin.sha256
+        );
+        let Some(yes) = progress.confirm(&prompt) else {
             return Err(format!(
                 "runtime: pinned runtime {} {} is not installed; install it with `{}`",
                 language, pin.version, command
             ));
-        }
-        println!(
-            "{} runtime {} is missing.\nInstall from {} (sha256 {})? [Y/n] ",
-            language, pin.version, pin.url, pin.sha256
-        );
-        std::io::stdout()
-            .flush()
-            .map_err(|e| format!("failed to write prompt: {e}"))?;
-        let mut answer = String::new();
-        std::io::stdin()
-            .read_line(&mut answer)
-            .map_err(|e| format!("failed to read answer: {e}"))?;
-        let answer = answer.trim().to_ascii_lowercase();
-        if !(answer.is_empty() || answer == "y" || answer == "yes") {
+        };
+        if !yes {
             return Err(format!(
                 "runtime: {} {} is required; install it with `{}`",
                 language, pin.version, command
@@ -411,14 +401,8 @@ pub(crate) fn ensure_project_runtimes(
             continue;
         }
         let command = press::runtime::install_command(store, &language, &pin);
-        if !interactive {
-            return Err(format!(
-                "runtime: newest runtime {} {} is not installed; install it with `{}`",
-                language, pin.version, command
-            ));
-        }
-        println!(
-            "{} runtime {} is missing. Install newest upstream release from {} (sha256 {})? [Y/n] ",
+        let prompt = format!(
+            "{} runtime {} is missing. Install newest upstream release from {} (sha256 {})?",
             language,
             pin.version,
             pin.url,
@@ -428,15 +412,13 @@ pub(crate) fn ensure_project_runtimes(
                 &pin.sha256
             }
         );
-        std::io::stdout()
-            .flush()
-            .map_err(|e| format!("failed to write prompt: {e}"))?;
-        let mut answer = String::new();
-        std::io::stdin()
-            .read_line(&mut answer)
-            .map_err(|e| format!("failed to read answer: {e}"))?;
-        let answer = answer.trim().to_ascii_lowercase();
-        if !(answer.is_empty() || answer == "y" || answer == "yes") {
+        let Some(yes) = progress.confirm(&prompt) else {
+            return Err(format!(
+                "runtime: newest runtime {} {} is not installed; install it with `{}`",
+                language, pin.version, command
+            ));
+        };
+        if !yes {
             return Err(format!(
                 "runtime: {} {} is required; install it with `{}`",
                 language, pin.version, command

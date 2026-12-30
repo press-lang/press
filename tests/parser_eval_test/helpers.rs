@@ -26,6 +26,13 @@ pub fn interp_from_env(env: Environment) -> Interp {
     }
 }
 
+/// Parse one expression and evaluate it in a fresh interpreter.
+pub fn eval_str(source: &str) -> Value {
+    let mut interp = new_interp();
+    let (expr, _) = press::parse_expr(source, 0).expect("parse_expr failed");
+    interp.eval(&expr).expect("eval failed")
+}
+
 /// Helper: parse a def without side effects by using a throwaway env,
 /// then return the parsed Expr and the function stored in the env.
 pub fn parse_def_test(input: &str) -> (Expr, Function) {

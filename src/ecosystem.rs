@@ -36,11 +36,6 @@ pub struct LanguageDef {
     /// TOML field name: `tool`.
     #[serde(default, rename = "tool")]
     pub tool_check: Option<String>,
-    /// Shell command that succeeds when `{lib}` is part of the language's own
-    /// built-in/standard library. Built-in modules skip package installation.
-    /// TOML field name: `builtin_check`.
-    #[serde(default)]
-    pub builtin_check: Option<String>,
     /// System packages that provide the toolchain, keyed by package manager
     /// (`apt`, `dnf`, `zypper`, `pacman`). TOML keys: `pkg_<manager>`.
     #[serde(default)]
@@ -127,22 +122,6 @@ impl LanguageDef {
         languages.iter().find(|l| l.key == key)
     }
 
-    /// True when `lib` is part of this language's built-in/standard library,
-    /// checked by the registry's `builtin_check` command with `{lib}` filled
-    /// in. Built-in modules need no package installation.
-    pub fn is_builtin_library(&self, lib: &str) -> bool {
-        let Some(template) = self.builtin_check.as_deref() else {
-            return false;
-        };
-        let command = template.replace("{lib}", lib);
-        crate::shell_command(&command)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-
     /// True when this language uses the build-time WASM frontend lane.
     pub fn is_wasm_frontend(&self) -> bool {
         self.frontend.is_some() || self.shim_lang.as_deref() == Some("wasm-frontend")
@@ -194,7 +173,6 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
     let mut manager: Option<String> = None;
     let mut install: Option<String> = None;
     let mut tool: Option<String> = None;
-    let mut builtin_check: Option<String> = None;
     let mut toolchain_packages: BTreeMap<String, String> = BTreeMap::new();
     let mut backend: Option<String> = None;
     let mut import_t: Option<String> = None;
@@ -249,7 +227,6 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
             "manager" => manager = Some(parse_string(v, lineno)?),
             "install" => install = Some(parse_string(v, lineno)?),
             "tool" => tool = Some(parse_string(v, lineno)?),
-            "builtin_check" => builtin_check = Some(parse_string(v, lineno)?),
             k if k.starts_with("pkg_") => {
                 toolchain_packages.insert(k[4..].to_string(), parse_string(v, lineno)?);
             }
@@ -301,7 +278,6 @@ pub fn parse_registry_toml(text: &str) -> Result<LanguageDef, String> {
         manager,
         install_command_template: install,
         tool_check: tool,
-        builtin_check,
         toolchain_packages,
         backend,
         import_t,
@@ -458,7 +434,6 @@ pub fn resolve_language_in(languages: &[LanguageDef], key: &str) -> Result<Langu
         manager: None,
         install_command_template: None,
         tool_check: None,
-        builtin_check: None,
         toolchain_packages: BTreeMap::new(),
         backend: None,
         import_t: None,

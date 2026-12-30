@@ -103,6 +103,20 @@ fn main() {
     let sandbox = Path::new(&args[3]);
     let output = Path::new(&args[4]);
 
+    // `steal( @ language )` includes only the language's builtins: emit the
+    // shared minimal guest module (inc, add, concat, print, ...).
+    if press::modules::is_builtins_library(libs) {
+        if let Some(parent) = output.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                fail(output, &format!("cannot create {}: {}", parent.display(), e));
+            }
+        }
+        if let Err(e) = fs::write(output, press::wasm_compilers::minimal_module()) {
+            fail(output, &format!("cannot write {}: {}", output.display(), e));
+        }
+        return;
+    }
+
     if !LANGUAGES.contains(&lang.as_str()) {
         eprintln!(
             "press_wasm_frontend: language `{}` has no WASM frontend (supported: {})",

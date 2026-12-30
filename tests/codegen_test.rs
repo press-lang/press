@@ -568,12 +568,30 @@ fn codegen_ir_is_deterministic_across_runs() {
 }
 
 #[test]
-fn auto_steal_compiles_go_call_through_foreign_call() {
+fn builtins_steal_compiles_an_explicit_foreign_call() {
     let ctx = Context::create();
     let mut cg = Codegen::new(&ctx);
-    cg.compile_entry("steal(*AUTO*)\nfmt.Println(\"hi\")\n")
-        .expect("compile auto steal");
+    cg.compile_entry("steal(@python)\nprint(\"hi\")@python\n")
+        .expect("compile builtins steal");
     let ir = cg.module().print_to_string().to_string();
     assert!(ir.contains("call i64 @press_foreign"), "{ir}");
-    assert!(ir.contains("c\"fmt.Println\\00\""), "{ir}");
+    assert!(ir.contains("c\"print\\00\""), "{ir}");
+}
+
+#[test]
+fn stdlib_math_and_string_builtins_compile() {
+    let ctx = Context::create();
+    let mut cg = Codegen::new(&ctx);
+    cg.compile_entry(
+        "update(a = sqrt(9))\nupdate(b = abs(-2) + min(1, 2) + max(3, 4))\n\
+         update(s = str_concat(str_upper(\"hi\"), str_lower(\"BYE\")))\n\
+         update(t = str_trim(\" x \"))\nupdate(u = str_substr(\"hello\", 1, 3))\n\
+         update(c = str_contains(\"hello\", \"ell\"))\nupdate(e = str_starts(\"hello\", \"he\"))\n\
+         update(f = str_ends(\"hello\", \"lo\"))\n",
+    )
+    .expect("compile stdlib builtins");
+    let ir = cg.module().print_to_string().to_string();
+    assert!(ir.contains("llvm.sqrt.f64"), "{ir}");
+    assert!(ir.contains("@press_builtin_str_concat"), "{ir}");
+    assert!(ir.contains("@press_builtin_str_substr"), "{ir}");
 }

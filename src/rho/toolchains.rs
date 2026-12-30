@@ -559,24 +559,19 @@ pub(super) fn install_toolchain(def: &LanguageDef, check: &str) -> Result<(), St
         format!("sudo -v && sudo sh -c '{}'", install)
     };
 
-    if !std::io::stdin().is_terminal() {
+    let prompt = format!(
+        "{} toolchain is missing (`{}` failed).\nrho can install it with:\n  {}\n\nInstall now?",
+        name, check, command
+    );
+    let answer = super::rho_ui::confirm(&prompt)
+        .map_err(|e| format!("failed to write prompt: {}", e))?;
+    let Some(answer) = answer else {
         return Err(format!(
             "{} toolchain is missing; install it with `{}`",
             name, command
         ));
-    }
-    println!("{} toolchain is missing (`{}` failed).", name, check);
-    println!("rho can install it with:\n  {}", command);
-    print!("Install now? [Y/n] ");
-    std::io::stdout()
-        .flush()
-        .map_err(|e| format!("failed to write prompt: {}", e))?;
-    let mut answer = String::new();
-    std::io::stdin()
-        .read_line(&mut answer)
-        .map_err(|e| format!("failed to read answer: {}", e))?;
-    let answer = answer.trim().to_ascii_lowercase();
-    if !(answer.is_empty() || answer == "y" || answer == "yes") {
+    };
+    if !answer {
         return Err(format!(
             "{} toolchain is required; installation declined",
             name
