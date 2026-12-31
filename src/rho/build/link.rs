@@ -475,6 +475,20 @@ pub(crate) fn build_with_llvm(
         ));
     }
 
+    // Clear intermediate artifacts (.o, .ll) that are only needed for linking.
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.ends_with(".o") || name.ends_with(".ll") {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+
     Ok(out)
 }
 
