@@ -18,8 +18,13 @@ pub fn logical_lines_with_starts(source: &str) -> Vec<(usize, String)> {
 
     for (index, raw_line) in source.lines().enumerate() {
         let line_no = index + 1;
-        let line = raw_line.trim();
+        let line = strip_line_comment(raw_line).trim();
         if let Some((start, current)) = pending.as_mut() {
+            // Blank lines and comment-only lines inside a continued expression
+            // are ignored, so comments can appear anywhere in a function body.
+            if line.is_empty() {
+                continue;
+            }
             current.push('\n');
             current.push_str(line);
             depth += paren_delta(line);
@@ -30,7 +35,7 @@ pub fn logical_lines_with_starts(source: &str) -> Vec<(usize, String)> {
             continue;
         }
 
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
             continue;
         }
         let line_depth = paren_delta(line);
@@ -56,6 +61,77 @@ pub fn format_parse_error(line_no: usize, source: &str, message: &str) -> String
         out.push_str(&format!("\n  {} | {}", line_no + offset, text.trim()));
     }
     out
+}
+
+/// Remove a `#` comment from one source line, keeping `#` inside quoted
+/// strings. Returns the part of the line before the comment.
+pub fn strip_line_comment(line: &str) -> &str {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, byte) in line.bytes().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Replace every `#` comment with spaces so byte offsets stay unchanged.
+/// Comments inside quoted strings are kept. Used by direct parser entry points
+/// so comments are accepted wherever whitespace or a newline is accepted.
+pub fn sanitize_comments(source: &str) -> std::borrow::Cow<'_, str> {
+    if !source.contains('#') {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    let bytes = source.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+    for (idx, byte) in bytes.iter().copied().enumerate() {
+        if in_comment {
+            if byte == b'\n' || byte == b'\r' {
+                in_comment = false;
+            } else {
+                out[idx] = b' ';
+            }
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'#' => {
+                out[idx] = b' ';
+                in_comment = true;
+            }
+            _ => {}
+        }
+    }
+    match String::from_utf8(out) {
+        Ok(text) => std::borrow::Cow::Owned(text),
+        Err(_) => std::borrow::Cow::Borrowed(source),
+    }
 }
 
 /// Parentheses opened minus closed on one line, ignoring quoted text and

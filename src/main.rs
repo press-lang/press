@@ -59,7 +59,10 @@ fn repl() {
             Ok(_) => {}
             Err(_) => break,
         }
-        let inpt = inpt.trim();
+        let inpt = press::parser::strip_line_comment(inpt.trim()).trim();
+        if inpt.is_empty() {
+            continue;
+        }
         if inpt == "exit" || inpt == "quit" {
             break;
         }

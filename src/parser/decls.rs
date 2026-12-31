@@ -11,6 +11,8 @@ pub struct Environment {
 
 /// Parse `import( module_name )` where module_name is alphanumeric, `/`, `_`, `-`, `.`
 pub fn parse_import(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let cleaned = sanitize_comments(i);
+    let i = cleaned.as_ref();
     // `import(` is 7 characters; content starts right after the opening paren.
     let r = &i[pos + 7..];
     let paren_end = r
@@ -40,6 +42,8 @@ pub fn parse_import(i: &str, pos: usize) -> Result<(Expr, usize), String> {
 
 /// Parse `return( expr )`
 pub fn parse_return(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let cleaned = sanitize_comments(i);
+    let i = cleaned.as_ref();
     // `return(` is 7 characters; content starts right after the opening paren.
     let r = &i[pos + 7..];
     let mut depth = 1usize;
@@ -170,6 +174,8 @@ fn parse_signature(sig: &str) -> Result<(String, Vec<String>, Option<String>), S
 }
 
 pub fn parse_def(i: &str, pos: usize, env: &mut Environment) -> Result<(Expr, usize), String> {
+    let cleaned = sanitize_comments(i);
+    let i = cleaned.as_ref();
     let rest = &i[pos..];
     if !rest.starts_with("def") {
         return Err("expected `def` at the start of a function definition".to_string());

@@ -119,6 +119,12 @@ fn codegen_string_literal() {
 }
 
 #[test]
+fn codegen_comments_inside_function_body() {
+    let src = "def (f(x))(\n  # double it\n  (\n    # add the value\n    x + # plus itself\n    x\n  )\n)\nf(5)\n";
+    assert_eq!(run_compiled(src), "");
+}
+
+#[test]
 fn codegen_boolean_and_null() {
     assert_eq!(run_compiled("true\n"), "");
     assert_eq!(run_compiled("false\n"), "");

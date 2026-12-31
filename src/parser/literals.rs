@@ -90,6 +90,8 @@ pub(super) fn parse_bool(i: &str, pos: usize, exp: &str) -> Result<(Expr, usize)
 }
 
 pub fn parse_value(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let cleaned = sanitize_comments(i);
+    let i = cleaned.as_ref();
     if let Ok(p) = parse_num(i, pos) {
         return Ok(p);
     }
@@ -146,6 +148,8 @@ pub fn parse_value(i: &str, pos: usize) -> Result<(Expr, usize), String> {
 /// Parse `update(name = expr)` or `update(a = 1, b = 2)`.
 /// The old unbracketed `update name = expr` form is rejected.
 pub fn parse_update(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let cleaned = sanitize_comments(i);
+    let i = cleaned.as_ref();
     let after_keyword = pos + 6;
     let open = skip_ws(i, after_keyword);
     if !i[open..].starts_with('(') {

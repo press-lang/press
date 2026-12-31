@@ -5,6 +5,8 @@ use super::*;
 /// `as alias` and an optional `"cmd"`) must appear inside the parens.
 /// The `steal( lib ) @ lang` form is no longer valid and is rejected.
 pub fn parse_steal(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let cleaned = sanitize_comments(i);
+    let i = cleaned.as_ref();
     let r = &i[pos + 5..];
     if !r.starts_with("(") {
         return Err("expected `(` after `steal`, e.g. `steal( lib @ python )`".to_string());
@@ -92,6 +94,8 @@ pub fn parse_steal(i: &str, pos: usize) -> Result<(Expr, usize), String> {
 /// Parse `use( library @ language )` — pull a stolen library's members into
 /// scope without a full-module bind. No alias, no custom command.
 pub fn parse_use(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let cleaned = sanitize_comments(i);
+    let i = cleaned.as_ref();
     let r = &i[pos + 3..];
     if !r.starts_with('(') {
         return Err("expected `(` after `use`, e.g. `use( lib @ python )`".to_string());

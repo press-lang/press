@@ -1,5 +1,7 @@
 use super::*;
 pub fn parse_block(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let cleaned = sanitize_comments(i);
+    let i = cleaned.as_ref();
     let r = &i[pos..];
     let bs = r.find('(').ok_or("expected `(` to start a block")?;
     // Find the matching ')' by tracking paren depth
@@ -58,6 +60,8 @@ pub fn parse_block(i: &str, pos: usize) -> Result<(Expr, usize), String> {
 }
 
 pub fn parse_loop(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let cleaned = sanitize_comments(i);
+    let i = cleaned.as_ref();
     let r = if i[pos..].starts_with("loop ") {
         &i[pos + 5..]
     } else {
@@ -165,6 +169,8 @@ pub(super) fn parse_paren_group(s: &str) -> Result<(Expr, usize), String> {
 /// Parse `try(body)(handler)`. The handler is evaluated only when the body
 /// produces an error value, with `err` bound to the message.
 pub fn parse_try(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let cleaned = sanitize_comments(i);
+    let i = cleaned.as_ref();
     let (r, keyword_len) = if i[pos..].starts_with("try ") {
         (&i[pos + 4..], 4)
     } else {
@@ -187,6 +193,8 @@ pub fn parse_try(i: &str, pos: usize) -> Result<(Expr, usize), String> {
 }
 
 pub fn parse_if(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let cleaned = sanitize_comments(i);
+    let i = cleaned.as_ref();
     let r = if i[pos..].starts_with("if ") {
         &i[pos + 3..]
     } else {

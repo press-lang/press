@@ -375,3 +375,53 @@ fn test_parse_update() {
     }
 }
 
+#[test]
+fn test_logical_lines_strip_comments_but_keep_string_hashes() {
+    let source = "update(x = 1) # trailing comment\nupdate(s = \"a # b\")\n# whole line\n";
+    let lines = press::parser::logical_lines(source);
+    assert_eq!(
+        lines,
+        vec!["update(x = 1)", "update(s = \"a # b\")"]
+    );
+}
+
+#[test]
+fn test_parse_function_with_comments_in_body() {
+    let src = "def (f(x))(\n  # add one\n  x + 1 # result\n)";
+    let mut env = Environment {
+        variables: std::collections::HashMap::new(),
+        functions: std::collections::HashMap::new(),
+        tags: Default::default(),
+        tagged_functions: Default::default(),
+    };
+    let (expr, end) = press_parse_def(src, 0, &mut env).expect("parse_def failed");
+    assert_eq!(end, src.len());
+    match expr {
+        Expr::FunctionDef(name, params, body) => {
+            assert_eq!(name, "f");
+            assert_eq!(params, vec!["x"]);
+            assert_eq!(
+                *body,
+                Expr::BinaryOp {
+                    op: press::BinOp::Add,
+                    left: Box::new(Expr::Variable("x".to_string())),
+                    right: Box::new(Expr::Number(1.0)),
+                }
+            );
+        }
+        _ => panic!("expected FunctionDef"),
+    }
+}
+
+#[test]
+fn test_parse_block_with_comments_between_expressions() {
+    let (expr, _) = press::parse_expr("(# first\n 1, # second\n 2)", 0)
+        .expect("parse_expr failed");
+    match expr {
+        Expr::Block(items) => {
+            assert_eq!(items, vec![Expr::Number(1.0), Expr::Number(2.0)]);
+        }
+        other => panic!("expected Block, got {:?}", other),
+    }
+}
+

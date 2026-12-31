@@ -1,5 +1,7 @@
 use super::*;
 pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let cleaned = sanitize_comments(i);
+    let i = cleaned.as_ref();
     let r = if i[pos..].starts_with("let ") {
         &i[pos + 4..]
     } else {
@@ -167,6 +169,8 @@ pub fn parse_let(i: &str, pos: usize) -> Result<(Expr, usize), String> {
 }
 
 pub fn parse_expr(i: &str, pos: usize) -> Result<(Expr, usize), String> {
+    let cleaned = sanitize_comments(i);
+    let i = cleaned.as_ref();
     if i[pos..].starts_with("let")
         && (i.len() == pos + 3
             || i.as_bytes().get(pos + 3) == Some(&b' ')

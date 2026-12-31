@@ -574,9 +574,8 @@ impl Interp {
                     tags: Default::default(),
                     tagged_functions: Default::default(),
                 };
-                // Parse all lines from the imported module
-                let lines: Vec<&str> = source.lines().collect();
-                for line in &lines {
+                // Parse all logical lines from the imported module
+                for (_line_no, line) in crate::parser::logical_lines_with_starts(&source) {
                     let line = line.trim();
                     if line.is_empty() || line.starts_with('#') {
                         continue;
@@ -588,7 +587,7 @@ impl Interp {
                     } else {
                         let (expr, end) = crate::parser::parse_expr(line, 0)
                             .map_err(|e| format!("parse error in imported '{}': {}", module, e))?;
-                        if !line[end..].trim().is_empty() {
+                        if end > line.len() || !line[end..].trim().is_empty() {
                             return Err(format!("trailing input in imported module '{}'", module));
                         }
                         // Evaluate top-level expressions in the imported env
