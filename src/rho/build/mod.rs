@@ -93,7 +93,8 @@ pub(super) fn cmd_build(args: &[String]) {
     let json = wants_json(args);
     let timings = wants_timings(args);
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("Usage: rho build [<path to main.pressl or project directory>] [--json] [--jobs N] [--codegen-units N] [--timings=json] [--dump-ir]");
+        println!("Usage: rho build [<path to main.pressl or project directory>] [--json] [--jobs N] [--codegen-units N] [--timings=json] [--dump-ir] [--keep-intermediates]");
+        println!("  --keep-intermediates: keep press.ll and .o files after the link (removed by default)");
         println!("  --jobs N: parallel stages (env installs, shim compiles); function codegen stays serial until §3.2 gate");
         println!("  --codegen-units N: deterministic codegen partition count (§19.3); default 1 preserves serial output");
         println!("  ARC is mandatory: reference counting cannot be disabled (there are no ARC flags)");
@@ -108,6 +109,7 @@ pub(super) fn cmd_build(args: &[String]) {
     let arc = true;
     let mut debug = false;
     let mut dump_ir = false;
+    let mut keep_intermediates = false;
     let mut iter = args.iter().peekable();
     while let Some(arg) = iter.next() {
         if arg == "--json" || arg == "--timings" || arg == "--timings=json" {
@@ -115,6 +117,10 @@ pub(super) fn cmd_build(args: &[String]) {
         }
         if arg == "--dump-ir" || arg == "--dump-wasm-ir" {
             dump_ir = true;
+            continue;
+        }
+        if arg == "--keep-intermediates" {
+            keep_intermediates = true;
             continue;
         }
         if arg.starts_with("--timings") {
@@ -204,6 +210,7 @@ pub(super) fn cmd_build(args: &[String]) {
             codegen_units,
             arc,
             debug,
+            keep_intermediates,
         );
         progress.finish(result);
     });
@@ -295,6 +302,7 @@ pub(super) fn run_build(
     codegen_units: usize,
     arc: bool,
     debug: bool,
+    keep_intermediates: bool,
 ) -> Result<PathBuf, String> {
     // Standalone Rust guest crate project: a Cargo.toml with no Press source
     // entry point is built for wasm32-unknown-unknown and wrapped in a native
@@ -375,6 +383,7 @@ pub(super) fn run_build(
         arc,
         debug,
         list.plugins,
+        keep_intermediates,
     )
 }
 

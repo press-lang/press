@@ -30,7 +30,7 @@ fn temp_project(name: &str) -> PathBuf {
 fn build(dir: &Path) -> PathBuf {
     let rho = env!("CARGO_BIN_EXE_rho");
     let output = Command::new(rho)
-        .args(["build", dir.to_str().unwrap(), "--json"])
+        .args(["build", dir.to_str().unwrap(), "--json", "--keep-intermediates"])
         .output()
         .expect("failed to run rho build");
     assert!(
@@ -102,6 +102,7 @@ fn parallel_codegen_objects_are_job_count_invariant() {
                 "build",
                 dir.to_str().unwrap(),
                 "--json",
+                "--keep-intermediates",
                 "--codegen-units",
                 "4",
                 "--jobs",

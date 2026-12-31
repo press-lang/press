@@ -212,6 +212,7 @@ pub(crate) fn build_with_llvm(
     arc: bool,
     debug: bool,
     plugin_binary: bool,
+    keep_intermediates: bool,
 ) -> Result<PathBuf, String> {
     // Use the entry point the caller named, or find a single one:
     // pressSRC/main.pressl, otherwise main.pressl.
@@ -475,14 +476,17 @@ pub(crate) fn build_with_llvm(
         ));
     }
 
-    // Clear intermediate artifacts (.o, .ll) that are only needed for linking.
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.ends_with(".o") || name.ends_with(".ll") {
-                        let _ = std::fs::remove_file(&path);
+    // Clear intermediate artifacts (.o, .ll) that are only needed for linking,
+    // unless the caller asked to keep them (for example to inspect the IR).
+    if !keep_intermediates {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        if name.ends_with(".o") || name.ends_with(".ll") {
+                            let _ = std::fs::remove_file(&path);
+                        }
                     }
                 }
             }

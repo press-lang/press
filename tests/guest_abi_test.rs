@@ -225,7 +225,7 @@ double capabilities(void) {
         std::env::var("PATH").unwrap_or_default()
     );
     let build = Command::new(rho)
-        .args(["build", "--json"])
+        .args(["build", "--json", "--keep-intermediates"])
         .current_dir(&dir)
         .env("PATH", &path)
         .env("PRESS_RHO_HOME", dir.join(".rho"))
@@ -306,7 +306,7 @@ long long call_press_add(long long a, long long b) {
         std::env::var("PATH").unwrap_or_default()
     );
     let build = Command::new(rho)
-        .args(["build", "--json"])
+        .args(["build", "--json", "--keep-intermediates"])
         .current_dir(&dir)
         .env("PATH", &path)
         .env("PRESS_RHO_HOME", dir.join(".rho"))

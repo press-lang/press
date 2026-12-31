@@ -125,7 +125,7 @@ fn run_rho_build(dir: &Path) -> std::process::Output {
     );
     let home = dir.join(".rho");
     Command::new(rho)
-        .args(["build", "--json"])
+        .args(["build", "--json", "--keep-intermediates"])
         .current_dir(dir)
         .env("PATH", path)
         .env("PRESS_RHO_HOME", &home)

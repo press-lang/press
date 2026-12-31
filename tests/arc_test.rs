@@ -23,7 +23,7 @@ fn temp_project(name: &str, program: &str) -> PathBuf {
 fn build(dir: &Path) -> String {
     let rho = env!("CARGO_BIN_EXE_rho");
     let output = Command::new(rho)
-        .args(["build", dir.to_str().unwrap()])
+        .args(["build", dir.to_str().unwrap(), "--keep-intermediates"])
         .output()
         .expect("run rho build");
     assert!(

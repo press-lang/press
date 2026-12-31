@@ -82,7 +82,7 @@ spin(2000, 0)\n";
 
     let home = dir.join("rho-home");
     let output = Command::new(env!("CARGO_BIN_EXE_rho"))
-        .args(["build", dir.to_str().unwrap()])
+        .args(["build", dir.to_str().unwrap(), "--keep-intermediates"])
         .env("PRESS_TARGET", target)
         .env("PRESS_RHO_HOME", &home)
         .output()

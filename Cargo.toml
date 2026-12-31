@@ -6,7 +6,7 @@ default-members = ["."]
 name = "press"
 version = "0.1.0"
 edition = "2021"
-repository = "https://github.com/jason/press"
+repository = "https://github.com/press-lang/press"
 default-run = "rho"
 
 [features]

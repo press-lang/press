@@ -93,7 +93,7 @@ fn build(dir: &Path) -> std::process::Output {
         std::env::var("PATH").unwrap_or_default()
     );
     Command::new(rho)
-        .args(["build", "--json"])
+        .args(["build", "--json", "--keep-intermediates"])
         .current_dir(dir)
         .env("PATH", path)
         .env("PRESS_RHO_HOME", dir.join(".rho"))
