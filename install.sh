@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# DEVELOPER BUILD SCRIPT ONLY. This is not the official install path.
+# Normal users install from GitHub releases (deb, rpm, pacman package, or the
+# Linux .tar.gz archive). CI uses the release packages and `rho CI`.
+# The official install path is documented in README.md.
+#
 # Install presslang and rho (the TUI app) from source.
 #
 # Supported systems: Linux (x86_64, aarch64, i686), macOS (x86_64, arm64) and

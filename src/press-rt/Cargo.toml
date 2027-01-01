@@ -26,7 +26,7 @@ panic = "abort"
 
 # §20.5 verification only: never linked into the shipped staticlib, and
 # `rho build`'s plain `cargo build` does not compile them. Licence review:
-# ../../docs/dependency-licence-review.md (plan §16.2). The loom types are
+# ../../press.wiki/Dependency-Licence-Review.md (plan §16.2). The loom types are
 # swapped in by `#[cfg(loom)]` in src/arc.rs, so loom runs are
 # `RUSTFLAGS="--cfg loom" cargo test --lib loom_` (test builds only).
 [lints.rust]

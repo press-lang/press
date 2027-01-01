@@ -528,6 +528,10 @@ pub struct RhoList {
     /// rewrites the file.
     #[serde(default)]
     pub plugins: bool,
+    /// CI verification key for `rho CI` commands. `rho init` writes a valid
+    /// key. `rho build` keeps it when it rewrites the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 impl RhoList {
@@ -538,6 +542,7 @@ impl RhoList {
             runtimes: std::collections::BTreeMap::new(),
             bridge: Vec::new(),
             plugins: false,
+            key: None,
         }
     }
 
@@ -565,6 +570,74 @@ impl RhoList {
     pub fn runtime_pin(&self, language: &str) -> Option<&RuntimePin> {
         self.runtimes.get(language)
     }
+}
+
+/// Check a CI verification key against the required shape: at least 20
+/// characters, at least 10 letters, at least 5 digits and at least 5 special
+/// symbols.
+pub fn validate_ci_key(key: &str) -> Result<(), String> {
+    let chars: Vec<char> = key.chars().collect();
+    let letters = chars.iter().filter(|c| c.is_ascii_alphabetic()).count();
+    let digits = chars.iter().filter(|c| c.is_ascii_digit()).count();
+    let symbols = chars
+        .iter()
+        .filter(|c| c.is_ascii() && !c.is_ascii_alphanumeric() && !c.is_ascii_whitespace())
+        .count();
+    if chars.len() < 20 {
+        return Err(format!(
+            "CI key is too short: {} characters, need at least 20",
+            chars.len()
+        ));
+    }
+    if letters < 10 {
+        return Err(format!(
+            "CI key needs at least 10 letters, found {letters}"
+        ));
+    }
+    if digits < 5 {
+        return Err(format!("CI key needs at least 5 digits, found {digits}"));
+    }
+    if symbols < 5 {
+        return Err(format!(
+            "CI key needs at least 5 special symbols, found {symbols}"
+        ));
+    }
+    Ok(())
+}
+
+/// Make a random CI key that meets [`validate_ci_key`].
+pub fn generate_ci_key() -> String {
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut state = seed | 1;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const DIGITS: &[u8] = b"0123456789";
+    const SYMBOLS: &[u8] = b"!@#$%^&*()-_=+[]{}:;,.?/~";
+    let mut chars: Vec<char> = Vec::new();
+    for i in 0..12 {
+        chars.push(LETTERS[(next() % LETTERS.len() as u64) as usize] as char);
+        if i < 6 {
+            chars.push(DIGITS[(next() % DIGITS.len() as u64) as usize] as char);
+        }
+        if i < 6 {
+            chars.push(SYMBOLS[(next() % SYMBOLS.len() as u64) as usize] as char);
+        }
+    }
+    // Fisher-Yates shuffle so the character classes are mixed.
+    for i in (1..chars.len()).rev() {
+        let j = (next() % (i as u64 + 1)) as usize;
+        chars.swap(i, j);
+    }
+    chars.into_iter().collect()
 }
 
 #[cfg(test)]

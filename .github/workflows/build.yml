@@ -299,7 +299,24 @@ jobs:
           path: dist
 
       - name: Make Linux binaries executable
-        run: chmod +x dist/linux/presslang dist/linux/rho
+        run: |
+          chmod +x dist/linux/presslang dist/linux/rho \
+            dist/linux/press_wasm_compiler dist/linux/wasm_frontend_default \
+            dist/linux/press-window
+
+      - name: Build tarball
+        run: |
+          mkdir -p dist/tarball/press/bin
+          cp dist/linux/presslang dist/linux/rho \
+            dist/linux/press_wasm_compiler dist/linux/wasm_frontend_default \
+            dist/linux/press-window dist/tarball/press/bin/
+          tar -C dist/tarball -czf dist/press-linux-x86_64.tar.gz press
+
+      - name: Write checksums
+        run: |
+          ( cd dist && sha256sum presslang.deb presslang.rpm \
+            presslang.pkg.tar.zst press-linux-x86_64.tar.gz rho presslang \
+            > SHA256SUMS )
 
       - name: Create release
         env:
@@ -309,7 +326,8 @@ jobs:
         run: |
           # Re-running a tag build updates the existing release assets.
           assets="dist/linux/presslang dist/linux/rho \
-            dist/presslang.deb dist/presslang.rpm dist/presslang.pkg.tar.zst"
+            dist/presslang.deb dist/presslang.rpm dist/presslang.pkg.tar.zst \
+            dist/press-linux-x86_64.tar.gz dist/SHA256SUMS"
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" $assets --repo "$REPO" --clobber
           else

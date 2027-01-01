@@ -4,7 +4,7 @@
 //! (`src/bridge.rs`). The host bridge is removed: every library is compiled
 //! to a WASM guest and lowered through `wasm_lower`. What remains here is
 //! source scanning for member names/arities, native-file detection, symbol
-//! sanitizing, and the fixed Guest ABI v1 names (see `docs/GUEST-ABI-V1.md`).
+//! sanitizing, and the fixed Guest ABI v1 names (see `press.wiki/Guest-ABI.md`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,21 @@ pub const GUEST_ABI_IMPORTS: &[&str] = &[
     "press_string",
     "press_array",
     "press_object",
+    // Process and stdio (#29).
+    "press_exec",
+    "press_pipe_start",
+    "press_pipe_write",
+    "press_pipe_read",
+    "press_pipe_wait",
+    "press_pipe_close",
+    // Terminal/TTY (#30).
+    "press_term_is_tty",
+    "press_term_size",
+    "press_term_raw_mode",
+    "press_term_write",
+    "press_term_poll",
+    "press_term_read_key",
+    "press_term_mouse",
 ];
 
 /// Stable callback id for a Press function name (FNV-1a, 64-bit).

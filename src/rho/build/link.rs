@@ -213,6 +213,7 @@ pub(crate) fn build_with_llvm(
     debug: bool,
     plugin_binary: bool,
     keep_intermediates: bool,
+    release: bool,
 ) -> Result<PathBuf, String> {
     // Use the entry point the caller named, or find a single one:
     // pressSRC/main.pressl, otherwise main.pressl.
@@ -456,6 +457,11 @@ pub(crate) fn build_with_llvm(
             format!("assembly -> executable failed ({e})")
         })?;
 
+    if release {
+        progress.step("Strip executable", || strip_executable(&out))?;
+        progress.log(format!("stripped debug info and symbols from {}", out.display()));
+    }
+
     if let Some((manifest, _)) = &plugin_server {
         press::plugins::embed_manifest(&out, manifest)?;
         progress.log(format!(
@@ -494,6 +500,28 @@ pub(crate) fn build_with_llvm(
     }
 
     Ok(out)
+}
+
+/// Remove debug info and symbols from a linked executable. Tries LLVM's strip
+/// first, then the system `strip`.
+fn strip_executable(out: &Path) -> Result<(), String> {
+    let mut last_error = String::new();
+    for tool in ["llvm-strip-21", "llvm-strip", "strip"] {
+        match Command::new(tool).arg(out).output() {
+            Ok(output) if output.status.success() => return Ok(()),
+            Ok(output) => {
+                last_error = format!(
+                    "{} failed: {}",
+                    tool,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            Err(e) => last_error = format!("{tool}: {e}"),
+        }
+    }
+    Err(format!(
+        "--release needs a strip tool (llvm-strip or strip): {last_error}"
+    ))
 }
 
 /// Footer marker appended after the embedded `press-window` host. `press-rt`

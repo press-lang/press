@@ -24,7 +24,9 @@ pub(super) fn init_project(root: &Path) -> Result<(), String> {
         "steal( @python )\nprint(\"hello world\")@python\n",
     )
         .map_err(|e| format!("failed to write {}: {e}", main_file.display()))?;
-    let text = serde_json::to_string_pretty(&RhoList::new())
+    let mut list = RhoList::new();
+    list.key = Some(press::ecosystem::generate_ci_key());
+    let text = serde_json::to_string_pretty(&list)
         .map_err(|e| format!("failed to serialize rho.list: {e}"))?;
     fs::write(&rho_list, text)
         .map_err(|e| format!("failed to write {}: {e}", rho_list.display()))?;
@@ -230,6 +232,7 @@ pub(super) fn write_rho_list(root: &Path, entries: &[RhoEntry]) -> Result<RhoLis
         list.runtimes = existing.runtimes;
         list.bridge = existing.bridge;
         list.plugins = existing.plugins;
+        list.key = existing.key;
     }
     for e in entries {
         list.add(e.language.clone(), e.library.clone(), e.command.clone());
@@ -239,4 +242,100 @@ pub(super) fn write_rho_list(root: &Path, entries: &[RhoEntry]) -> Result<RhoLis
         .map_err(|e| format!("failed to serialize rho.list: {}", e))?;
     fs::write(&path, text).map_err(|e| format!("failed to write rho.list: {}", e))?;
     Ok(list)
+}
+
+/// Hash of every file that changes build output: project `.pressl` sources,
+/// `guest/` crates and `ecosystems/*.toml` overrides. Used to invalidate stale
+/// caches when the source changes.
+pub(super) fn source_fingerprint(root: &Path) -> String {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    collect_fingerprint_files(root, root, &mut files);
+    files.sort();
+    let mut blobs: Vec<Vec<u8>> = Vec::new();
+    for (rel, path) in files {
+        blobs.push(rel.into_bytes());
+        if let Ok(bytes) = fs::read(&path) {
+            blobs.push(bytes);
+        }
+    }
+    let refs: Vec<&[u8]> = blobs.iter().map(|b| b.as_slice()).collect();
+    press::sha256::hex_digest(&refs)
+}
+
+fn collect_fingerprint_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_dir() {
+            if name.starts_with('.')
+                || name == "target"
+                || name == "node_modules"
+                || name == "pressINDEX"
+            {
+                continue;
+            }
+            collect_fingerprint_files(root, &path, out);
+        } else {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .to_string();
+            let wanted = name.ends_with(".pressl")
+                || rel.starts_with("guest/")
+                || (rel.starts_with("ecosystems/") && name.ends_with(".toml"));
+            if wanted {
+                out.push((rel, path));
+            }
+        }
+    }
+}
+
+/// Delete generated build files and environment markers for `languages`.
+/// `rho build` calls this when the source hash changes or `--refresh` is set;
+/// `rho clean` calls it directly.
+pub(super) fn refresh_generated_caches(
+    root: &Path,
+    store: &EnvironmentStore,
+    languages: &[String],
+) -> Result<(), String> {
+    let index = root.join("pressINDEX");
+    if index.is_dir() {
+        fs::remove_dir_all(&index)
+            .map_err(|e| format!("failed to remove {}: {}", index.display(), e))?;
+    }
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_file()
+            && (name == "press.ll"
+                || name.ends_with(".o")
+                || name == "press_plugins_gen.rs")
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    for lang in languages {
+        let canonical = press::ecosystem::resolve_language(lang)
+            .map(|def| def.key)
+            .unwrap_or_else(|_| lang.clone());
+        let sandbox = store.language_dir(&canonical);
+        for dir in [root.to_path_buf(), sandbox.clone()] {
+            for base in [lang.as_str(), canonical.as_str()] {
+                for ext in ["rs", "go", "py", "js", "ts", "lua", "rb"] {
+                    let _ = fs::remove_file(dir.join(format!("{base}.{ext}")));
+                }
+            }
+        }
+        let _ = fs::remove_file(sandbox.join(".rho-environment.json"));
+    }
+    Ok(())
+}
+
+/// Stamp file recording the source hash of the last build in `root`.
+pub(super) fn source_stamp_path(root: &Path) -> PathBuf {
+    root.join(".rho-source-hash")
 }

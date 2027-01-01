@@ -20,7 +20,7 @@ use egui::{
     TextureId, Vec2,
 };
 
-// press:window capability imports (docs/GUEST-ABI-V1.md).
+// press:window capability imports (press.wiki/Guest-ABI.md).
 #[link(wasm_import_module = "press:window")]
 extern "C" {
     fn create(width: i32, height: i32) -> i64;

@@ -2,7 +2,7 @@
 //!
 //! Targets `wasm32-unknown-unknown` only and has no dependencies. The host
 //! side is `press-rt` + the `press-window` process (see
-//! `docs/GUEST-ABI-V1.md`).
+//! `press.wiki/Guest-ABI.md`).
 
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
@@ -238,3 +238,150 @@ impl Window {
         unsafe { get_text(self.id, buf.as_mut_ptr() as i32, buf.len() as i32) }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Process and stdio API (Guest ABI v1 module `press`)
+// ---------------------------------------------------------------------------
+
+#[link(wasm_import_module = "press")]
+extern "C" {
+    fn press_exec(
+        args_ptr: i32,
+        args_len: i32,
+        out_ptr: i32,
+        out_cap: i32,
+        err_ptr: i32,
+        err_cap: i32,
+    ) -> i64;
+    fn press_pipe_start(args_ptr: i32, args_len: i32) -> i64;
+    fn press_pipe_write(handle: i64, ptr: i32, len: i32) -> i32;
+    fn press_pipe_read(handle: i64, stream: i32, ptr: i32, cap: i32) -> i32;
+    fn press_pipe_wait(handle: i64) -> i32;
+    fn press_pipe_close(handle: i64) -> i32;
+    fn press_term_is_tty() -> i32;
+    fn press_term_size(out_ptr: i32) -> i32;
+    fn press_term_raw_mode(on: i32) -> i32;
+    fn press_term_write(ptr: i32, len: i32) -> i32;
+    fn press_term_poll(timeout_ms: i32) -> i32;
+    fn press_term_read_key(ptr: i32, cap: i32, timeout_ms: i32) -> i32;
+    fn press_term_mouse(on: i32) -> i32;
+}
+
+/// Build the NUL-separated argv bytes the process API expects.
+fn encode_argv(argv: &[&str]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for arg in argv {
+        bytes.extend_from_slice(arg.as_bytes());
+        bytes.push(0);
+    }
+    bytes
+}
+
+/// Run one command and wait for it. Returns the exit code (or a negative
+/// value on error: -1 cannot start, -2 invalid argv). `out` and `err` receive
+/// up to their length of stdout and stderr.
+pub fn exec(argv: &[&str], out: &mut [u8], err: &mut [u8]) -> i64 {
+    let args = encode_argv(argv);
+    unsafe {
+        press_exec(
+            args.as_ptr() as i32,
+            args.len() as i32,
+            out.as_mut_ptr() as i32,
+            out.len() as i32,
+            err.as_mut_ptr() as i32,
+            err.len() as i32,
+        )
+    }
+}
+
+/// A child process with stdin/stdout/stderr pipes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Process {
+    handle: i64,
+}
+
+impl Process {
+    /// Start a process. Returns `None` when the command cannot start.
+    pub fn start(argv: &[&str]) -> Option<Self> {
+        let args = encode_argv(argv);
+        let handle = unsafe { press_pipe_start(args.as_ptr() as i32, args.len() as i32) };
+        (handle > 0).then_some(Process { handle })
+    }
+
+    /// Write bytes to the child's stdin. Returns bytes written or -1.
+    pub fn write(&self, bytes: &[u8]) -> i32 {
+        unsafe { press_pipe_write(self.handle, bytes.as_ptr() as i32, bytes.len() as i32) }
+    }
+
+    /// Read ready bytes from stdout (`stream = 1`) or stderr (`stream = 2`).
+    /// Returns bytes read, 0 when none are ready, or -1 for a bad handle.
+    pub fn read(&self, stream: i32, buf: &mut [u8]) -> i32 {
+        unsafe {
+            press_pipe_read(
+                self.handle,
+                stream,
+                buf.as_mut_ptr() as i32,
+                buf.len() as i32,
+            )
+        }
+    }
+
+    /// Wait for the process and return its exit code (-1 on error).
+    pub fn wait(&self) -> i32 {
+        unsafe { press_pipe_wait(self.handle) }
+    }
+
+    /// Stop the process if it still runs and free the handle.
+    pub fn close(&self) -> i32 {
+        unsafe { press_pipe_close(self.handle) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Terminal/TTY API (Guest ABI v1 module `press`)
+// ---------------------------------------------------------------------------
+
+/// True when stdin and stdout are a terminal.
+pub fn terminal_is_tty() -> bool {
+    unsafe { press_term_is_tty() != 0 }
+}
+
+/// Terminal size as `(columns, rows)`. Returns `None` when there is no TTY.
+pub fn terminal_size() -> Option<(i32, i32)> {
+    let mut out = [0i32; 2];
+    let rc = unsafe { press_term_size(out.as_mut_ptr() as i32) };
+    (rc == 1).then_some((out[0], out[1]))
+}
+
+/// Turn raw mode on or off. Returns 0 on success, -1 on error.
+pub fn terminal_raw_mode(on: bool) -> i32 {
+    unsafe { press_term_raw_mode(i32::from(on)) }
+}
+
+/// Write bytes to the terminal.
+pub fn terminal_write(bytes: &[u8]) -> i32 {
+    unsafe { press_term_write(bytes.as_ptr() as i32, bytes.len() as i32) }
+}
+
+/// 1 when a key byte is ready, 0 on timeout.
+pub fn terminal_poll(timeout_ms: i32) -> bool {
+    unsafe { press_term_poll(timeout_ms) != 0 }
+}
+
+/// Read one key event (UTF-8 bytes or a raw escape sequence). Returns the
+/// byte count, 0 on timeout, or -1 on EOF/error.
+pub fn terminal_read_key(buf: &mut [u8], timeout_ms: i32) -> i32 {
+    unsafe {
+        press_term_read_key(
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+            timeout_ms,
+        )
+    }
+}
+
+/// Enable or disable SGR mouse reporting. Returns 0 on success.
+pub fn terminal_mouse(on: bool) -> i32 {
+    unsafe { press_term_mouse(i32::from(on)) }
+}
+

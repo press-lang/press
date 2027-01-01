@@ -93,7 +93,9 @@ pub(super) fn cmd_build(args: &[String]) {
     let json = wants_json(args);
     let timings = wants_timings(args);
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("Usage: rho build [<path to main.pressl or project directory>] [--json] [--jobs N] [--codegen-units N] [--timings=json] [--dump-ir] [--keep-intermediates]");
+        println!("Usage: rho build [<path to main.pressl or project directory>] [--json] [--release] [--refresh] [--jobs N] [--codegen-units N] [--timings=json] [--dump-ir] [--keep-intermediates]");
+        println!("  --release: strip debug info and symbols from the linked executable");
+        println!("  --refresh: ignore cached build output and rebuild from source");
         println!("  --keep-intermediates: keep press.ll and .o files after the link (removed by default)");
         println!("  --jobs N: parallel stages (env installs, shim compiles); function codegen stays serial until §3.2 gate");
         println!("  --codegen-units N: deterministic codegen partition count (§19.3); default 1 preserves serial output");
@@ -110,6 +112,8 @@ pub(super) fn cmd_build(args: &[String]) {
     let mut debug = false;
     let mut dump_ir = false;
     let mut keep_intermediates = false;
+    let mut release = false;
+    let mut refresh = false;
     let mut iter = args.iter().peekable();
     while let Some(arg) = iter.next() {
         if arg == "--json" || arg == "--timings" || arg == "--timings=json" {
@@ -121,6 +125,14 @@ pub(super) fn cmd_build(args: &[String]) {
         }
         if arg == "--keep-intermediates" {
             keep_intermediates = true;
+            continue;
+        }
+        if arg == "--release" {
+            release = true;
+            continue;
+        }
+        if arg == "--refresh" {
+            refresh = true;
             continue;
         }
         if arg.starts_with("--timings") {
@@ -211,6 +223,8 @@ pub(super) fn cmd_build(args: &[String]) {
             arc,
             debug,
             keep_intermediates,
+            release,
+            refresh,
         );
         progress.finish(result);
     });
@@ -303,6 +317,8 @@ pub(super) fn run_build(
     arc: bool,
     debug: bool,
     keep_intermediates: bool,
+    release: bool,
+    refresh: bool,
 ) -> Result<PathBuf, String> {
     // Standalone Rust guest crate project: a Cargo.toml with no Press source
     // entry point is built for wasm32-unknown-unknown and wrapped in a native
@@ -341,6 +357,25 @@ pub(super) fn run_build(
     let store = EnvironmentStore::from_env();
     fs::create_dir_all(store.root())
         .map_err(|e| format!("failed to create {}: {}", store.root().display(), e))?;
+
+    // Invalidate stale guest caches when the sources or local ecosystems
+    // change, and when `--refresh` is passed.
+    let fingerprint = source_fingerprint(root);
+    let stamp = source_stamp_path(root);
+    let previous = fs::read_to_string(&stamp).ok();
+    let stale = refresh || previous.as_deref().map(str::trim) != Some(fingerprint.as_str());
+    if stale {
+        let languages: Vec<String> = read_existing_rho_list(root)
+            .map(|list| list.languages.keys().cloned().collect())
+            .unwrap_or_default();
+        refresh_generated_caches(root, &store, &languages)?;
+        progress.log(if refresh {
+            "refreshing caches (--refresh)".to_string()
+        } else {
+            "source changed; clearing stale build caches".to_string()
+        });
+    }
+    let _ = fs::write(&stamp, format!("{fingerprint}\n"));
 
     let mut list = progress.step("Scan .pressl files", || {
         let entries = scan_pressl_files(&root)?;
@@ -384,6 +419,7 @@ pub(super) fn run_build(
         debug,
         list.plugins,
         keep_intermediates,
+        release,
     )
 }
 

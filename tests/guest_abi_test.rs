@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! Guest ABI v1 lane proof (`docs/GUEST-ABI-V1.md`).
+//! Guest ABI v1 lane proof (`press.wiki/Guest-ABI.md`).
 //!
 //! Two halves:
 //! 1. The fixed `press` import table and its named errors: unknown names,

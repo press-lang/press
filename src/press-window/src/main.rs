@@ -43,7 +43,7 @@ const R_WINDOW: u8 = 0x81;
 const R_POLL: u8 = 0x82;
 const R_TEXT: u8 = 0x83;
 
-// Event kinds (docs/GUEST-ABI-V1.md).
+// Event kinds (press.wiki/Guest-ABI.md).
 const E_KEY_DOWN: i32 = 1;
 const E_KEY_UP: i32 = 2;
 const E_MOUSE_MOVE: i32 = 3;

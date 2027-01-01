@@ -1122,7 +1122,7 @@ fn is_wasi_module(m: &str) -> bool {
     m == "wasi_snapshot_preview1" || m == "wasi_unstable"
 }
 
-/// One fixed Guest ABI v1 import (`docs/GUEST-ABI-V1.md`, module `press`).
+/// One fixed Guest ABI v1 import (`press.wiki/Guest-ABI.md`, module `press`).
 /// `ptrs` lists the wasm parameters that carry guest linear-memory offsets;
 /// the generated thunk translates them with the module's memory base.
 struct GuestAbiImport {
@@ -1185,6 +1185,86 @@ const GUEST_ABI_IMPORTS: &[GuestAbiImport] = &[
         name: "press_object",
         params: &[],
         results: &[WTy::I64],
+        ptrs: &[],
+    },
+    // Process and stdio API (#29).
+    GuestAbiImport {
+        name: "press_exec",
+        params: &[WTy::I32, WTy::I32, WTy::I32, WTy::I32, WTy::I32, WTy::I32],
+        results: &[WTy::I64],
+        ptrs: &[0, 2, 4],
+    },
+    GuestAbiImport {
+        name: "press_pipe_start",
+        params: &[WTy::I32, WTy::I32],
+        results: &[WTy::I64],
+        ptrs: &[0],
+    },
+    GuestAbiImport {
+        name: "press_pipe_write",
+        params: &[WTy::I64, WTy::I32, WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[1],
+    },
+    GuestAbiImport {
+        name: "press_pipe_read",
+        params: &[WTy::I64, WTy::I32, WTy::I32, WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[2],
+    },
+    GuestAbiImport {
+        name: "press_pipe_wait",
+        params: &[WTy::I64],
+        results: &[WTy::I32],
+        ptrs: &[],
+    },
+    GuestAbiImport {
+        name: "press_pipe_close",
+        params: &[WTy::I64],
+        results: &[WTy::I32],
+        ptrs: &[],
+    },
+    // Terminal/TTY API (#30).
+    GuestAbiImport {
+        name: "press_term_is_tty",
+        params: &[],
+        results: &[WTy::I32],
+        ptrs: &[],
+    },
+    GuestAbiImport {
+        name: "press_term_size",
+        params: &[WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[0],
+    },
+    GuestAbiImport {
+        name: "press_term_raw_mode",
+        params: &[WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[],
+    },
+    GuestAbiImport {
+        name: "press_term_write",
+        params: &[WTy::I32, WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[0],
+    },
+    GuestAbiImport {
+        name: "press_term_poll",
+        params: &[WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[],
+    },
+    GuestAbiImport {
+        name: "press_term_read_key",
+        params: &[WTy::I32, WTy::I32, WTy::I32],
+        results: &[WTy::I32],
+        ptrs: &[0],
+    },
+    GuestAbiImport {
+        name: "press_term_mouse",
+        params: &[WTy::I32],
+        results: &[WTy::I32],
         ptrs: &[],
     },
 ];

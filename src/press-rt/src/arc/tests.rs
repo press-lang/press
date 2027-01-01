@@ -102,7 +102,7 @@ fn xorshift(state: &mut u64) -> u64 {
 /// Plan §20.5.1: random retain/release/store/free sequences checked
 /// against a plain integer model, with fixed seeds so a failure repeats.
 /// This local generator predates the `proptest` adoption (licence review:
-/// `docs/dependency-licence-review.md`); it stays as the fast, fully
+/// `press.wiki/Dependency-Licence-Review.md`); it stays as the fast, fully
 /// deterministic regression, and the `proptest` cases below cover the
 /// same property with shrinkable random inputs.
 #[test]
@@ -163,7 +163,7 @@ fn random_retain_release_matches_model() {
 }
 
 /// Plan §20.5.1 with `proptest` (licence reviewed, see
-/// `docs/dependency-licence-review.md`): block sizing model. `aux` must
+/// `press.wiki/Dependency-Licence-Review.md`): block sizing model. `aux` must
 /// round the payload up to 16-byte units, the payload must be zeroed, and
 /// a fresh block starts at strong=1/weak=0 with the requested kind.
 /// A deterministic seed keeps failures reproducible (plan §20.5).

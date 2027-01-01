@@ -1,0 +1,22 @@
+# Local override: same Python entry as the built-in registry, plus the
+# project-only alias `pyci`.
+key = "python"
+name = "Python"
+aliases = ["py", "py3", "pyci"]
+manager = "pip"
+install = "pip3 install --target {sandbox} {lib}"
+tool = "python3 -m pip --version"
+pkg_apt = "python3-pip"
+pkg_dnf = "python3-pip"
+pkg_zypper = "python3-pip"
+pkg_pacman = "python-pip"
+backend = "process"
+import_t = "import {lib}"
+shim = "libpress_shim_python.so"
+frontend = "press_wasm_compiler python {lib} {sandbox} {output}"
+frontend_tool = "press_wasm_compiler --version"
+frontend_version = "press_wasm_compiler --version"
+threadsafe = "free"
+runtime = "cpython-wasi"
+wasm_target = "wasm32-wasip1"
+imports = ["press", "wasi_snapshot_preview1"]

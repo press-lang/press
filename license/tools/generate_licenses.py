@@ -459,7 +459,7 @@ def main(argv: list[str]) -> int:
         "- Nested crates (`src/press-rt/`) have their own Cargo.lock files and\n"
         "  are not part of the root lock above; the old Rust shim crates under\n"
         "  `src/backends/` were deleted and are documented in\n"
-        "  `docs/dependency-licence-review.md`.\n"
+        "  `press.wiki/Dependency-Licence-Review.md`.\n"
         "- Build tools invoked by `rho build` (language package managers and\n"
         "  `ld.lld`) are external programs, not linked libraries; their\n"
         "  licences govern those tools, not binaries press produces (other\n"

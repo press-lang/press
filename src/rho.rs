@@ -70,6 +70,8 @@ fn dispatch(args: &[String]) {
     match args[0].as_str() {
         "help" | "--help" | "-h" => cmd_help(),
         "build" => cmd_build(&args[1..]),
+        "ci" => cmd_ci(&args[1..]),
+        "clean" => cmd_clean(),
         "init" => cmd_init(),
         "code" => cmd_code(&args[1..]),
         "wiki" => cmd_wiki(&args[1..]),
@@ -110,6 +112,11 @@ fn print_usage() {
     println!("  rho wiki <page>     Print one page of the press wiki as markdown to stdout;");
     println!("                      `rho wiki --list` lists all page names. Page names match");
     println!("                      without regard to case, spaces or dashes.");
+    println!("  rho CI <command>    Non-interactive commands for CI, guarded by the `key` in");
+    println!("                      rho.list: `rho CI --build <file> <key> [--release]`,");
+    println!("                      `rho CI install <@lang> <key>`, `rho CI remove <@lang> <key>`,");
+    println!("                      `rho CI plug <github-link> <key>`, `rho CI unplug <name> <key>`");
+    println!("  rho clean           Delete generated build files and stale environment markers");
     println!("  rho help            Show this guide");
     println!("  rho                 (in a terminal) Choose init, build, code, manage, update, or help from a menu");
     println!("                      Plugins and language environments are managed only from the");
@@ -127,6 +134,8 @@ mod agent;
 mod update;
 #[path = "rho/build/mod.rs"]
 mod build;
+#[path = "rho/ci.rs"]
+mod ci;
 #[path = "rho/code.rs"]
 mod code;
 #[path = "rho/manage.rs"]
@@ -141,6 +150,7 @@ mod wiki;
 use agent::*;
 use update::*;
 use build::*;
+use ci::*;
 use code::*;
 use manage::*;
 use project::*;

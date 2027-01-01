@@ -1,4 +1,4 @@
-//! Guest ABI v1 host runtime (`docs/GUEST-ABI-V1.md`).
+//! Guest ABI v1 host runtime (`press.wiki/Guest-ABI.md`).
 //!
 //! Every WASM guest that imports the fixed module `press` is bound to the
 //! `press_guest_*` symbols below. `wasm_lower` generates a small in-module
@@ -18,8 +18,10 @@
 //! guest/host function runs with no lock held, so re-entrant calls (a guest
 //! calling Press code that calls back into the same guest) cannot deadlock.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, OnceLock};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{IsTerminal, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::arc::{arc_alloc, object_table_alloc};
 use crate::value::{
@@ -615,6 +617,495 @@ pub unsafe extern "C" fn press_guest_press_object(_base: *const u8) -> u64 {
     encode(TAG_OBJECT, out as u64)
 }
 
+// ---------------------------------------------------------------------------
+// Process and stdio API (#29)
+// ---------------------------------------------------------------------------
+
+struct ProcessEntry {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    out: Arc<Mutex<VecDeque<u8>>>,
+    err: Arc<Mutex<VecDeque<u8>>>,
+    exit: Option<i32>,
+}
+
+fn processes() -> &'static Mutex<BTreeMap<i64, ProcessEntry>> {
+    static PROCESSES: OnceLock<Mutex<BTreeMap<i64, ProcessEntry>>> = OnceLock::new();
+    PROCESSES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn next_process_id() -> i64 {
+    static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn guest_argv(ptr: *const u8, len: u32) -> Option<Vec<String>> {
+    if len == 0 || ptr.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    let mut argv: Vec<String> = bytes
+        .split(|b| *b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).to_string())
+        .collect();
+    if argv.is_empty() {
+        return None;
+    }
+    // A trailing NUL produces an empty last part, already filtered out.
+    if argv[0].is_empty() {
+        argv.remove(0);
+    }
+    (!argv.is_empty()).then_some(argv)
+}
+
+fn spawn_process(argv: &[String]) -> Result<i64, String> {
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start `{}`: {e}", argv[0]))?;
+    let out_buf = Arc::new(Mutex::new(VecDeque::new()));
+    let err_buf = Arc::new(Mutex::new(VecDeque::new()));
+    let stdin = child.stdin.take();
+    if let Some(mut stdout) = child.stdout.take() {
+        let out = Arc::clone(&out_buf);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = stdout.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut guard) = out.lock() {
+                    guard.extend(&chunk[..n]);
+                }
+            }
+        });
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        let err = Arc::clone(&err_buf);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut guard) = err.lock() {
+                    guard.extend(&chunk[..n]);
+                }
+            }
+        });
+    }
+    let id = next_process_id();
+    processes().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        id,
+        ProcessEntry {
+            child,
+            stdin,
+            out: out_buf,
+            err: err_buf,
+            exit: None,
+        },
+    );
+    Ok(id)
+}
+
+fn drain_buffer(buf: &Arc<Mutex<VecDeque<u8>>>, out: *mut u8, cap: u32) -> i32 {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+    let n = guard.len().min(cap as usize);
+    for (i, byte) in guard.drain(..n).enumerate() {
+        unsafe { *out.add(i) = byte };
+    }
+    n as i32
+}
+
+/// `press_exec(args_ptr, args_len, out_ptr, out_cap, err_ptr, err_cap) -> i64`:
+/// run one command to completion. `args` is a NUL-separated argv list in
+/// guest memory. Returns the exit code (>= 0), or a negative value on error:
+/// -1 = cannot start the process, -2 = invalid argv.
+///
+/// # Safety
+/// Called from lowered guest code with translated guest pointers.
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_press_exec(
+    _base: *const u8,
+    args_ptr: *const u8,
+    args_len: u32,
+    out_ptr: *mut u8,
+    out_cap: u32,
+    err_ptr: *mut u8,
+    err_cap: u32,
+) -> i64 {
+    let Some(argv) = guest_argv(args_ptr, args_len) else {
+        return -2;
+    };
+    let id = match spawn_process(&argv) {
+        Ok(id) => id,
+        Err(_) => return -1,
+    };
+    let status = {
+        let mut map = processes().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = map.get_mut(&id) else {
+            return -1;
+        };
+        entry.stdin.take();
+        let code = entry
+            .child
+            .wait()
+            .ok()
+            .and_then(|status| status.code())
+            .unwrap_or(-1);
+        entry.exit = Some(code);
+        let _ = drain_buffer(&entry.out, out_ptr, out_cap);
+        let _ = drain_buffer(&entry.err, err_ptr, err_cap);
+        code
+    };
+    let _ = processes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
+    status as i64
+}
+
+/// `press_pipe_start(args_ptr, args_len) -> i64`: start a process with pipes.
+/// `args` is a NUL-separated argv list. Returns a handle (>= 1), or 0 on error.
+///
+/// # Safety
+/// Called from lowered guest code.
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_press_pipe_start(
+    _base: *const u8,
+    args_ptr: *const u8,
+    args_len: u32,
+) -> i64 {
+    let Some(argv) = guest_argv(args_ptr, args_len) else {
+        return 0;
+    };
+    spawn_process(&argv).unwrap_or(0)
+}
+
+/// `press_pipe_write(handle, ptr, len) -> i32`: write bytes to the child's
+/// stdin. Returns the byte count, or -1 for a bad handle or write error.
+///
+/// # Safety
+/// Called from lowered guest code.
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_press_pipe_write(
+    _base: *const u8,
+    handle: i64,
+    ptr: *const u8,
+    len: u32,
+) -> i32 {
+    if ptr.is_null() || len == 0 {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    let mut map = processes().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = map.get_mut(&handle) else {
+        return -1;
+    };
+    let Some(stdin) = entry.stdin.as_mut() else {
+        return -1;
+    };
+    match stdin.write_all(bytes).and_then(|_| stdin.flush()) {
+        Ok(()) => len.min(i32::MAX as u32) as i32,
+        Err(_) => -1,
+    }
+}
+
+/// `press_pipe_read(handle, stream, ptr, cap) -> i32`: read buffered bytes from
+/// `stream` (`1` stdout, `2` stderr). Returns the byte count, 0 when no bytes
+/// are ready, or -1 for a bad handle.
+///
+/// # Safety
+/// Called from lowered guest code.
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_press_pipe_read(
+    _base: *const u8,
+    handle: i64,
+    stream: i32,
+    out: *mut u8,
+    cap: u32,
+) -> i32 {
+    let map = processes().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = map.get(&handle) else {
+        return -1;
+    };
+    let buf = if stream == 2 { &entry.err } else { &entry.out };
+    drain_buffer(buf, out, cap)
+}
+
+/// `press_pipe_wait(handle) -> i32`: wait for the process to exit and return
+/// its exit code, or -1 for a bad handle or signal death.
+///
+/// # Safety
+/// Called from lowered guest code.
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_press_pipe_wait(_base: *const u8, handle: i64) -> i32 {
+    let mut map = processes().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = map.get_mut(&handle) else {
+        return -1;
+    };
+    if let Some(code) = entry.exit {
+        return code;
+    }
+    entry.stdin.take();
+    let code = entry
+        .child
+        .wait()
+        .ok()
+        .and_then(|status| status.code())
+        .unwrap_or(-1);
+    entry.exit = Some(code);
+    code
+}
+
+/// `press_pipe_close(handle) -> i32`: stop the process if it still runs and
+/// free its handle. Returns 1 when released, 0 for an unknown handle.
+///
+/// # Safety
+/// Called from lowered guest code.
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_press_pipe_close(_base: *const u8, handle: i64) -> i32 {
+    let mut map = processes().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut entry) = map.remove(&handle) else {
+        return 0;
+    };
+    if entry.exit.is_none() {
+        entry.stdin.take();
+        let _ = entry.child.kill();
+        let _ = entry.child.wait();
+    }
+    1
+}
+
+// ---------------------------------------------------------------------------
+// Terminal/TTY API (#30)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(unix)]
+fn stdin_ready(timeout_ms: i32) -> bool {
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    }
+    let mut fd = PollFd {
+        fd: 0,
+        events: 1, // POLLIN
+        revents: 0,
+    };
+    let rc = unsafe { poll(&mut fd, 1, timeout_ms.max(0)) };
+    rc > 0 && (fd.revents & 1) != 0
+}
+
+#[cfg(not(unix))]
+fn stdin_ready(_timeout_ms: i32) -> bool {
+    false
+}
+
+fn run_stty(args: &[&str]) -> bool {
+    #[cfg(unix)]
+    {
+        Command::new("stty")
+            .args(args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = args;
+        false
+    }
+}
+
+/// `press_term_is_tty() -> i32`: 1 when stdin and stdout are a terminal.
+#[no_mangle]
+pub extern "C" fn press_guest_press_term_is_tty(_base: *const u8) -> i32 {
+    i32::from(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
+}
+
+/// `press_term_size(out_ptr) -> i32`: write `[cols: i32, rows: i32]` into
+/// guest memory. Returns 1 when a size was written, 0 when there is no TTY.
+///
+/// # Safety
+/// Called from lowered guest code; `out` points to 8 writable guest bytes.
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_press_term_size(_base: *const u8, out: *mut i32) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(output) = Command::new("stty").arg("size").output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let mut parts = text.split_whitespace();
+                if let (Some(rows), Some(cols)) = (
+                    parts.next().and_then(|v| v.parse::<i32>().ok()),
+                    parts.next().and_then(|v| v.parse::<i32>().ok()),
+                ) {
+                    unsafe {
+                        *out = cols;
+                        *out.add(1) = rows;
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
+    let cols = std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(80);
+    let rows = std::env::var("LINES")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(24);
+    unsafe {
+        *out = cols;
+        *out.add(1) = rows;
+    }
+    0
+}
+
+/// `press_term_raw_mode(on) -> i32`: turn raw terminal mode on (1) or off (0).
+/// Returns 0 on success, -1 on error or when stdin is not a terminal.
+#[no_mangle]
+pub extern "C" fn press_guest_press_term_raw_mode(_base: *const u8, on: i32) -> i32 {
+    if !std::io::stdin().is_terminal() {
+        return -1;
+    }
+    let args: &[&str] = if on != 0 {
+        &["-echo", "-icanon", "min", "1", "time", "0"]
+    } else {
+        &["echo", "icanon", "min", "1", "time", "0"]
+    };
+    if run_stty(args) {
+        0
+    } else {
+        -1
+    }
+}
+
+/// `press_term_write(ptr, len) -> i32`: write bytes to the terminal.
+///
+/// # Safety
+/// Called from lowered guest code.
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_press_term_write(
+    _base: *const u8,
+    ptr: *const u8,
+    len: u32,
+) -> i32 {
+    if ptr.is_null() || len == 0 {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    let mut stdout = std::io::stdout();
+    match stdout.write_all(bytes).and_then(|_| stdout.flush()) {
+        Ok(()) => len.min(i32::MAX as u32) as i32,
+        Err(_) => -1,
+    }
+}
+
+/// `press_term_poll(timeout_ms) -> i32`: 1 when a byte is ready on stdin,
+/// 0 on timeout.
+#[no_mangle]
+pub extern "C" fn press_guest_press_term_poll(_base: *const u8, timeout_ms: i32) -> i32 {
+    i32::from(stdin_ready(timeout_ms))
+}
+
+/// `press_term_read_key(ptr, cap, timeout_ms) -> i32`: read one key event.
+/// Writes the UTF-8 bytes (or a raw escape sequence) into `ptr` and returns
+/// the byte count. Returns 0 on timeout, -1 on error or EOF.
+///
+/// # Safety
+/// Called from lowered guest code; `ptr` points to `cap` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn press_guest_press_term_read_key(
+    _base: *const u8,
+    ptr: *mut u8,
+    cap: u32,
+    timeout_ms: i32,
+) -> i32 {
+    if ptr.is_null() || cap == 0 {
+        return -1;
+    }
+    if !stdin_ready(timeout_ms) {
+        return 0;
+    }
+    let mut stdin = std::io::stdin();
+    let mut first = [0u8; 1];
+    match stdin.read(&mut first) {
+        Ok(0) | Err(_) => return -1,
+        Ok(_) => {}
+    }
+    let mut bytes = vec![first[0]];
+    // Escape sequence: take any bytes that follow without waiting long.
+    if first[0] == 0x1b {
+        while bytes.len() < cap as usize && stdin_ready(20) {
+            let mut more = [0u8; 1];
+            match stdin.read(&mut more) {
+                Ok(1) => bytes.push(more[0]),
+                _ => break,
+            }
+        }
+    } else if first[0] >= 0xc0 {
+        // UTF-8 lead byte: read the continuation bytes.
+        let expected = if first[0] >= 0xf0 {
+            4
+        } else if first[0] >= 0xe0 {
+            3
+        } else {
+            2
+        };
+        while bytes.len() < expected && bytes.len() < cap as usize && stdin_ready(50) {
+            let mut more = [0u8; 1];
+            match stdin.read(&mut more) {
+                Ok(1) => bytes.push(more[0]),
+                _ => break,
+            }
+        }
+    }
+    let n = bytes.len().min(cap as usize);
+    for (i, byte) in bytes.iter().take(n).enumerate() {
+        unsafe { *ptr.add(i) = *byte };
+    }
+    n as i32
+}
+
+/// `press_term_mouse(on) -> i32`: enable (1) or disable (0) SGR mouse
+/// reporting on the terminal. Returns 0 on success, -1 on write error.
+#[no_mangle]
+pub extern "C" fn press_guest_press_term_mouse(_base: *const u8, on: i32) -> i32 {
+    let seq: &[u8] = if on != 0 {
+        b"\x1b[?1000h\x1b[?1006h"
+    } else {
+        b"\x1b[?1006l\x1b[?1000l"
+    };
+    let mut stdout = std::io::stdout();
+    match stdout.write_all(seq).and_then(|_| stdout.flush()) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +1131,42 @@ mod tests {
             value
         } else {
             error_value("dispatch_echo: unknown member")
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_captures_stdout_stderr_and_status() {
+        unsafe {
+            let args = b"/bin/sh\0-c\0printf out; printf err >&2\0";
+            let mut out = [0u8; 16];
+            let mut err = [0u8; 16];
+            let code = press_guest_press_exec(
+                std::ptr::null(),
+                args.as_ptr(),
+                args.len() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                err.as_mut_ptr(),
+                err.len() as u32,
+            );
+            assert_eq!(code, 0);
+            assert_eq!(&out[..3], b"out");
+            assert_eq!(&err[..3], b"err");
+
+            let ok = b"/bin/true\0";
+            let code = press_guest_press_exec(
+                std::ptr::null(),
+                ok.as_ptr(),
+                ok.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(code, 0);
+            let bad = press_guest_press_pipe_start(std::ptr::null(), std::ptr::null(), 0);
+            assert_eq!(bad, 0);
         }
     }
 

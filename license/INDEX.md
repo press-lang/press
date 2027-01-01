@@ -130,7 +130,7 @@ press itself is MIT — see `../LICENSE` (not duplicated here).
 - Nested crates (`src/press-rt/`) have their own Cargo.lock files and
   are not part of the root lock above; the old Rust shim crates under
   `src/backends/` were deleted and are documented in
-  `docs/dependency-licence-review.md`.
+  `press.wiki/Dependency-Licence-Review.md`.
 - Build tools invoked by `rho build` (language package managers and
   `ld.lld`) are external programs, not linked libraries; their
   licences govern those tools, not binaries press produces (other

@@ -62,7 +62,7 @@ returns `-2` in headless mode.
 
 - The guest only needs the `create`, `present`, `poll`, `begin_drag`,
   `close`, `destroy` and `set_title` imports. The signatures match
-  `docs/GUEST-ABI-V1.md`; `wasm_lower` translates the guest pointer arguments.
+  `press.wiki/Guest-ABI.md`; `wasm_lower` translates the guest pointer arguments.
 - The rasterizer is minimal: nearest/bilinear texture sampling, no backface
   culling, blending in sRGB space. It is enough to show the graphics path
   end to end, not a production renderer.
